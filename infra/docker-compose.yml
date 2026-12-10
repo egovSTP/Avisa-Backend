@@ -1,0 +1,82 @@
+# Avisa local development infrastructure. Not for production.
+#
+#   npm run infra:up      start everything and wait until it is healthy
+#   npm run infra:down    stop (data is kept)
+#   npm run infra:reset   stop and wipe this project's volumes
+#
+# Values come from infra/.env (git-ignored; copy infra/.env.example). Every port is
+# bound to 127.0.0.1 only, so nothing here is reachable from the network.
+name: avisa-local
+
+services:
+  postgres:
+    image: postgres:19
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in infra/.env (cp infra/.env.example infra/.env)}
+      POSTGRES_DB: postgres
+      # Read by postgres/init/10-avisa-roles.sh on the first start.
+      AVISA_DB_NAME: ${AVISA_DB_NAME:-avisa}
+      AVISA_MIGRATOR_PASSWORD: ${AVISA_MIGRATOR_PASSWORD:?set AVISA_MIGRATOR_PASSWORD in infra/.env}
+      AVISA_APP_PASSWORD: ${AVISA_APP_PASSWORD:?set AVISA_APP_PASSWORD in infra/.env}
+    ports:
+      - '127.0.0.1:${POSTGRES_PORT:-5432}:5432'
+    volumes:
+      # PostgreSQL 18+ images keep data under /var/lib/postgresql/<major>/docker.
+      - postgres-data:/var/lib/postgresql
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d "$${AVISA_DB_NAME}"']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  mailpit:
+    image: axllent/mailpit:v1.34.1
+    environment:
+      # No TLS certificate is configured, so Mailpit does not offer STARTTLS.
+      MP_SMTP_REQUIRE_STARTTLS: 'false'
+      # Accept any SMTP credentials (or none), in plain text, like a local relay.
+      MP_SMTP_AUTH_ACCEPT_ANY: 'true'
+      MP_SMTP_AUTH_ALLOW_INSECURE: 'true'
+      MP_MAX_MESSAGES: '5000'
+    # Emails are kept in memory: a restart empties the mailbox.
+    ports:
+      - '127.0.0.1:${MAILPIT_SMTP_PORT:-1025}:1025'
+      - '127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025'
+    healthcheck:
+      test: ['CMD', '/mailpit', 'readyz']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  unitel-sim:
+    build:
+      context: ..
+      dockerfile: tools/unitel-sim/Dockerfile
+    image: avisa-local/unitel-sim
+    init: true
+    environment:
+      SIM_PORT: '4010'
+      SIM_SEND_MODE: ${SIM_SEND_MODE:-ok}
+      SIM_ERROR_STATUS: ${SIM_ERROR_STATUS:-503}
+      SIM_TIMEOUT_MS: ${SIM_TIMEOUT_MS:-30000}
+      SIM_ACCEPT_ON_TIMEOUT: ${SIM_ACCEPT_ON_TIMEOUT:-false}
+      SIM_DELIVERY_OUTCOME: ${SIM_DELIVERY_OUTCOME:-delivered}
+      SIM_DELIVERY_DELAY_MS: ${SIM_DELIVERY_DELAY_MS:-2000}
+    ports:
+      - '127.0.0.1:${UNITEL_SIM_PORT:-4010}:4010'
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:4010/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  postgres-data:

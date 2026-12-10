@@ -1,0 +1,7 @@
+# Build context is the repository root: send only what the simulator image needs.
+*
+!package.json
+!package-lock.json
+!tools/unitel-sim/
+tools/unitel-sim/node_modules
+tools/unitel-sim/**/*.test.ts

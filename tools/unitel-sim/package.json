@@ -1,0 +1,19 @@
+{
+  "name": "@avisa/unitel-sim",
+  "version": "0.0.0",
+  "description": "Unitel A2P SMS simulator for local development and tests. Never deployed.",
+  "private": true,
+  "license": "UNLICENSED",
+  "type": "module",
+  "scripts": {
+    "start": "tsx server.ts"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "tsx": "^4.23.15",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6"
+  }
+}

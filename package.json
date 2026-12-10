@@ -9,6 +9,9 @@
     "node": ">=26 <27",
     "npm": ">=11"
   },
+  "workspaces": [
+    "tools/unitel-sim"
+  ],
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "dev:worker": "tsx watch src/worker.ts",
@@ -19,7 +22,12 @@
     "format": "prettier --write .",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js",
-    "test:integration": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config jest.integration.config.js --passWithNoTests"
+    "test:integration": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config jest.integration.config.js --passWithNoTests",
+    "infra:up": "docker compose -f infra/docker-compose.yml up -d --build --wait",
+    "infra:down": "docker compose -f infra/docker-compose.yml down",
+    "infra:reset": "docker compose -f infra/docker-compose.yml down --volumes --remove-orphans",
+    "infra:logs": "docker compose -f infra/docker-compose.yml logs -f",
+    "infra:smoke": "tsx scripts/smoke-infra.ts"
   },
   "dependencies": {
     "zod": "^4.6.7"
@@ -28,10 +36,13 @@
     "@eslint/js": "^10.0.1",
     "@types/jest": "^30.0.0",
     "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
     "eslint": "^10.16.0",
     "eslint-config-prettier": "^10.2.0",
     "globals": "^17.15.0",
     "jest": "^30.5.2",
+    "nodemailer": "^10.6.6",
+    "pg": "^8.23.1",
     "prettier": "^3.10.2",
     "ts-jest": "^29.4.15",
     "tsx": "^4.23.15",
