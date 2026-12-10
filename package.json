@@ -16,6 +16,7 @@
     "dev": "tsx watch src/server.ts",
     "dev:worker": "tsx watch src/worker.ts",
     "build": "tsc -p tsconfig.build.json",
+    "openapi:export": "tsx scripts/export-openapi.ts",
     "start": "node dist/server.js",
     "start:worker": "node dist/worker.js",
     "lint": "eslint . && prettier --check .",
@@ -23,30 +24,50 @@
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js",
     "test:integration": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config jest.integration.config.js --passWithNoTests",
+    "test:coverage": "node --experimental-vm-modules node_modules/jest/bin/jest.js --coverage",
     "infra:up": "docker compose -f infra/docker-compose.yml up -d --build --wait",
     "infra:down": "docker compose -f infra/docker-compose.yml down",
     "infra:reset": "docker compose -f infra/docker-compose.yml down --volumes --remove-orphans",
     "infra:logs": "docker compose -f infra/docker-compose.yml logs -f",
-    "infra:smoke": "tsx scripts/smoke-infra.ts"
+    "infra:smoke": "tsx scripts/smoke-infra.ts",
+    "db:migrate": "prisma migrate deploy",
+    "db:migrate:dev": "prisma migrate dev",
+    "db:status": "prisma migrate status"
   },
   "dependencies": {
+    "@asteasolutions/zod-to-openapi": "^9.1.0",
+    "express": "^5.3.0",
+    "helmet": "^9.0.0",
+    "pg": "^8.23.1",
+    "pg-boss": "^12.41.0",
+    "winston": "^3.19.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@testcontainers/postgresql": "^12.2.2",
+    "@types/express": "^5.0.6",
     "@types/jest": "^30.0.0",
     "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
+    "@types/supertest": "^7.2.1",
     "eslint": "^10.16.0",
     "eslint-config-prettier": "^10.2.0",
     "globals": "^17.15.0",
     "jest": "^30.5.2",
     "nodemailer": "^10.6.6",
-    "pg": "^8.23.1",
     "prettier": "^3.10.2",
+    "prisma": "^7.10.1",
+    "supertest": "^7.3.2",
+    "testcontainers": "^12.2.2",
     "ts-jest": "^29.4.15",
     "tsx": "^4.23.15",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.75.0"
+  },
+  "overrides": {
+    "@prisma/config": {
+      "effect": "3.22.6"
+    }
   }
 }

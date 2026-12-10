@@ -8,7 +8,7 @@ const PRISMA_BOUNDARY_MESSAGE =
   'Only src/db may import the Prisma client. Use a repository that lives in src/db instead.';
 
 export default defineConfig(
-  { ignores: ['dist/', 'coverage/', 'docs/'] },
+  { ignores: ['dist/', 'coverage/', 'docs/', 'src/db/generated/'] },
 
   js.configs.recommended,
   tseslint.configs.strictTypeChecked,

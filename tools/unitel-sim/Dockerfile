@@ -6,7 +6,8 @@ FROM node:26-alpine
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY tools/unitel-sim/package.json tools/unitel-sim/
-RUN npm ci --workspace @avisa/unitel-sim --include-workspace-root=false --omit=dev \
+# Every simulator package is a devDependency (so none reaches the Avisa image): keep dev.
+RUN npm ci --workspace @avisa/unitel-sim --include-workspace-root=false \
       --ignore-scripts --no-audit --no-fund \
   && npm cache clean --force
 

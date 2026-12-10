@@ -14,4 +14,7 @@ export default {
   moduleNameMapper: { '^(\\.{1,2}/.*)\\.js$': '$1' },
   transform: { '^.+\\.ts$': ['ts-jest', { useESM: true }] },
   clearMocks: true,
+  // Coverage (npm run test:coverage, and in CI): application code only.
+  collectCoverageFrom: ['src/**/*.ts', '!src/**/*.test.ts', '!src/db/generated/**'],
+  coverageReporters: ['text-summary', 'lcov', 'json-summary'],
 };

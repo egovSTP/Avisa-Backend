@@ -4,6 +4,9 @@ coverage/
 *.log
 *.tsbuildinfo
 
+# Prisma client, generated from prisma/schema.prisma (npm run db:generate).
+src/db/generated/
+
 # Environment: real values never go into git; the example does.
 .env
 .env.*

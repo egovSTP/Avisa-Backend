@@ -9,6 +9,9 @@
 #
 # Also creates <db>_shadow, owned by avisa_migrator, for Prisma Migrate's shadow
 # database, so the migrator does not need CREATEDB.
+#
+# The privileges inside the database are in ../sql/database-setup.sql, mounted at
+# /avisa/sql, which the integration tests also run.
 set -eu
 
 : "${AVISA_DB_NAME:?}" "${AVISA_MIGRATOR_PASSWORD:?}" "${AVISA_APP_PASSWORD:?}"
@@ -33,20 +36,8 @@ GRANT CONNECT ON DATABASE :"db" TO avisa_app;
 
 \connect :"db"
 
-ALTER SCHEMA public OWNER TO avisa_migrator;
-REVOKE ALL ON SCHEMA public FROM PUBLIC;
-GRANT USAGE ON SCHEMA public TO avisa_app;
-
--- Whatever the migrator creates from now on, in any schema, is usable by the app
--- for data only. A new schema still needs GRANT USAGE ... TO avisa_app in its migration.
-ALTER DEFAULT PRIVILEGES FOR ROLE avisa_migrator
-  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO avisa_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE avisa_migrator
-  GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO avisa_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE avisa_migrator
-  REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
-ALTER DEFAULT PRIVILEGES FOR ROLE avisa_migrator
-  GRANT EXECUTE ON FUNCTIONS TO avisa_app;
+-- Shared with the integration tests (mounted from infra/postgres/sql).
+\i /avisa/sql/database-setup.sql
 SQL
 
 echo "avisa: database \"$AVISA_DB_NAME\" with roles avisa_migrator and avisa_app created"

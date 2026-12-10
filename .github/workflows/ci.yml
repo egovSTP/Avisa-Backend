@@ -1,0 +1,231 @@
+# Continuous integration. What runs when, how to reproduce each job locally and the
+# branch protection to enable: docs/ci.md. Job names are the required-check names:
+# rename a job and branch protection must be updated too.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  # One run per pull request or branch; a new push to a pull request cancels the old run.
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  install:
+    name: Install
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: setup
+        uses: ./.github/actions/setup
+      - if: steps.setup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules
+          key: ${{ steps.setup.outputs.cache-key }}
+
+  lint:
+    name: Lint
+    needs: install
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: npm run lint
+
+  typecheck:
+    name: Typecheck
+    needs: install
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: npm run typecheck
+
+  unit-tests:
+    name: Unit tests
+    needs: install
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: npm run test:coverage -- --ci
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-unit
+          path: coverage/
+          if-no-files-found: error
+          retention-days: 14
+
+  integration-tests:
+    # Two ways to get PostgreSQL, both kept working (tests/integration/support/database.ts):
+    # testcontainers starts it from the test (needs Docker on the runner);
+    # service-container uses the job's PostgreSQL service through TEST_DATABASE_URL.
+    name: Integration tests (${{ matrix.database }})
+    needs: install
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [testcontainers, service-container]
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      TEST_DATABASE_URL: ${{ matrix.database == 'service-container' && 'postgresql://postgres:postgres@localhost:5432/postgres' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - if: matrix.database == 'testcontainers'
+        name: Check that Docker is available for Testcontainers
+        run: docker info --format 'Docker {{.ServerVersion}} on {{.OperatingSystem}}'
+      - run: npm run test:integration -- --ci --coverage --coverageDirectory=coverage/integration
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-integration-${{ matrix.database }}
+          path: coverage/integration/
+          if-no-files-found: error
+          retention-days: 14
+
+  build:
+    name: Build
+    needs: install
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: npm run build
+      - run: npm run openapi:export -- dist/openapi.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openapi
+          path: dist/openapi.json
+          if-no-files-found: error
+          retention-days: 30
+
+  container-image:
+    # One image for the API (default command) and the workers (node dist/worker.js).
+    # Kept as an artifact only: nothing is pushed to a registry yet.
+    name: Container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      IMAGE: avisa-backend:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: |
+          docker build \
+            --build-arg VERSION="$(jq -r .version package.json)" \
+            --build-arg REVISION="${GITHUB_SHA}" \
+            --tag "${IMAGE}" .
+      - name: Check both commands start
+        run: |
+          # The worker validates its configuration and reports.
+          docker run --rm -e DATABASE_URL=postgresql://check@localhost/check "${IMAGE}" node dist/worker.js
+          # The API answers /health/live without any dependency.
+          docker run -d --name api-check -p 3000:3000 \
+            -e DATABASE_URL=postgresql://check@localhost/check "${IMAGE}"
+          for attempt in $(seq 1 20); do
+            if curl -fsS http://localhost:3000/health/live; then echo; break; fi
+            if [ "${attempt}" = 20 ]; then docker logs api-check; exit 1; fi
+            sleep 1
+          done
+          docker stop api-check
+      - name: Save the image
+        run: docker save "${IMAGE}" | gzip > avisa-backend-image.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-image
+          path: avisa-backend-image.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  audit:
+    name: npm audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      # Reads package-lock.json; fails on any high or critical advisory, dev tools included.
+      - run: npm audit --audit-level=high
+
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks
+        run: |
+          curl -sSfL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum --check --strict
+          tar -xzf gitleaks.tar.gz gitleaks
+          rm gitleaks.tar.gz
+      - name: Scan the commits of this change
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          # Pull request: its commits. Push: the commits pushed. New branch: the last commit.
+          if [ "${EVENT}" = pull_request ]; then
+            range="${PR_BASE}..${PR_HEAD}"
+          elif [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != 0000000000000000000000000000000000000000 ]; then
+            range="${PUSH_BEFORE}..${GITHUB_SHA}"
+          else
+            range="--max-count=1 ${GITHUB_SHA}"
+          fi
+          echo "Scanning: ${range}"
+          ./gitleaks git --log-opts="${range}" --redact --verbose --exit-code 1 .

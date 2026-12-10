@@ -1,0 +1,12 @@
+# Build context of the root Dockerfile: only what the image needs.
+# (tools/unitel-sim has its own Dockerfile.dockerignore.)
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!tsconfig.build.json
+!src/
+!tools/unitel-sim/package.json
+src/**/*.test.ts
+# Generated locally by npm run db:generate; never part of the build context.
+src/db/generated/

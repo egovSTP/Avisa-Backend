@@ -1,0 +1,256 @@
+# Data model
+
+The schema is [prisma/schema.prisma](../prisma/schema.prisma). Migrations are in
+[prisma/migrations](../prisma/migrations). This page covers Phase 1: SMS and e-mail,
+plus the columns that Phase 2 (in-app inbox) builds on.
+
+## Diagram
+
+```mermaid
+erDiagram
+    institutions ||--o{ systems : "has"
+    email_senders |o--o{ institutions : "default sender of"
+    email_senders |o--o{ systems : "override for"
+    systems ||--o{ system_sms_senders : "may use"
+    sms_senders ||--o{ system_sms_senders : "assigned to"
+    system_sms_senders |o--o{ systems : "default of"
+    systems ||--o{ templates : "owns"
+    templates ||--|{ template_versions : "versions"
+    systems ||--o{ notifications : "sends"
+    template_versions |o--o{ notifications : "rendered from"
+    notifications ||--o| notification_contents : "content (purged)"
+    notifications ||--|{ deliveries : "one per channel"
+    sms_senders |o--o{ deliveries : "sent from"
+    email_senders |o--o{ deliveries : "sent from"
+    deliveries ||--|{ delivery_events : "history"
+    delivery_events ||--o| webhook_dispatches : "reported by"
+    systems ||--o{ usage_daily : "counted in"
+    institutions ||--o{ usage_daily : "billed in"
+
+    institutions {
+        text id PK "Institutions API id"
+        text name
+        text acronym
+        text status
+        timestamptz synced_at
+        uuid default_email_sender_id FK
+    }
+    systems {
+        uuid id PK
+        text name UK
+        text display_name
+        text institution_id FK
+        text wso2_application_id UK
+        text wso2_client_id UK
+        system_status status
+        text webhook_url
+        text webhook_secret_ref
+        uuid default_sms_sender_id FK
+        uuid email_sender_override_id FK
+        int sms_daily_limit
+        int email_daily_limit
+    }
+    sms_senders {
+        uuid id PK
+        text name UK "Sender ID at Unitel"
+        boolean active
+    }
+    system_sms_senders {
+        uuid system_id PK, FK
+        uuid sms_sender_id PK, FK
+    }
+    email_senders {
+        uuid id PK
+        text address UK
+        text display_name
+        text credential_ref
+        boolean active
+    }
+    templates {
+        uuid id PK
+        uuid system_id FK
+        text key "unique per system"
+        boolean active
+    }
+    template_versions {
+        uuid id PK
+        uuid template_id FK
+        uuid system_id FK
+        int version "unique per template"
+        jsonb variables
+        text sms_text
+        text email_subject
+        text email_text
+        text email_html
+        text inapp_title
+        text inapp_body
+    }
+    notifications {
+        uuid id PK
+        uuid system_id FK
+        text idempotency_key "unique per system"
+        text recipient_phone
+        text recipient_email
+        text recipient_user_id
+        uuid template_version_id FK
+        text callback_url
+        timestamptz created_at
+    }
+    notification_contents {
+        uuid notification_id PK, FK
+        jsonb variables
+        text sms_text
+        text email_subject
+        text email_text
+        text email_html
+        text inapp_title
+        text inapp_body
+        timestamptz purge_after
+    }
+    deliveries {
+        uuid id PK
+        uuid notification_id FK
+        channel channel "unique per notification"
+        delivery_status status
+        uuid sms_sender_id FK
+        uuid email_sender_id FK
+        text provider_reference
+        int attempts
+        timestamptz next_attempt_at
+        text last_error
+        smallint sms_parts
+        timestamptz sent_at
+        timestamptz delivered_at
+        timestamptz failed_at
+    }
+    delivery_events {
+        bigint id PK
+        uuid delivery_id FK
+        delivery_status from_status
+        delivery_status to_status
+        text provider_status
+        text detail
+        timestamptz occurred_at
+    }
+    webhook_dispatches {
+        uuid id PK
+        bigint delivery_event_id FK, UK
+        text url
+        webhook_status status
+        int attempts
+        smallint last_response_status
+        timestamptz next_attempt_at
+    }
+    usage_daily {
+        date day PK
+        uuid system_id PK, FK
+        text institution_id PK, FK
+        int sms_messages
+        int sms_parts
+        int emails
+    }
+```
+
+## Tables
+
+| Table                   | One line                                                                                                                        |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `institutions`          | Read-only cache of the Institutions API (id, name, acronym, status, `synced_at`), plus the institution's default e-mail sender. |
+| `systems`               | A State system allowed to send: its PDI application, institution, status, webhook, default senders and daily limits.            |
+| `sms_senders`           | A Sender ID registered at Unitel, and whether it is active.                                                                     |
+| `system_sms_senders`    | Which SMS senders each system may use (many-to-many). A system's default SMS sender must be one of them.                        |
+| `email_senders`         | A mailbox Avisa sends from, with the name of its SMTP credential. Used as an institution's default or a system's override.      |
+| `templates`             | A message template owned by one system, addressed by a key unique within that system.                                           |
+| `template_versions`     | An immutable version of a template: declared variables and content per channel. Its channels are those with content.            |
+| `notifications`         | One accepted request: system, idempotency key, recipient, template version (or none for raw text) and optional callback.        |
+| `notification_contents` | The personal content of a notification (variables, rendered text per channel), deleted whole by the retention purge.            |
+| `deliveries`            | One channel of one notification: status, sender used, provider reference, attempts, last error, SMS parts, timestamps.          |
+| `delivery_events`       | Append-only history of every status change of a delivery, with the provider's raw status code. Never the message body.          |
+| `webhook_dispatches`    | The webhook call that reports one delivery event to its system: status, attempts, last response code, next retry.               |
+| `usage_daily`           | SMS (messages and parts) and e-mails accepted per system and institution per day (UTC), for limits and billing.                 |
+
+## Rules the database enforces
+
+Some of these come from Prisma. The others are hand-written SQL at the end of the
+migration, because Prisma cannot express them.
+
+- **Idempotency:** `notifications (system_id, idempotency_key)` is unique. A second insert with
+  the same key for the same system fails, and the API then returns the original notification.
+- **Ownership:** a notification can only use a template version of its own system. Composite
+  foreign keys on `(template_version_id, system_id)` and `(template_id, system_id)` enforce this.
+  A system's default SMS sender must be assigned to it: a foreign key to `system_sms_senders`.
+- **One delivery per channel:** `deliveries (notification_id, channel)` is unique.
+- **Delivery status:** each status has its timestamp (`sent` has `sent_at`, and so on). Sender and
+  SMS-part columns are only filled on their own channel. A delivery event must change the status,
+  and a delivery's first event is `queued`.
+- **Formats:** recipient phone in E.164 (`+2399912345`); e-mail addresses in lower case; at
+  least one recipient; an idempotency key of 1 to 255 characters; a system `name` is a
+  lower-case slug; a webhook URL needs a secret reference.
+- **Template versions:** at least one channel. E-mail has a subject and a text or HTML body;
+  in-app has a body.
+
+Each foreign key is `ON DELETE RESTRICT`, except content: deleting a notification would also
+delete its `notification_contents`. Nothing else is ever deleted. A system is retired and a
+sender deactivated instead.
+
+## Privileges
+
+Migrations run as `avisa_migrator`, which owns every table. The API and the workers connect as
+`avisa_app`. The database's default privileges
+([infra/postgres/sql/database-setup.sql](../infra/postgres/sql/database-setup.sql)) give
+`avisa_app` full data access to new tables. Each migration then narrows that to what each
+table needs:
+
+| Table                                                                  | `avisa_app` may        |
+| ---------------------------------------------------------------------- | ---------------------- |
+| `institutions`, `systems`, `sms_senders`, `email_senders`, `templates` | SELECT, INSERT, UPDATE |
+| `system_sms_senders`                                                   | SELECT, INSERT, DELETE |
+| `template_versions`, `notifications`, `delivery_events`                | SELECT, INSERT         |
+| `notification_contents`                                                | SELECT, INSERT, DELETE |
+| `deliveries`, `webhook_dispatches`, `usage_daily`                      | SELECT, INSERT, UPDATE |
+| `_prisma_migrations`                                                   | nothing                |
+
+`avisa_app` cannot create, alter or drop anything. The integration test
+[migrations.int.test.ts](../tests/integration/migrations.int.test.ts) checks this matrix
+exactly.
+
+## Personal data and retention
+
+- Message content lives only in `notification_contents`: the variables and the rendered
+  text of each channel. The retention purge (T4.3) deletes rows whose `purge_after` has
+  passed. Notifications, deliveries, events, webhook calls and usage counters stay.
+- The recipient (phone, e-mail, user id) stays in `notifications` after the purge, as part
+  of the delivery record.
+- `last_error`, `detail` and `provider_status` hold codes and short reasons, never a message
+  body or a recipient. Webhook secrets and SMTP credentials are stored only as references (the
+  name of a vault key or environment variable).
+
+## Indexes for the known lookups
+
+| Lookup                                                    | Index                                                   |
+| --------------------------------------------------------- | ------------------------------------------------------- |
+| A system's notifications, newest first                    | `notifications (system_id, created_at DESC)`            |
+| Repeated request (idempotency)                            | unique `notifications (system_id, idempotency_key)`     |
+| Deliveries due for a retry, or waiting too long for proof | `deliveries (status, next_attempt_at)`                  |
+| A delivery report from a provider                         | `deliveries (channel, provider_reference)`              |
+| A delivery's history                                      | `delivery_events (delivery_id, id)`                     |
+| Webhooks due for a retry                                  | `webhook_dispatches (status, next_attempt_at)`          |
+| Content due for the purge                                 | `notification_contents (purge_after)`                   |
+| Usage of an institution or a system over a period         | `usage_daily (institution_id, day)`, `(system_id, day)` |
+
+## Phase 2 and later
+
+- `channel` already includes `inapp` and `push`. `notifications.recipient_user_id` and the
+  `inapp_*` content columns exist. The inbox tables (read state per user, groups of
+  recipients) come in Phase 2. The device registrations for `push` come in Phase 3.
+
+## Changing the schema
+
+1. Edit `prisma/schema.prisma`.
+2. `npm run db:migrate:dev -- --name <what> --create-only` (needs `MIGRATION_DATABASE_URL`
+   and `SHADOW_DATABASE_URL`, see `.env.example`).
+3. Add to the new `migration.sql` what Prisma cannot express: CHECK constraints and the
+   privileges of `avisa_app` on every new table (`REVOKE ALL` and then the grants it needs).
+   Then update the privilege matrix in `migrations.int.test.ts` and on this page.
+4. `npm run db:migrate:dev` applies it locally; `npm run test:integration` checks that it
+   applies on an empty database, that it matches the schema, and that the privileges are right.

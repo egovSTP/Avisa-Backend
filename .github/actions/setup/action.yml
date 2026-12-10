@@ -1,0 +1,35 @@
+name: Set up Node.js and dependencies
+description: >
+  Node.js from .nvmrc (with the npm download cache), then node_modules restored from the
+  cache the Install job saved. Runs npm ci itself if that cache is missing, so a job
+  never fails only because a cache was evicted.
+
+outputs:
+  cache-hit:
+    description: "'true' when node_modules came from the cache."
+    value: ${{ steps.modules.outputs.cache-hit }}
+  cache-key:
+    description: Cache key of node_modules for this lockfile and Node.js version.
+    value: ${{ steps.key.outputs.value }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version-file: .nvmrc
+        cache: npm
+
+    - id: key
+      shell: bash
+      run: echo "value=node-modules-${{ runner.os }}-node$(node --version)-${{ hashFiles('package-lock.json') }}" >> "$GITHUB_OUTPUT"
+
+    - id: modules
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: node_modules
+        key: ${{ steps.key.outputs.value }}
+
+    - if: steps.modules.outputs.cache-hit != 'true'
+      shell: bash
+      run: npm ci --no-audit --no-fund

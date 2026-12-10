@@ -1,14 +1,102 @@
 /**
- * API process entry point.
+ * API process entry point: wires the dependencies, listens, and shuts down gracefully.
  *
- * Scaffold only: it validates the configuration and stops. The Express app,
- * logging and /health arrive in T0.3.
+ * On SIGTERM (or SIGINT): /health/ready turns 503, the server stops accepting
+ * connections and waits for the requests in flight, then pg-boss and the database pool
+ * stop, the logs are flushed and the process exits 0. If that takes longer than
+ * SHUTDOWN_TIMEOUT_MS, the remaining connections are cut and the process exits 1.
  */
+import { createApp } from './app.js';
 import { loadEnvOrExit } from './config/env.js';
+import { createPool, databaseCheck } from './db/pool.js';
+import { features } from './features.js';
+import { createLogger, type Logger } from './logging/logger.js';
+import { createQueueRuntime, queueCheck } from './queue/boss.js';
+
+/** Below the usual 30 s grace period of container platforms. */
+const SHUTDOWN_TIMEOUT_MS = 25_000;
 
 const env = loadEnvOrExit();
+const logger = createLogger({ level: env.LOG_LEVEL, service: 'avisa-api' });
 
-process.stdout.write(
-  `avisa-api: configuration valid (NODE_ENV=${env.NODE_ENV}, PORT=${String(env.PORT)}). ` +
-    'No HTTP server yet: it arrives in T0.3.\n',
-);
+const pool = createPool({ databaseUrl: env.DATABASE_URL, applicationName: 'avisa-api', logger });
+const queue = createQueueRuntime({
+  databaseUrl: env.DATABASE_URL,
+  applicationName: 'avisa-api-queue',
+  logger,
+});
+
+let shuttingDown = false;
+
+const app = createApp({
+  nodeEnv: env.NODE_ENV,
+  logger,
+  readiness: [databaseCheck(pool), queueCheck(queue)],
+  isShuttingDown: () => shuttingDown,
+  features,
+});
+
+const server = app.listen(env.PORT, (error?: Error) => {
+  if (error !== undefined) {
+    logger.error('cannot listen', { port: env.PORT, error });
+    void exit(logger, 1);
+    return;
+  }
+  logger.info('listening', { port: env.PORT, nodeEnv: env.NODE_ENV });
+});
+queue.start();
+
+function exit(log: Logger, code: number): Promise<void> {
+  // Let the last lines reach stdout before the process ends.
+  return new Promise((resolve) => {
+    log.on('finish', () => {
+      process.exit(code);
+    });
+    log.end();
+    resolve();
+  });
+}
+
+async function shutdown(reason: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info('shutting down', { reason });
+
+  const deadline = setTimeout(() => {
+    logger.error('shutdown took too long; closing the remaining connections', {
+      timeoutMs: SHUTDOWN_TIMEOUT_MS,
+    });
+    server.closeAllConnections();
+    void exit(logger, 1);
+  }, SHUTDOWN_TIMEOUT_MS);
+  deadline.unref();
+
+  try {
+    // Stops accepting connections, closes idle keep-alive ones, waits for the rest.
+    await new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve();
+      });
+    });
+    await queue.stop();
+    await pool.end();
+    clearTimeout(deadline);
+    logger.info('stopped');
+    await exit(logger, 0);
+  } catch (error) {
+    clearTimeout(deadline);
+    logger.error('shutdown failed', { error });
+    await exit(logger, 1);
+  }
+}
+
+process.once('SIGTERM', () => void shutdown('SIGTERM'));
+process.once('SIGINT', () => void shutdown('SIGINT'));
+process.on('unhandledRejection', (error) => {
+  logger.error('unhandled promise rejection', { error });
+  void shutdown('unhandled promise rejection');
+});
+process.on('uncaughtException', (error) => {
+  logger.error('uncaught exception', { error });
+  void shutdown('uncaught exception');
+});

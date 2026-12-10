@@ -19,5 +19,5 @@
     "rootDir": ".",
     "outDir": "dist"
   },
-  "include": ["src", "tests", "scripts", "tools"]
+  "include": ["src", "tests", "scripts", "tools", "prisma.config.ts"]
 }

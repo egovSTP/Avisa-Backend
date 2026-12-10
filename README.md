@@ -7,8 +7,9 @@ on the PDI. This repository holds the API and the delivery workers.
 Rules and conventions for anyone working here (people and Claude Code) are in
 [CLAUDE.md](CLAUDE.md). Architecture decisions are in [docs/adr](docs/adr).
 
-> Status: project scaffold (T0.1) and local infrastructure (T0.2). There are no routes,
-> database schema or workers yet.
+> Status: scaffold (T0.1), local infrastructure (T0.2) and the Express skeleton (T0.3):
+> health, OpenAPI, errors, validation and logging. No business routes, database schema,
+> authentication or workers yet.
 
 ## Prerequisites
 
@@ -24,7 +25,8 @@ npm ci
 cp infra/.env.example infra/.env   # choose local passwords
 npm run infra:up                   # PostgreSQL, Mailpit, Unitel simulator
 npm run infra:smoke                # check that all three answer
-cp .env.example .env      # then adjust the values (DATABASE_URL must match infra/.env)
+cp .env.example .env      # then adjust the values (the database URLs must match infra/.env)
+npm run db:migrate        # apply the migrations, as avisa_migrator
 npm run dev               # API process, restarts on change
 npm run dev:worker        # worker process, restarts on change
 ```
@@ -143,6 +145,73 @@ To start in a given behaviour instead, set the `SIM_*` variables in `infra/.env`
 `SIM_DELIVERY_OUTCOME`, `SIM_DELIVERY_DELAY_MS`; meanings in
 [infra/.env.example](infra/.env.example)) and run `npm run infra:up` again.
 
+## The API skeleton
+
+[src/app.ts](src/app.ts) builds the Express app without listening (tests drive it with
+supertest); [src/server.ts](src/server.ts) wires the dependencies, listens and shuts
+down.
+
+| Endpoint            | What it answers                                                      |
+| ------------------- | -------------------------------------------------------------------- |
+| `GET /health/live`  | 200 while the process is up                                          |
+| `GET /health/ready` | 200 when the database answers and pg-boss has started; 503 otherwise |
+| `GET /openapi.json` | The OpenAPI 3.1 document ("Avisa"), generated from the zod schemas   |
+
+The health endpoints stay outside the PDI authentication (ADR 0003). Where
+`/openapi.json` sits is for T1.2 to decide.
+
+**pg-boss and readiness.** The API starts pg-boss with `migrate: false` and
+`createSchema: false`: the runtime role `avisa_app` has data privileges only, so the
+`pgboss` schema must be installed by a migration run as `avisa_migrator`, followed by
+`GRANT USAGE ON SCHEMA pgboss TO avisa_app`. Until that migration exists (T1.4),
+`/health/ready` locally answers 503 with `"queue": "down"`, and the log shows
+`pg-boss could not start; retrying`. That is expected.
+
+**Errors** are RFC 9457 `application/problem+json`, with titles and details in pt-PT:
+
+```json
+{
+  "type": "urn:avisa:problem:validation-error",
+  "title": "Os dados do pedido não são válidos",
+  "status": 400,
+  "detail": "Corrija os campos indicados e repita o pedido.",
+  "instance": "/notifications",
+  "requestId": "6f1c…",
+  "errors": [{ "location": "body", "pointer": "/to", "detail": "Campo obrigatório." }]
+}
+```
+
+Throw a subclass of `AppError` ([src/http/errors.ts](src/http/errors.ts)), such as
+`NotFoundError` or `ConflictError`, with a pt-PT detail. A `ZodError` becomes a 400 with
+the failing fields; anything else becomes a 500 whose message and stack are shown only
+outside production (and always logged, redacted).
+
+**Validation and OpenAPI.** Describe a route once with zod (import `z` from
+`src/http/zod.ts`): `validate({ params, query, body })` checks the request and types
+`req`, and the same schemas go into the OpenAPI registry. A feature plugs in through
+`createApp({ features: [...] })`:
+
+```ts
+export const notificationsFeature: Feature = {
+  register(router, openapi) {
+    openapi.registerPath({ method: 'post', path: '/notifications', request: { body: … }, responses: { … } });
+    router.post('/notifications', validate({ body: createNotificationSchema }), async (req, res) => { … });
+  },
+};
+```
+
+**Logging** is winston, one JSON object per line on stdout, with the request id
+(`X-Request-Id` from the PDI, or a new UUID, echoed in the response) on every line of a
+request. The redaction layer ([src/logging/redact.ts](src/logging/redact.ts)) masks
+phone numbers (`99***45`) and e-mail addresses (`j***@example.org`) in every string,
+and replaces `Authorization` and `X-JWT-Assertion` headers and any field named `body`,
+`text`, `html` or `variables`. Request bodies are never logged.
+
+**Shutdown.** On SIGTERM or SIGINT, `/health/ready` turns 503, the server stops
+accepting connections and waits for the requests in flight, then pg-boss and the
+database pool stop and the process exits 0. After 25 seconds the remaining connections
+are cut and it exits 1.
+
 ## Testing and checks
 
 ```sh
@@ -153,8 +222,10 @@ npm run test:integration  # integration tests (tests/integration/**/*.int.test.t
 ```
 
 Run `npm run lint && npm run typecheck && npm test` before opening a pull request.
-Integration tests use a real PostgreSQL through Testcontainers and Mailpit for e-mail,
-so they need Docker; there are none yet.
+Every pull request and every push to `main` runs the CI pipeline: what it runs, how to
+reproduce each job and the branch protection settings are in [docs/ci.md](docs/ci.md).
+Integration tests need Docker: they start their own PostgreSQL 19 with Testcontainers
+(not the one from `infra:up`), and will use Mailpit for e-mail.
 
 ## Scripts
 
@@ -166,6 +237,11 @@ so they need Docker; there are none yet.
 | `lint`                      | ESLint (type-aware) and Prettier check; `format` rewrites with Prettier |
 | `typecheck`                 | Type-check source and tests                                             |
 | `test` / `test:integration` | Jest unit / integration tests                                           |
+| `test:coverage`             | Unit tests with a coverage report in `coverage/`                        |
+| `openapi:export`            | Write the OpenAPI document to `dist/openapi.json` (no database needed)  |
+| `db:migrate`                | Apply pending migrations (`prisma migrate deploy`, as avisa_migrator)   |
+| `db:migrate:dev`            | Create and apply a migration from `prisma/schema.prisma` (development)  |
+| `db:status`                 | Show which migrations are applied                                       |
 | `infra:up` / `infra:down`   | Start (and wait until healthy) / stop the local infrastructure          |
 | `infra:reset`               | Stop it and wipe its volumes: the local database starts empty again     |
 | `infra:logs`                | Follow the logs of the local infrastructure                             |
@@ -175,22 +251,30 @@ so they need Docker; there are none yet.
 
 ```text
 src/
-  server.ts        API entry point
+  app.ts           builds the Express app (no listen)
+  server.ts        API entry point: wiring, listen, graceful shutdown
   worker.ts        worker entry point
   config/          environment validation (env.ts)
+  http/            errors (AppError), problem+json, OpenAPI, zod with pt-PT messages
+  logging/         winston logger, request context, redaction
   modules/<feature>/{routes,service,repository,schemas}.ts
   channels/sms|email|inapp/
   queue/           pg-boss setup and job definitions
   db/              Prisma client and repositories (the only place allowed to import it)
   auth/            PDI token verification
-  middleware/      Express middleware
+  middleware/      request id, request log, validate(), 404 and error handler
 tests/
-  integration/     *.int.test.ts against real services
+  integration/     *.int.test.ts against real services (supertest, Testcontainers)
   tooling/         tests of the project's own tooling rules
+prisma/            schema.prisma and migrations/ (see docs/data-model.md)
 infra/             local development infrastructure (docker-compose.yml, Postgres init)
-scripts/           development scripts (smoke-infra.ts)
+scripts/           development scripts (smoke-infra.ts, export-openapi.ts)
 tools/unitel-sim/  Unitel A2P simulator (an npm workspace; never deployed)
+.github/           CI workflow and its shared setup action
+Dockerfile         one image for the API (default command) and the worker
 docs/
+  ci.md            the CI pipeline and branch protection settings
+  data-model.md    tables, ER diagram, privileges and retention
   adr/             architecture decision records
   proposal/        the original proposal (v1.0)
 ```
