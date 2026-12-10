@@ -1,0 +1,4 @@
+dist/
+coverage/
+docs/proposal/
+package-lock.json
