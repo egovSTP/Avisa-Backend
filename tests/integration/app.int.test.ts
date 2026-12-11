@@ -10,6 +10,7 @@ import { ConflictError } from '../../src/http/errors.js';
 import type { Problem } from '../../src/http/problem.js';
 import { z } from '../../src/http/zod.js';
 import { validate } from '../../src/middleware/validate.js';
+import { fakeAuthenticators, govpayPrincipal } from '../support/auth.js';
 import { captureLogs, type CapturedLogs } from './support/logs.js';
 
 interface OpenApiDocument {
@@ -32,6 +33,8 @@ const body = z
 
 /** Routes that exist only in these tests, plugged in the way features will be. */
 const testFeature: Feature = {
+  basePath: '/test',
+  access: 'pdi',
   register(router, openapi) {
     openapi.registerPath({
       method: 'post',
@@ -43,19 +46,19 @@ const testFeature: Feature = {
       },
       responses: { 202: { description: 'Aceite.' } },
     });
-    router.post('/test/:id/messages', validate({ params, query, body }), (req, res) => {
+    router.post('/:id/messages', validate({ params, query, body }), (req, res) => {
       // Typed from the schemas: params.id is a string, query.dryRun has its default.
       res
         .status(202)
         .json({ id: req.params.id, dryRun: req.query.dryRun, channel: req.body.channel });
     });
-    router.get('/test/conflict', () => {
+    router.get('/conflict', () => {
       throw new ConflictError('Já existe uma notificação com esta chave de idempotência.');
     });
-    router.get('/test/zod', () => {
+    router.get('/zod', () => {
       z.object({ count: z.number() }).parse({ count: 'many' });
     });
-    router.get('/test/crash', () => {
+    router.get('/crash', () => {
       return Promise.reject(new Error('lost the connection to 9912345'));
     });
   },
@@ -63,12 +66,16 @@ const testFeature: Feature = {
 
 let logs: CapturedLogs;
 
+/** Authentication has its own tests (src/auth); here every request is this system. */
+const SYSTEM = govpayPrincipal();
+
 function build(overrides: Partial<AppDeps> = {}, nodeEnv: Env['NODE_ENV'] = 'test') {
   logs = captureLogs();
   return createApp({
     nodeEnv,
     logger: logs.logger,
     readiness: [{ name: 'database', check: () => Promise.resolve() }],
+    authenticators: fakeAuthenticators(SYSTEM),
     features: [testFeature],
     ...overrides,
   });

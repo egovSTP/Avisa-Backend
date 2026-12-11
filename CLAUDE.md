@@ -7,9 +7,12 @@ workers: Node.js LTS, TypeScript (strict), Express 5, PostgreSQL, Prisma, pg-bos
 
 ## Non-negotiable rules
 
-1. Requests only come through the PDI. Every route except /health verifies the
-   JWT that WSO2 forwards and maps it to a registered system. A request without it
-   is rejected. Never trust a system or user id taken from the body or query.
+1. Two ways in (ADR 0004). State systems call the exposed API (/notifications)
+   only through the PDI, with the API key Avisa issued them (X-API-Key; only its
+   hash is stored). Avisa-Frontend (/admin, /me) calls Avisa directly with the
+   user's Autentica token. Every route except /health and /openapi.json is
+   authenticated one way or the other; anything else is rejected. Never trust a
+   system or user id taken from the body or query.
 2. The API never sends anything itself. POST /notifications validates, stores and
    enqueues in one transaction, then answers 202. Workers deliver.
 3. Per channel, a delivery moves queued -> sent -> delivered | failed and every
@@ -24,7 +27,8 @@ workers: Node.js LTS, TypeScript (strict), Express 5, PostgreSQL, Prisma, pg-bos
    j***@example.org); message bodies are never logged. Content is purged after the
    retention period; the delivery record stays.
 7. Secrets (Unitel, SMTP, webhook secrets) come from environment variables (a vault
-   in production). Never commit secrets; never log tokens.
+   in production). Never commit secrets; never log tokens or API keys (the key's
+   prefix is fine).
 8. No foreign cloud services in the core: no Firebase, no hosted queues.
 
 ## Conventions

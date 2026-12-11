@@ -2,6 +2,8 @@ import { EnvValidationError, parseEnv } from './env.js';
 
 const valid = {
   DATABASE_URL: 'postgresql://avisa:secret-password@localhost:5432/avisa',
+  AUTENTICA_ISSUER: 'https://autentica.gov.st/realms/gov',
+  AUTENTICA_CLIENT_ID: 'avisa',
 };
 
 function validationError(raw: Record<string, string | undefined>): EnvValidationError {
@@ -24,7 +26,7 @@ describe('parseEnv', () => {
   });
 
   it('treats an empty value as missing', () => {
-    const error = validationError({ DATABASE_URL: '  ' });
+    const error = validationError({ ...valid, DATABASE_URL: '  ' });
 
     expect(error.problems).toEqual(['DATABASE_URL: is required but missing']);
   });
@@ -35,15 +37,17 @@ describe('parseEnv', () => {
     expect(error.problems).toEqual(
       expect.arrayContaining([
         'DATABASE_URL: is required but missing',
+        'AUTENTICA_ISSUER: is required but missing',
+        'AUTENTICA_CLIENT_ID: is required but missing',
         'PORT: must be a whole number between 1 and 65535',
         'NODE_ENV: must be one of: development, test, production',
       ]),
     );
-    expect(error.problems).toHaveLength(3);
+    expect(error.problems).toHaveLength(5);
   });
 
   it('never echoes the values it rejects', () => {
-    const error = validationError({ DATABASE_URL: 'mysql://root:hunter2@db/avisa' });
+    const error = validationError({ ...valid, DATABASE_URL: 'mysql://root:hunter2@db/avisa' });
 
     expect(error.problems).toEqual([
       'DATABASE_URL: must be a PostgreSQL connection URL (postgresql://...)',
@@ -57,6 +61,16 @@ describe('parseEnv', () => {
       PORT: 3000,
       LOG_LEVEL: 'info',
       DATABASE_URL: valid.DATABASE_URL,
+      API_KEY_HEADER: 'X-API-Key',
+      PDI_GATEWAY_SECRET_HEADER: 'x-pdi-gateway-secret',
+      AUTENTICA_ISSUER: valid.AUTENTICA_ISSUER,
+      AUTENTICA_CLIENT_ID: 'avisa',
+      AUTENTICA_JWT_ALGORITHMS: ['RS256'],
+      AUTH_CLOCK_TOLERANCE_SECONDS: 30,
+      AUTH_SERVICE_ACCOUNT_PREFIX: 'service-account-',
+      AUTH_CLAIM_INSTITUTION_ID: ['institutionId', 'institution_id'],
+      AUTH_ROLE_ADMIN: 'avisa-admin',
+      AUTH_ROLE_INSTITUTION_MANAGER: 'avisa-institution-manager',
     });
   });
 
@@ -64,5 +78,34 @@ describe('parseEnv', () => {
     const env = parseEnv({ ...valid, NODE_ENV: 'production', PORT: '8080', LOG_LEVEL: 'debug' });
 
     expect(env).toMatchObject({ NODE_ENV: 'production', PORT: 8080, LOG_LEVEL: 'debug' });
+  });
+
+  it('parses the PDI allowlist and refuses anything that is not an IP or CIDR block', () => {
+    expect(
+      parseEnv({ ...valid, PDI_ALLOWED_IPS: '10.0.0.3, 10.20.0.0/16 ,2001:db8::/32' })
+        .PDI_ALLOWED_IPS,
+    ).toEqual(['10.0.0.3', '10.20.0.0/16', '2001:db8::/32']);
+
+    for (const bad of ['10.0.0.0/33', 'gateway.pdi', '10.0.0.1/8/1', '::1/129']) {
+      expect(validationError({ ...valid, PDI_ALLOWED_IPS: bad }).problems).toEqual([
+        'PDI_ALLOWED_IPS: must be a comma-separated list of IP addresses or CIDR blocks',
+      ]);
+    }
+  });
+
+  it('refuses a short PDI gateway secret without echoing it', () => {
+    const error = validationError({ ...valid, PDI_GATEWAY_SECRET: 'short-secret' });
+
+    expect(error.problems).toEqual([
+      'PDI_GATEWAY_SECRET: must be at least 32 characters (e.g. openssl rand -hex 32)',
+    ]);
+    expect(error.message).not.toContain('short-secret');
+  });
+
+  it('refuses an invalid API key header name', () => {
+    expect(parseEnv({ ...valid, API_KEY_HEADER: 'X-Avisa-Key' }).API_KEY_HEADER).toBe(
+      'X-Avisa-Key',
+    );
+    expect(validationError({ ...valid, API_KEY_HEADER: 'X API Key' }).problems).toHaveLength(1);
   });
 });

@@ -1,6 +1,8 @@
 # 0003. Access only through the PDI
 
-- Status: accepted
+- Status: accepted; amended by [0004](0004-how-identity-reaches-avisa.md): systems are
+  identified by an Avisa API key instead of the backend JWT, and Avisa-Frontend calls
+  Avisa directly with the user's Autentica token
 - Date: 2026-12-10
 
 ## Context

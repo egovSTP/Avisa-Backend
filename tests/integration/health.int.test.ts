@@ -9,6 +9,7 @@ import { getConstructionPlans } from 'pg-boss';
 import request from 'supertest';
 import type { Express } from 'express';
 import { createApp } from '../../src/app.js';
+import { refuseAllAuthenticators } from '../../src/auth/index.js';
 import { createPool, databaseCheck } from '../../src/db/pool.js';
 import type { Problem } from '../../src/http/problem.js';
 import {
@@ -49,6 +50,7 @@ beforeAll(async () => {
     nodeEnv: 'test',
     logger,
     readiness: [databaseCheck(pool), queueCheck(queue)],
+    authenticators: refuseAllAuthenticators(),
   });
 }, DATABASE_SETUP_TIMEOUT_MS);
 
@@ -88,6 +90,7 @@ describe('health with PostgreSQL and pg-boss', () => {
           nodeEnv: 'test',
           logger,
           readiness: [databaseCheck(pool), queueCheck(notInstalled)],
+          authenticators: refuseAllAuthenticators(),
         }),
       ).get('/health/ready');
 

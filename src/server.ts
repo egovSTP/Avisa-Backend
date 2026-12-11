@@ -7,9 +7,11 @@
  * SHUTDOWN_TIMEOUT_MS, the remaining connections are cut and the process exits 1.
  */
 import { createApp } from './app.js';
+import { authConfigFromEnv, createAuthenticators } from './auth/index.js';
 import { loadEnvOrExit } from './config/env.js';
 import { createPool, databaseCheck } from './db/pool.js';
 import { features } from './features.js';
+import { pgApiKeyRepository } from './modules/api-keys/repository.js';
 import { createLogger, type Logger } from './logging/logger.js';
 import { createQueueRuntime, queueCheck } from './queue/boss.js';
 
@@ -26,6 +28,21 @@ const queue = createQueueRuntime({
   logger,
 });
 
+const authConfig = authConfigFromEnv(env);
+if (
+  env.NODE_ENV === 'production' &&
+  authConfig.apiKey.allowedIps === undefined &&
+  authConfig.apiKey.gatewaySecret === undefined
+) {
+  // ADR 0004: without them, a leaked API key works without going through the PDI.
+  logger.warn('PDI source checks are off: set PDI_ALLOWED_IPS or PDI_GATEWAY_SECRET');
+}
+const authenticators = createAuthenticators({
+  config: authConfig,
+  apiKeys: pgApiKeyRepository(pool),
+  logger,
+});
+
 let shuttingDown = false;
 
 const app = createApp({
@@ -33,6 +50,7 @@ const app = createApp({
   logger,
   readiness: [databaseCheck(pool), queueCheck(queue)],
   isShuttingDown: () => shuttingDown,
+  authenticators,
   features,
 });
 

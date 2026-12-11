@@ -2,7 +2,7 @@
  * Redaction of personal data and secrets before anything is logged (CLAUDE.md, rules 6 and 7).
  *
  * - Fields named body, text, html or variables (message content) are replaced whole.
- * - Authorization, X-JWT-Assertion and other credential headers are replaced whole.
+ * - Authorization, X-API-Key, X-JWT-Assertion, X-PDI-Gateway-Secret and other credential headers are replaced whole.
  * - In every other string, e-mail addresses keep the first letter of the local part
  *   (j***@example.org) and phone numbers keep their first two and last two digits
  *   (99***45).
@@ -24,6 +24,8 @@ const SECRET_FIELDS = new Set([
   'authorization',
   'proxy-authorization',
   'x-jwt-assertion',
+  'x-pdi-gateway-secret',
+  'x-api-key',
   'cookie',
   'set-cookie',
 ]);

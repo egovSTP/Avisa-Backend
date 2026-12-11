@@ -80,7 +80,8 @@ model Institution {
   @@map("institutions")
 }
 
-/// A State system allowed to send: one PDI (WSO2) application.
+/// A State system allowed to send. It calls the exposed API through the PDI with one of
+/// its API keys (system_api_keys, ADR 0004).
 model System {
   id                    String           @id @default(dbgenerated("uuidv7()")) @db.Uuid
   /// Stable lower-case slug, e.g. govpay. Used in logs and metrics.
@@ -89,9 +90,10 @@ model System {
   displayName           String           @map("display_name")
   institutionId         String           @map("institution_id")
   institution           Institution      @relation(fields: [institutionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  /// The WSO2 application's id: the stable key a backend JWT is mapped to (T1.2).
-  wso2ApplicationId     String           @unique @map("wso2_application_id")
-  /// The application's OAuth client id (consumer key), when the token carries only that.
+  /// The system's application on the PDI (WSO2), for reference and support. Not used to
+  /// authenticate: the API key does that.
+  wso2ApplicationId     String?          @unique @map("wso2_application_id")
+  /// That application's OAuth client id (consumer key), for reference.
   wso2ClientId          String?          @unique @map("wso2_client_id")
   status                SystemStatus     @default(active)
   /// Where delivery status changes are posted, unless the notification gives its own.
@@ -112,6 +114,7 @@ model System {
   updatedAt             DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   smsSenders    SystemSmsSender[] @relation("SystemSmsSenders")
+  apiKeys       SystemApiKey[]
   templates     Template[]
   notifications Notification[]
   usage         UsageDaily[]
@@ -119,6 +122,30 @@ model System {
   @@index([institutionId])
   @@index([emailSenderOverrideId])
   @@map("systems")
+}
+
+/// A key a system sends on the exposed API (X-API-Key), issued by Avisa (ADR 0004).
+/// Only its SHA-256 hash is stored: the key itself is shown once, when it is issued.
+/// Never deleted: a key is revoked, and the row stays for the audit trail.
+model SystemApiKey {
+  id         String    @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  systemId   String    @map("system_id") @db.Uuid
+  system     System    @relation(fields: [systemId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  /// The key's first characters (avisa_ and 8 more), to recognise it in lists and logs. Not secret.
+  prefix     String    @unique
+  /// SHA-256 of the whole key, lower-case hex: what each request is checked against.
+  keyHash    String    @unique @map("key_hash")
+  /// What it is for, e.g. "produção" or "staging".
+  label      String
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  /// Optional end of validity; null means until revoked.
+  expiresAt  DateTime? @map("expires_at") @db.Timestamptz(6)
+  /// Updated at most once a minute, so a busy system does not write on every request.
+  lastUsedAt DateTime? @map("last_used_at") @db.Timestamptz(6)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(6)
+
+  @@index([systemId])
+  @@map("system_api_keys")
 }
 
 /// A Sender ID registered at Unitel.

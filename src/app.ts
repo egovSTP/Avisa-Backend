@@ -4,12 +4,17 @@
  *
  * Order matters:
  *   helmet, request id, request log      every request
- *   GET /health/*, GET /openapi.json     public: outside the PDI authentication
- *   express.json, features               behind the PDI authentication (T1.2 adds it here)
+ *   GET /health/*, GET /openapi.json     public: outside authentication
+ *   each feature, at its basePath        authenticator for its access (ADR 0004), then
+ *                                        express.json, then its routes
  *   404, error handler                   problem+json for everything that goes wrong
+ *
+ * Authentication runs before the body is parsed, so an anonymous caller cannot make
+ * Avisa read a body at all.
  */
 import express, { Router } from 'express';
 import helmet from 'helmet';
+import type { Access, Authenticators } from './auth/authenticators.js';
 import type { Env } from './config/env.js';
 import {
   buildOpenApiDocument,
@@ -25,8 +30,16 @@ import type { ReadinessCheck } from './modules/health/service.js';
 
 export const BODY_LIMIT = '256kb';
 
-/** A feature module: mounts its routes and describes them in the OpenAPI document. */
+/**
+ * A feature module: mounts its routes and describes them in the OpenAPI document.
+ * Its router is mounted at basePath behind the authenticator for access, so every
+ * route of the feature is authenticated; routes inside are relative to basePath
+ * (OpenAPI paths are not: register them in full).
+ */
 export interface Feature {
+  /** e.g. /notifications. Two features must not share one. */
+  basePath: `/${string}`;
+  access: Access;
   register(router: Router, openapi: OpenAPIRegistry): void;
 }
 
@@ -36,6 +49,8 @@ export interface AppDeps {
   readiness: readonly ReadinessCheck[];
   /** True once shutdown has begun: /health/ready then answers 503. */
   isShuttingDown?: () => boolean;
+  /** One authenticator per access; createAuthenticators() in production. */
+  authenticators: Authenticators;
   features?: readonly Feature[];
 }
 
@@ -64,9 +79,12 @@ export function createApp(deps: AppDeps): express.Express {
   );
 
   const api = Router();
-  api.use(express.json({ limit: BODY_LIMIT }));
   for (const feature of deps.features ?? []) {
-    feature.register(api, openapi);
+    const router = Router();
+    router.use(deps.authenticators[feature.access]);
+    router.use(express.json({ limit: BODY_LIMIT }));
+    feature.register(router, openapi);
+    api.use(feature.basePath, router);
   }
 
   // Built once every feature has registered its paths.

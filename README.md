@@ -7,9 +7,8 @@ on the PDI. This repository holds the API and the delivery workers.
 Rules and conventions for anyone working here (people and Claude Code) are in
 [CLAUDE.md](CLAUDE.md). Architecture decisions are in [docs/adr](docs/adr).
 
-> Status: scaffold (T0.1), local infrastructure (T0.2) and the Express skeleton (T0.3):
-> health, OpenAPI, errors, validation and logging. No business routes, database schema,
-> authentication or workers yet.
+> Status: scaffold (T0.1), local infrastructure (T0.2), the Express skeleton (T0.3),
+> the data model (T1.1) and authentication (T1.2). No business routes or workers yet.
 
 ## Prerequisites
 
@@ -157,8 +156,39 @@ down.
 | `GET /health/ready` | 200 when the database answers and pg-boss has started; 503 otherwise |
 | `GET /openapi.json` | The OpenAPI 3.1 document ("Avisa"), generated from the zod schemas   |
 
-The health endpoints stay outside the PDI authentication (ADR 0003). Where
-`/openapi.json` sits is for T1.2 to decide.
+The health endpoints and `/openapi.json` are the only public routes. Everything else is
+authenticated (ADR 0004).
+
+**Authentication** ([src/auth](src/auth), [ADR 0004](docs/adr/0004-how-identity-reaches-avisa.md))
+has two ways in, and each feature declares one as its `access`:
+
+| `access`   | Routes           | Credential                                                     |
+| ---------- | ---------------- | -------------------------------------------------------------- |
+| `pdi`      | `/notifications` | `X-API-Key`: the system's Avisa API key, through the PDI       |
+| `frontend` | `/admin`, `/me`  | `Authorization: Bearer` with the user's Autentica access token |
+
+The authenticator puts a typed principal on `req.principal`: `{kind: 'system',
+systemId, institutionId, apiKeyPrefix}` or `{kind: 'user', userId, roles,
+institutionId}`. Guards (`requireSystem()`, `requireUser()`, `requireAdmin(roles)`,
+`requireInstitutionManager(roles)`) answer 403. Header names, the Autentica issuer and
+client, claim names and role names are configuration (the `API_KEY_HEADER`, `PDI_*`,
+`AUTENTICA_*` and `AUTH_*` variables in `.env.example`). Tests use real keys held in
+memory and mint Autentica tokens with a local key pair; see
+[tests/support/auth.ts](tests/support/auth.ts).
+
+**API keys.** A system gets its key from Avisa, then registers on the PDI as usual;
+WSO2 checks its PDI token and passes the call on with the key. Avisa stores only the
+key's SHA-256 hash and a public prefix (`avisa_` and 8 characters). Until the admin API
+(T4.1) exists, use the CLI (in the container image: `node dist/cli/api-keys.js`):
+
+```sh
+npm run api-keys -- issue govpay "produção" --expires 2027-12-31   # prints the key once
+npm run api-keys -- list govpay
+npm run api-keys -- revoke avisa_Ab3dE6fG
+```
+
+Several keys can be active at once, so a system can rotate without downtime: issue the
+new key, deploy it, then revoke the old one.
 
 **pg-boss and readiness.** The API starts pg-boss with `migrate: false` and
 `createSchema: false`: the runtime role `avisa_app` has data privileges only, so the
@@ -189,13 +219,16 @@ outside production (and always logged, redacted).
 **Validation and OpenAPI.** Describe a route once with zod (import `z` from
 `src/http/zod.ts`): `validate({ params, query, body })` checks the request and types
 `req`, and the same schemas go into the OpenAPI registry. A feature plugs in through
-`createApp({ features: [...] })`:
+`createApp({ features: [...] })`. A feature's routes are relative to its `basePath`,
+and they all sit behind the authenticator for its `access`:
 
 ```ts
 export const notificationsFeature: Feature = {
+  basePath: '/notifications',
+  access: 'pdi',
   register(router, openapi) {
     openapi.registerPath({ method: 'post', path: '/notifications', request: { body: … }, responses: { … } });
-    router.post('/notifications', validate({ body: createNotificationSchema }), async (req, res) => { … });
+    router.post('/', requireSystem(), validate({ body: createNotificationSchema }), async (req, res) => { … });
   },
 };
 ```
@@ -204,7 +237,7 @@ export const notificationsFeature: Feature = {
 (`X-Request-Id` from the PDI, or a new UUID, echoed in the response) on every line of a
 request. The redaction layer ([src/logging/redact.ts](src/logging/redact.ts)) masks
 phone numbers (`99***45`) and e-mail addresses (`j***@example.org`) in every string,
-and replaces `Authorization` and `X-JWT-Assertion` headers and any field named `body`,
+and replaces `Authorization`, `X-API-Key`, `X-JWT-Assertion` and `X-PDI-Gateway-Secret` headers and any field named `body`,
 `text`, `html` or `variables`. Request bodies are never logged.
 
 **Shutdown.** On SIGTERM or SIGINT, `/health/ready` turns 503, the server stops
@@ -255,16 +288,18 @@ src/
   server.ts        API entry point: wiring, listen, graceful shutdown
   worker.ts        worker entry point
   config/          environment validation (env.ts)
+  cli/             operator commands (api-keys.ts)
   http/            errors (AppError), problem+json, OpenAPI, zod with pt-PT messages
   logging/         winston logger, request context, redaction
   modules/<feature>/{routes,service,repository,schemas}.ts
   channels/sms|email|inapp/
   queue/           pg-boss setup and job definitions
   db/              Prisma client and repositories (the only place allowed to import it)
-  auth/            PDI token verification
+  auth/            authentication: system API keys, Autentica tokens, principal, guards
   middleware/      request id, request log, validate(), 404 and error handler
 tests/
   integration/     *.int.test.ts against real services (supertest, Testcontainers)
+  support/         shared test helpers (auth.ts: test tokens and key sets)
   tooling/         tests of the project's own tooling rules
 prisma/            schema.prisma and migrations/ (see docs/data-model.md)
 infra/             local development infrastructure (docker-compose.yml, Postgres init)

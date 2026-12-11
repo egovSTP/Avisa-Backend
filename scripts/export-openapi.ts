@@ -12,6 +12,7 @@ import type { AddressInfo } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import winston from 'winston';
 import { createApp } from '../src/app.js';
+import { refuseAllAuthenticators } from '../src/auth/index.js';
 import { features } from '../src/features.js';
 import { createLogger } from '../src/logging/logger.js';
 
@@ -23,7 +24,14 @@ const logger = createLogger({
   // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment
   transports: [new winston.transports.Console({ silent: true })],
 });
-const app = createApp({ nodeEnv: 'production', logger, readiness: [], features });
+// Only GET /openapi.json is called, so no request is ever authenticated here.
+const app = createApp({
+  nodeEnv: 'production',
+  logger,
+  readiness: [],
+  authenticators: refuseAllAuthenticators(),
+  features,
+});
 
 const server = app.listen(0, '127.0.0.1');
 await new Promise<void>((done) => server.once('listening', done));

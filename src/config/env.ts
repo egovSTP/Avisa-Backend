@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { z } from 'zod';
 
 /**
@@ -7,7 +8,78 @@ import { z } from 'zod';
  * Every variable is documented in .env.example. Add new variables in both places.
  * Values are never echoed back in error messages: some of them hold credentials.
  */
+
+/** Comma-separated list; blanks around items and empty items are dropped. */
+const csv = (message = 'must be a comma-separated list') =>
+  z.string({ error: message }).transform((value) =>
+    value
+      .split(',')
+      .map((item) => item.trim())
+      .filter((item) => item !== ''),
+  );
+
+const httpUrl = (message = 'must be an http(s) URL') =>
+  z.url({ protocol: /^https?$/, error: message });
+
+const seconds = (max: number) =>
+  z.coerce
+    .number({ error: `must be a whole number of seconds between 0 and ${String(max)}` })
+    .int(`must be a whole number of seconds between 0 and ${String(max)}`)
+    .min(0, `must be a whole number of seconds between 0 and ${String(max)}`)
+    .max(max, `must be a whole number of seconds between 0 and ${String(max)}`);
+
+/** An IP address or a CIDR block (10.0.0.0/24, 2001:db8::/32). */
+function isIpOrCidr(entry: string): boolean {
+  const [address = '', prefix, ...rest] = entry.split('/');
+  const family = isIP(address);
+  if (family === 0 || rest.length > 0) return false;
+  if (prefix === undefined) return true;
+  if (!/^\d{1,3}$/.test(prefix)) return false;
+  return Number(prefix) <= (family === 4 ? 32 : 128);
+}
+
+const headerName = z
+  .string()
+  .regex(/^[A-Za-z0-9-]+$/, 'must be an HTTP header name (letters, digits and dashes)')
+  .transform((name) => name.toLowerCase());
+
+/**
+ * Authentication (ADR 0004). Two ways in:
+ * - API_KEY_HEADER, PDI_*: State systems on the exposed API, through the PDI, with the
+ *   API key Avisa issued them; optional checks that the call came from the PDI.
+ * - AUTENTICA_*: the user's own Autentica (Keycloak) access token, sent by Avisa-Frontend.
+ */
+const authSchema = {
+  API_KEY_HEADER: z
+    .string()
+    .regex(/^[A-Za-z0-9-]+$/, 'must be an HTTP header name (letters, digits and dashes)')
+    .default('X-API-Key'),
+  PDI_ALLOWED_IPS: csv()
+    .refine((entries) => entries.every(isIpOrCidr), {
+      error: 'must be a comma-separated list of IP addresses or CIDR blocks',
+    })
+    .optional(),
+  PDI_GATEWAY_SECRET: z
+    .string()
+    .min(32, 'must be at least 32 characters (e.g. openssl rand -hex 32)')
+    .optional(),
+  PDI_GATEWAY_SECRET_HEADER: headerName.default('x-pdi-gateway-secret'),
+
+  AUTENTICA_ISSUER: httpUrl(),
+  AUTENTICA_JWKS_URL: httpUrl().optional(),
+  AUTENTICA_CLIENT_ID: z.string({ error: 'is required' }).min(1, 'is required'),
+  AUTENTICA_AUDIENCE: z.string().optional(),
+  AUTENTICA_JWT_ALGORITHMS: csv().default(['RS256']),
+
+  AUTH_CLOCK_TOLERANCE_SECONDS: seconds(300).default(30),
+  AUTH_SERVICE_ACCOUNT_PREFIX: z.string().default('service-account-'),
+  AUTH_CLAIM_INSTITUTION_ID: csv().default(['institutionId', 'institution_id']),
+  AUTH_ROLE_ADMIN: z.string().default('avisa-admin'),
+  AUTH_ROLE_INSTITUTION_MANAGER: z.string().default('avisa-institution-manager'),
+};
+
 const envSchema = z.object({
+  ...authSchema,
   NODE_ENV: z
     .enum(['development', 'test', 'production'], {
       error: 'must be one of: development, test, production',
