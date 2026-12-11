@@ -302,6 +302,37 @@ describe('OpenAPI', () => {
   });
 });
 
+describe('Swagger UI', () => {
+  it('serves the page and its assets at /docs, loading /openapi.json', async () => {
+    const app = build({ apiDocs: true });
+
+    const page = await request(app).get('/docs/');
+    expect(page.status).toBe(200);
+    expect(page.headers['content-type']).toMatch(/^text\/html/);
+    expect(page.text).toContain('<title>Avisa — API</title>');
+    // helmet's Content-Security-Policy allows scripts from this origin only: the page must
+    // load every script from a file here, none inline and none from elsewhere.
+    expect(page.headers['content-security-policy']).toContain("script-src 'self'");
+    const scripts = page.text.match(/<script[^>]*>/g) ?? [];
+    expect(scripts.length).toBeGreaterThan(0);
+    for (const tag of scripts) expect(tag).toMatch(/src="\.\/[\w.-]+\.js"/);
+
+    const init = await request(app).get('/docs/swagger-ui-init.js');
+    expect(init.status).toBe(200);
+    expect(init.text).toContain('"url": "/openapi.json"');
+
+    const bundle = await request(app).get('/docs/swagger-ui-bundle.js');
+    expect(bundle.status).toBe(200);
+  });
+
+  it('is not served unless enabled', async () => {
+    const res = await request(build()).get('/docs/');
+
+    expect(res.status).toBe(404);
+    expect(res.headers['content-type']).toMatch(PROBLEM_JSON);
+  });
+});
+
 describe('health without dependencies', () => {
   it('reports live', async () => {
     const res = await request(build()).get('/health/live');

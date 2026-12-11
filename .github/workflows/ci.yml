@@ -167,9 +167,9 @@ jobs:
           # The worker validates its configuration and reports.
           docker run --rm --env-file check.env "${IMAGE}" node dist/worker.js
           # The API answers /health/live without any dependency.
-          docker run -d --name api-check -p 3000:3000 --env-file check.env "${IMAGE}"
+          docker run -d --name api-check -p 4000:4000 --env-file check.env "${IMAGE}"
           for attempt in $(seq 1 20); do
-            if curl -fsS http://localhost:3000/health/live; then echo; break; fi
+            if curl -fsS http://localhost:4000/health/live; then echo; break; fi
             if [ "${attempt}" = 20 ]; then docker logs api-check; exit 1; fi
             sleep 1
           done

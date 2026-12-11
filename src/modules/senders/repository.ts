@@ -1,0 +1,97 @@
+/**
+ * The senders a system may use, for POST /notifications (CLAUDE.md, rule 5). The admin
+ * API that assigns them comes in T4.1.
+ *
+ * - SMS: the Sender IDs assigned to the system (system_sms_senders), and its default.
+ * - E-mail: the system's own sender (override), else its institution's default. When
+ *   neither is set, the worker uses the global default from configuration (T2.4).
+ */
+import type { Queryable } from '../../db/transaction.js';
+
+export interface SenderRecord {
+  id: string;
+  /** Sender ID for SMS, address for e-mail. */
+  name: string;
+  active: boolean;
+}
+
+export interface EmailSenderOptions {
+  /** The system's own sender (systems.email_sender_override_id). */
+  override: SenderRecord | null;
+  /** Its institution's default (institutions.default_email_sender_id). */
+  institutionDefault: SenderRecord | null;
+}
+
+export interface SenderLookup {
+  /** The SMS sender with this Sender ID, only if it is assigned to the system. */
+  findAssignedSmsSender(systemId: string, name: string): Promise<SenderRecord | null>;
+  /** The system's default SMS sender, if it has one. */
+  findDefaultSmsSender(systemId: string): Promise<SenderRecord | null>;
+  findEmailSenderOptions(systemId: string): Promise<EmailSenderOptions>;
+}
+
+interface SenderRow {
+  id: string;
+  name: string;
+  active: boolean;
+}
+
+interface EmailOptionsRow {
+  override_id: string | null;
+  override_address: string | null;
+  override_active: boolean | null;
+  default_id: string | null;
+  default_address: string | null;
+  default_active: boolean | null;
+}
+
+function sender(
+  id: string | null,
+  name: string | null,
+  active: boolean | null,
+): SenderRecord | null {
+  return id === null || name === null ? null : { id, name, active: active === true };
+}
+
+export function pgSenderLookup(db: Queryable): SenderLookup {
+  return {
+    async findAssignedSmsSender(systemId, name) {
+      const { rows } = await db.query<SenderRow>(
+        `SELECT s.id, s.name, s.active
+           FROM system_sms_senders a JOIN sms_senders s ON s.id = a.sms_sender_id
+          WHERE a.system_id = $1 AND s.name = $2`,
+        [systemId, name],
+      );
+      return rows[0] ?? null;
+    },
+
+    async findDefaultSmsSender(systemId) {
+      const { rows } = await db.query<SenderRow>(
+        `SELECT s.id, s.name, s.active
+           FROM systems y JOIN sms_senders s ON s.id = y.default_sms_sender_id
+          WHERE y.id = $1`,
+        [systemId],
+      );
+      return rows[0] ?? null;
+    },
+
+    async findEmailSenderOptions(systemId) {
+      const { rows } = await db.query<EmailOptionsRow>(
+        `SELECT o.id AS override_id, o.address AS override_address, o.active AS override_active,
+                d.id AS default_id, d.address AS default_address, d.active AS default_active
+           FROM systems y
+           JOIN institutions i ON i.id = y.institution_id
+           LEFT JOIN email_senders o ON o.id = y.email_sender_override_id
+           LEFT JOIN email_senders d ON d.id = i.default_email_sender_id
+          WHERE y.id = $1`,
+        [systemId],
+      );
+      const row = rows[0];
+      if (row === undefined) return { override: null, institutionDefault: null };
+      return {
+        override: sender(row.override_id, row.override_address, row.override_active),
+        institutionDefault: sender(row.default_id, row.default_address, row.default_active),
+      };
+    },
+  };
+}

@@ -100,6 +100,8 @@ erDiagram
         uuid id PK
         uuid system_id FK
         text idempotency_key "unique per system"
+        text request_hash "SHA-256 of the request"
+        text reference "the caller's own id"
         text recipient_phone
         text recipient_email
         text recipient_user_id
@@ -174,7 +176,7 @@ erDiagram
 | `email_senders`         | A mailbox Avisa sends from, with the name of its SMTP credential. Used as an institution's default or a system's override.          |
 | `templates`             | A message template owned by one system, addressed by a key unique within that system.                                               |
 | `template_versions`     | An immutable version of a template: declared variables and content per channel. Its channels are those with content.                |
-| `notifications`         | One accepted request: system, idempotency key, recipient, template version (or none for raw text) and optional callback.            |
+| `notifications`         | One accepted request: system, idempotency key and request hash, the caller's reference, recipient, template version, callback.      |
 | `notification_contents` | The personal content of a notification (variables, rendered text per channel), deleted whole by the retention purge.                |
 | `deliveries`            | One channel of one notification: status, sender used, provider reference, attempts, last error, SMS parts, timestamps.              |
 | `delivery_events`       | Append-only history of every status change of a delivery, with the provider's raw status code. Never the message body.              |
@@ -187,7 +189,8 @@ Some of these come from Prisma. The others are hand-written SQL at the end of th
 migration, because Prisma cannot express them.
 
 - **Idempotency:** `notifications (system_id, idempotency_key)` is unique. A second insert with
-  the same key for the same system fails, and the API then returns the original notification.
+  the same key for the same system fails. The API then returns the original notification
+  when `request_hash` (SHA-256 of the normalised request) matches, and answers 409 when not.
 - **Ownership:** a notification can only use a template version of its own system. Composite
   foreign keys on `(template_version_id, system_id)` and `(template_id, system_id)` enforce this.
   A system's default SMS sender must be assigned to it: a foreign key to `system_sms_senders`.
@@ -196,7 +199,8 @@ migration, because Prisma cannot express them.
   SMS-part columns are only filled on their own channel. A delivery event must change the status,
   and a delivery's first event is `queued`.
 - **Formats:** recipient phone in E.164 (`+2399912345`); e-mail addresses in lower case; at
-  least one recipient; an idempotency key of 1 to 255 characters; a system `name` is a
+  least one recipient; an idempotency key of 1 to 255 characters (the API accepts 8 to 128); a
+  request hash of 64 hex characters; a reference of 1 to 128 characters; a system `name` is a
   lower-case slug; a webhook URL needs a secret reference; an API key hash is 64 hex
   characters and its prefix is `avisa_` plus 8 characters.
 - **Template versions:** at least one channel. E-mail has a subject and a text or HTML body;
@@ -223,6 +227,10 @@ table needs:
 | `notification_contents`                                                | SELECT, INSERT, DELETE |
 | `deliveries`, `webhook_dispatches`, `usage_daily`                      | SELECT, INSERT, UPDATE |
 | `_prisma_migrations`                                                   | nothing                |
+
+The `pgboss` schema (the job queue, ADR 0002) is installed by a migration as well, from
+pg-boss's own SQL (`npm run pgboss:sql`). `avisa_app` has USAGE on it, data privileges on its
+tables and EXECUTE on its functions, from the default privileges.
 
 `avisa_app` cannot create, alter or drop anything. The integration test
 [migrations.int.test.ts](../tests/integration/migrations.int.test.ts) checks this matrix

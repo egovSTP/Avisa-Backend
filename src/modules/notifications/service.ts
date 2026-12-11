@@ -1,0 +1,365 @@
+/**
+ * Accepting and reading notifications for State systems (ADR 0001).
+ *
+ * submit():
+ *   1. Idempotency first: if the system already used this key, the original notification
+ *      is returned (same request) or refused with 409 (another request). Nothing new is
+ *      written or enqueued either way.
+ *   2. The rules that need the database: senders assigned to the system, the template
+ *      owned by it and covering every channel. All problems come back in one 400.
+ *   3. One transaction: the notification, its content, one queued delivery per channel
+ *      with its first event, and one queue job per delivery. Any failure rolls all of it
+ *      back, the jobs included. A concurrent request with the same key that commits
+ *      first wins; this one then answers as a repeat.
+ *
+ * The system is always the authenticated one (principal), never one from the request.
+ */
+import type pg from 'pg';
+import type { SystemPrincipal } from '../../auth/principal.js';
+import { withTransaction } from '../../db/transaction.js';
+import {
+  ConflictError,
+  NotFoundError,
+  ValidationError,
+  type FieldError,
+} from '../../http/errors.js';
+import type { Logger } from '../../logging/logger.js';
+import type { DeliveryQueue } from '../../queue/delivery-queue.js';
+import type { SenderLookup } from '../senders/repository.js';
+import type { TemplateLookup } from '../templates/repository.js';
+import {
+  templateChannels,
+  type RenderedContent,
+  type TemplateService,
+} from '../templates/service.js';
+import type { NewContent, NotificationRecord, NotificationRepository } from './repository.js';
+import { requestHash } from './request-hash.js';
+import type {
+  Channel,
+  NotificationAccepted,
+  NotificationRequest,
+  NotificationView,
+} from './schemas.js';
+
+export interface NotificationServiceDeps {
+  pool: pg.Pool;
+  notifications: NotificationRepository;
+  senders: SenderLookup;
+  templates: TemplateLookup;
+  templateService: TemplateService;
+  queue: DeliveryQueue;
+  logger: Logger;
+  /** Days the content is kept before the retention purge (T4.3). */
+  contentRetentionDays: number;
+}
+
+export interface SubmitResult {
+  notification: NotificationAccepted;
+  /** True when the key was already used for this same request: nothing new was done. */
+  replayed: boolean;
+}
+
+export interface NotificationService {
+  submit(
+    principal: SystemPrincipal,
+    idempotencyKey: string,
+    request: NotificationRequest,
+  ): Promise<SubmitResult>;
+  get(principal: SystemPrincipal, id: string): Promise<NotificationView>;
+}
+
+/** What the database rules settle: the sender per channel and the content to store. */
+interface Plan {
+  templateVersionId: string | null;
+  smsSenderId: string | null;
+  emailSenderId: string | null;
+  content: Omit<NewContent, 'retentionDays'>;
+}
+
+function fieldError(pointer: string, detail: string): FieldError {
+  return { location: 'body', pointer, detail };
+}
+
+function toAccepted(record: NotificationRecord): NotificationAccepted {
+  return {
+    id: record.id,
+    reference: record.reference,
+    deliveries: record.deliveries.map(({ channel, status }) => ({ channel, status })),
+  };
+}
+
+function iso(date: Date | null): string | null {
+  return date === null ? null : date.toISOString();
+}
+
+function toView(record: NotificationRecord): NotificationView {
+  return {
+    id: record.id,
+    reference: record.reference,
+    createdAt: record.createdAt.toISOString(),
+    template: record.template,
+    deliveries: record.deliveries.map((d) => ({
+      channel: d.channel,
+      status: d.status,
+      attempts: d.attempts,
+      smsParts: d.smsParts,
+      lastError: d.lastError,
+      createdAt: d.createdAt.toISOString(),
+      sentAt: iso(d.sentAt),
+      deliveredAt: iso(d.deliveredAt),
+      failedAt: iso(d.failedAt),
+      updatedAt: d.updatedAt.toISOString(),
+    })),
+  };
+}
+
+export function notificationService(deps: NotificationServiceDeps): NotificationService {
+  const { notifications, senders, templates, templateService, queue, logger } = deps;
+
+  /** The original notification for a key already used, or 409 for another request. */
+  async function repeat(
+    principal: SystemPrincipal,
+    idempotencyKey: string,
+    match: { id: string; requestHash: string },
+    hash: string,
+  ): Promise<SubmitResult> {
+    if (match.requestHash !== hash) {
+      throw new ConflictError(
+        'Esta chave de idempotência (Idempotency-Key) já foi usada por este sistema para um ' +
+          'pedido diferente. Use uma chave nova para cada notificação.',
+      );
+    }
+    const record = await notifications.findForSystem(principal.systemId, match.id);
+    if (record === null) throw new Error(`notification ${match.id} vanished`);
+    // The key itself is the caller's text: it is not logged.
+    logger.info('notification request repeated', {
+      notificationId: record.id,
+      system: principal.systemName,
+    });
+    return { notification: toAccepted(record), replayed: true };
+  }
+
+  async function resolveSmsSender(
+    systemId: string,
+    requested: string | undefined,
+    errors: FieldError[],
+  ): Promise<string | null> {
+    if (requested !== undefined) {
+      const assigned = await senders.findAssignedSmsSender(systemId, requested);
+      if (assigned === null) {
+        errors.push(
+          fieldError(
+            '/senders/sms',
+            `O remetente SMS «${requested}» não está atribuído a este sistema.`,
+          ),
+        );
+        return null;
+      }
+      if (!assigned.active) {
+        errors.push(fieldError('/senders/sms', `O remetente SMS «${requested}» está desativado.`));
+        return null;
+      }
+      return assigned.id;
+    }
+    const fallback = await senders.findDefaultSmsSender(systemId);
+    if (!fallback?.active) {
+      errors.push(
+        fieldError(
+          '/senders/sms',
+          'Este sistema não tem um remetente SMS predefinido ativo: indique um em senders.sms.',
+        ),
+      );
+      return null;
+    }
+    return fallback.id;
+  }
+
+  /** Null without an error: no sender of its own, the worker uses the global default. */
+  async function resolveEmailSender(
+    systemId: string,
+    requested: string | undefined,
+    errors: FieldError[],
+  ): Promise<string | null> {
+    const { override, institutionDefault } = await senders.findEmailSenderOptions(systemId);
+    const own = [override, institutionDefault];
+    if (requested !== undefined) {
+      const match = own.find((sender) => sender?.name === requested);
+      if (match == null) {
+        errors.push(
+          fieldError(
+            '/senders/email',
+            `O endereço «${requested}» não está atribuído a este sistema nem à sua instituição.`,
+          ),
+        );
+        return null;
+      }
+      if (!match.active) {
+        errors.push(fieldError('/senders/email', `O endereço «${requested}» está desativado.`));
+        return null;
+      }
+      return match.id;
+    }
+    return own.find((sender) => sender?.active === true)?.id ?? null;
+  }
+
+  async function plan(principal: SystemPrincipal, request: NotificationRequest): Promise<Plan> {
+    const { systemId } = principal;
+    const channels = new Set<Channel>(request.channels);
+    const errors: FieldError[] = [];
+
+    const smsSenderId = channels.has('sms')
+      ? await resolveSmsSender(systemId, request.senders?.sms, errors)
+      : null;
+    const emailSenderId = channels.has('email')
+      ? await resolveEmailSender(systemId, request.senders?.email, errors)
+      : null;
+
+    let rendered: RenderedContent;
+    let templateVersionId: string | null = null;
+    if (request.template !== undefined) {
+      const { key, version } = request.template;
+      const template = await templates.findVersion(systemId, key, version);
+      if (template === null) {
+        errors.push(
+          fieldError(
+            '/template',
+            version === undefined
+              ? `Este sistema não tem nenhum modelo «${key}».`
+              : `Este sistema não tem o modelo «${key}» na versão ${String(version)}.`,
+          ),
+        );
+      } else if (!template.active) {
+        errors.push(fieldError('/template/key', `O modelo «${key}» está desativado.`));
+      } else {
+        const supported = templateChannels(template);
+        request.channels.forEach((channel, index) => {
+          if (!supported.has(channel)) {
+            errors.push(
+              fieldError(
+                `/channels/${String(index)}`,
+                `O modelo «${key}» (versão ${String(template.version)}) não tem conteúdo para o canal ${channel}.`,
+              ),
+            );
+          }
+        });
+      }
+      if (errors.length > 0 || template === null) throw new ValidationError(errors);
+      templateVersionId = template.id;
+      rendered = await templateService.render(template, request.variables ?? {}, [...channels]);
+    } else {
+      if (errors.length > 0) throw new ValidationError(errors);
+      // The schema guarantees text, and the content of each requested channel.
+      const text = request.text ?? {};
+      rendered = {};
+      if (channels.has('sms') && text.sms !== undefined) rendered.sms = { text: text.sms };
+      if (channels.has('email') && text.emailSubject !== undefined) {
+        rendered.email = {
+          subject: text.emailSubject,
+          text: text.emailText ?? null,
+          html: text.emailHtml ?? null,
+        };
+      }
+      if (channels.has('inapp') && text.inapp !== undefined) {
+        rendered.inapp = { title: null, body: text.inapp };
+      }
+    }
+
+    return {
+      templateVersionId,
+      smsSenderId,
+      emailSenderId,
+      content: {
+        variables: request.template === undefined ? null : { ...(request.variables ?? {}) },
+        smsText: rendered.sms?.text ?? null,
+        emailSubject: rendered.email?.subject ?? null,
+        emailText: rendered.email?.text ?? null,
+        emailHtml: rendered.email?.html ?? null,
+        inappTitle: rendered.inapp?.title ?? null,
+        inappBody: rendered.inapp?.body ?? null,
+      },
+    };
+  }
+
+  return {
+    async submit(principal, idempotencyKey, request) {
+      const { systemId } = principal;
+      const hash = requestHash(request);
+
+      const existing = await notifications.findByIdempotencyKey(systemId, idempotencyKey);
+      if (existing !== null) return repeat(principal, idempotencyKey, existing, hash);
+
+      const accepted = await plan(principal, request);
+      const channels = [...new Set(request.channels)];
+      const { recipient } = request;
+
+      const stored = await withTransaction(deps.pool, async (client) => {
+        const notificationId = await notifications.insertNotification(client, {
+          systemId,
+          idempotencyKey,
+          requestHash: hash,
+          reference: request.reference ?? null,
+          // Only the recipients of the requested channels are kept.
+          recipientPhone: channels.includes('sms') ? (recipient.phone ?? null) : null,
+          recipientEmail: channels.includes('email') ? (recipient.email ?? null) : null,
+          recipientUserId: channels.includes('inapp') ? (recipient.userId ?? null) : null,
+          templateVersionId: accepted.templateVersionId,
+          callbackUrl: request.callbackUrl ?? null,
+        });
+        if (notificationId === null) return null; // the same key committed meanwhile
+
+        await notifications.insertContent(client, notificationId, {
+          ...accepted.content,
+          retentionDays: deps.contentRetentionDays,
+        });
+        const deliveries = await notifications.insertQueuedDeliveries(
+          client,
+          notificationId,
+          channels.map((channel) => ({
+            channel,
+            smsSenderId: channel === 'sms' ? accepted.smsSenderId : null,
+            emailSenderId: channel === 'email' ? accepted.emailSenderId : null,
+          })),
+        );
+        await queue.enqueue(
+          client,
+          deliveries.map((delivery) => ({
+            deliveryId: delivery.id,
+            notificationId,
+            channel: delivery.channel,
+          })),
+        );
+        return { notificationId, deliveries };
+      });
+
+      if (stored === null) {
+        const winner = await notifications.findByIdempotencyKey(systemId, idempotencyKey);
+        if (winner === null) throw new Error('idempotency key conflict without a notification');
+        return repeat(principal, idempotencyKey, winner, hash);
+      }
+
+      logger.info('notification accepted', {
+        notificationId: stored.notificationId,
+        system: principal.systemName,
+        channels,
+        template: request.template?.key ?? null,
+      });
+      return {
+        notification: {
+          id: stored.notificationId,
+          reference: request.reference ?? null,
+          deliveries: stored.deliveries.map(({ channel, status }) => ({ channel, status })),
+        },
+        replayed: false,
+      };
+    },
+
+    async get(principal, id) {
+      const record = await notifications.findForSystem(principal.systemId, id);
+      // Another system's notification is "not found", never "forbidden": no hint it exists.
+      if (record === null) {
+        throw new NotFoundError('Não existe nenhuma notificação com este identificador.');
+      }
+      return toView(record);
+    },
+  };
+}

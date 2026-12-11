@@ -40,6 +40,6 @@ COPY --from=runtime-deps /app/node_modules node_modules
 COPY package.json ./
 COPY --from=build /app/dist dist
 USER node
-EXPOSE 3000
+EXPOSE 4000
 # Node handles SIGTERM itself (graceful shutdown in src/server.ts).
 CMD ["node", "dist/server.js"]

@@ -155,9 +155,18 @@ down.
 | `GET /health/live`  | 200 while the process is up                                          |
 | `GET /health/ready` | 200 when the database answers and pg-boss has started; 503 otherwise |
 | `GET /openapi.json` | The OpenAPI 3.1 document ("Avisa"), generated from the zod schemas   |
+| `GET /docs`         | Swagger UI over `/openapi.json` (when `API_DOCS_ENABLED`)            |
 
-The health endpoints and `/openapi.json` are the only public routes. Everything else is
-authenticated (ADR 0004).
+The health endpoints, `/openapi.json` and `/docs` are the only public routes. Everything
+else is authenticated (ADR 0004).
+
+**Swagger UI.** With `npm run dev`, open <http://localhost:3000/docs> (or your `PORT`) to
+browse every endpoint, its request and response shapes and its errors. To try
+`/notifications`, press **Authorize** and paste an API key (`npm run api-keys -- issue
+<system> "local"`). Locally the PDI checks are off when `PDI_ALLOWED_IPS` and
+`PDI_GATEWAY_SECRET` are empty. The page is on by default outside production and off in
+production unless `API_DOCS_ENABLED=true`. It only shows the public document; calls made
+from it are authenticated like any other.
 
 **Authentication** ([src/auth](src/auth), [ADR 0004](docs/adr/0004-how-identity-reaches-avisa.md))
 has two ways in, and each feature declares one as its `access`:
@@ -190,12 +199,47 @@ npm run api-keys -- revoke avisa_Ab3dE6fG
 Several keys can be active at once, so a system can rotate without downtime: issue the
 new key, deploy it, then revoke the old one.
 
+**Sending a notification** ([src/modules/notifications](src/modules/notifications)).
+A system posts the request with an `Idempotency-Key` of its own (8 to 128 visible
+characters, one per notification) and gets `202` at once; workers deliver later (ADR 0001):
+
+```sh
+curl -X POST "$AVISA/notifications" -H "X-API-Key: $KEY" -H "Idempotency-Key: govpay-recibo-0042" \
+  -H 'Content-Type: application/json' -d '{
+    "channels": ["sms", "email"],
+    "recipient": { "phone": "991 2345", "email": "joana@example.org" },
+    "template": { "key": "recibo" }, "variables": { "valor": "1 500,00 STN" },
+    "reference": "GP-2026-0042" }'
+# 202, Location: notifications/<id>
+# {"id": "<id>", "reference": "GP-2026-0042", "deliveries": [{"channel": "sms", "status": "queued"}, …]}
+```
+
+- Instead of `template` + `variables`, `text` carries ready content per channel (`sms`,
+  `emailSubject` with `emailText` and/or `emailHtml`, `inapp`). Each requested channel
+  needs its recipient field (`phone`, `email`, `userId`). Phone numbers must be São Tomé
+  and Príncipe mobile numbers; they are stored in E.164 (`+2399912345`).
+- `senders.sms` must be a Sender ID assigned to the system (default: the system's);
+  `senders.email` must be the system's own address or its institution's. Templates must
+  belong to the system. Every problem comes back in one 400 with a pointer per field.
+- The same key and the same request again: `202` with the original notification and
+  `Idempotent-Replayed: true`; nothing new is stored or enqueued. The same key with a
+  different request: `409`.
+- `GET /notifications/{id}` shows each channel's status, timestamps, attempts, SMS parts
+  and last error. Another system's notification is a 404.
+- The notification, its content, one `queued` delivery per channel with its first event
+  and one pg-boss job per delivery are written in one transaction: pg-boss inserts the
+  jobs with the transaction's own connection (`send()` with the `db` option), so there is
+  no outbox. The job id is the delivery id; jobs carry ids only.
+- Template rendering is a placeholder (`{{name}}` substitution) until T1.5.
+
 **pg-boss and readiness.** The API starts pg-boss with `migrate: false` and
-`createSchema: false`: the runtime role `avisa_app` has data privileges only, so the
-`pgboss` schema must be installed by a migration run as `avisa_migrator`, followed by
-`GRANT USAGE ON SCHEMA pgboss TO avisa_app`. Until that migration exists (T1.4),
-`/health/ready` locally answers 503 with `"queue": "down"`, and the log shows
-`pg-boss could not start; retrying`. That is expected.
+`createSchema: false`: the runtime role `avisa_app` has data privileges only. The
+`pgboss` schema and the queues `deliver-sms`, `deliver-email` and `deliver-inapp` are
+installed by the migration `20261211130000_pgboss_queue`, run as `avisa_migrator`
+(`npm run db:migrate`). Until it is applied, `/health/ready` answers 503 with
+`"queue": "down"`. A pg-boss upgrade that changes its schema version needs a new
+migration: `npm run pgboss:sql -- migrate <current version>` prints its SQL, and the
+migrations test fails until it exists.
 
 **Errors** are RFC 9457 `application/problem+json`, with titles and details in pt-PT:
 
@@ -219,18 +263,22 @@ outside production (and always logged, redacted).
 **Validation and OpenAPI.** Describe a route once with zod (import `z` from
 `src/http/zod.ts`): `validate({ params, query, body })` checks the request and types
 `req`, and the same schemas go into the OpenAPI registry. A feature plugs in through
-`createApp({ features: [...] })`. A feature's routes are relative to its `basePath`,
-and they all sit behind the authenticator for its `access`:
+`createApp({ features: [...] })`; [src/features.ts](src/features.ts) builds the list from
+the services the server wires. A feature's routes are relative to its `basePath`, and
+they all sit behind the authenticator for its `access`:
 
 ```ts
-export const notificationsFeature: Feature = {
-  basePath: '/notifications',
-  access: 'pdi',
-  register(router, openapi) {
-    openapi.registerPath({ method: 'post', path: '/notifications', request: { body: … }, responses: { … } });
-    router.post('/', requireSystem(), validate({ body: createNotificationSchema }), async (req, res) => { … });
-  },
-};
+export function notificationsFeature(service: NotificationService): Feature {
+  return {
+    basePath: '/notifications',
+    access: 'pdi',
+    register(router, openapi) {
+      router.use(requireSystem());
+      openapi.registerPath({ method: 'post', path: '/notifications', request: { body: … }, responses: { … } });
+      router.post('/', validate({ body: createNotificationBodySchema }), async (req, res) => { … });
+    },
+  };
+}
 ```
 
 **Logging** is winston, one JSON object per line on stdout, with the request id
@@ -272,6 +320,7 @@ Integration tests need Docker: they start their own PostgreSQL 19 with Testconta
 | `test` / `test:integration` | Jest unit / integration tests                                           |
 | `test:coverage`             | Unit tests with a coverage report in `coverage/`                        |
 | `openapi:export`            | Write the OpenAPI document to `dist/openapi.json` (no database needed)  |
+| `pgboss:sql`                | Print pg-boss's install or upgrade SQL, for a migration                 |
 | `db:migrate`                | Apply pending migrations (`prisma migrate deploy`, as avisa_migrator)   |
 | `db:migrate:dev`            | Create and apply a migration from `prisma/schema.prisma` (development)  |
 | `db:status`                 | Show which migrations are applied                                       |

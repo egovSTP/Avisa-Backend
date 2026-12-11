@@ -12,7 +12,7 @@ export const PROBLEM_CONTENT_TYPE = 'application/problem+json';
 
 const fieldErrorSchema = z
   .object({
-    location: z.enum(['params', 'query', 'body']).optional(),
+    location: z.enum(['params', 'query', 'body', 'header']).optional(),
     pointer: z
       .string()
       .openapi({ description: 'JSON Pointer (RFC 6901) to the field.', example: '/to' }),

@@ -90,7 +90,7 @@ const envSchema = z.object({
     .int('must be a whole number between 1 and 65535')
     .min(1, 'must be a whole number between 1 and 65535')
     .max(65535, 'must be a whole number between 1 and 65535')
-    .default(3000),
+    .default(4000),
   LOG_LEVEL: z
     .enum(['error', 'warn', 'info', 'http', 'verbose', 'debug', 'silly'], {
       error: 'must be one of: error, warn, info, http, verbose, debug, silly',
@@ -99,9 +99,28 @@ const envSchema = z.object({
   DATABASE_URL: z
     .string({ error: 'is required' })
     .regex(/^postgres(ql)?:\/\/\S+$/, 'must be a PostgreSQL connection URL (postgresql://...)'),
+  // Days a notification's content (variables, rendered text) is kept before the
+  // retention purge (T4.3) deletes it. The delivery record stays.
+  CONTENT_RETENTION_DAYS: z.coerce
+    .number({ error: 'must be a whole number of days between 1 and 3650' })
+    .int('must be a whole number of days between 1 and 3650')
+    .min(1, 'must be a whole number of days between 1 and 3650')
+    .max(3650, 'must be a whole number of days between 1 and 3650')
+    .default(90),
+  // Swagger UI at /docs. Optional: on by default outside production, off in production
+  // unless set to true (see apiDocsEnabled()).
+  API_DOCS_ENABLED: z
+    .enum(['true', 'false'], { error: 'must be true or false' })
+    .transform((value) => value === 'true')
+    .optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;
+
+/** Swagger UI is a public page: served in production only when asked for explicitly. */
+export function apiDocsEnabled(env: Pick<Env, 'API_DOCS_ENABLED' | 'NODE_ENV'>): boolean {
+  return env.API_DOCS_ENABLED ?? env.NODE_ENV !== 'production';
+}
 
 type RawEnv = Record<string, string | undefined>;
 

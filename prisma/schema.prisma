@@ -252,6 +252,12 @@ model Notification {
   systemId          String           @map("system_id") @db.Uuid
   system            System           @relation(fields: [systemId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   idempotencyKey    String           @map("idempotency_key")
+  /// SHA-256 (hex) of the request as accepted, after normalisation. A repeated
+  /// idempotency key with a different hash is refused (409), not replayed.
+  requestHash       String           @map("request_hash")
+  /// The caller's own id for this notification, echoed back. Not unique: Avisa
+  /// de-duplicates on the idempotency key.
+  reference         String?
   /// E.164, e.g. +2399912345.
   recipientPhone    String?          @map("recipient_phone")
   /// Lower case.

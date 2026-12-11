@@ -1,0 +1,254 @@
+/**
+ * POST /notifications and GET /notifications/{id}: the request and response shapes.
+ * They validate requests (validate() middleware) and describe them in the OpenAPI
+ * document. Messages are pt-PT; unknown fields are refused, so a misspelt field is an
+ * error and not silently ignored.
+ *
+ * Shape rules live here (one recipient field per requested channel, content per channel
+ * for raw text, template or text). Rules that need the database (senders assigned to the
+ * system, templates owned by it) live in service.ts.
+ */
+import type { z as zod } from 'zod';
+import { z } from '../../http/zod.js';
+import { normalizeStpPhone, PHONE_PROBLEM_MESSAGES } from './phone.js';
+
+export const CHANNELS = ['sms', 'email', 'inapp'] as const;
+export type Channel = (typeof CHANNELS)[number];
+
+export const DELIVERY_STATUSES = ['queued', 'sent', 'delivered', 'failed'] as const;
+export type DeliveryStatus = (typeof DELIVERY_STATUSES)[number];
+
+/** Visible ASCII only, so the key is safe to store, compare and log. */
+export const idempotencyKeySchema = z
+  .string({ error: 'Indique o cabeçalho Idempotency-Key.' })
+  .regex(
+    /^[\x21-\x7E]{8,128}$/,
+    'Tem de ter 8 a 128 caracteres visíveis (letras, algarismos e sinais, sem espaços).',
+  );
+
+const channelSchema = z.enum(CHANNELS).openapi({
+  description: 'sms (Unitel), email, inapp (caixa de entrada do utilizador na aplicação).',
+});
+
+/** No line breaks or other control characters: they would end up in an e-mail header. */
+const singleLine = (max: number) =>
+  z
+    .string()
+    .min(1)
+    .max(max)
+    .regex(/^[^\p{Cc}]*$/u, 'Não pode ter quebras de linha nem caracteres de controlo.');
+
+const phoneSchema = z
+  .string()
+  .max(32)
+  .transform((value, ctx) => {
+    const result = normalizeStpPhone(value);
+    if (result.ok) return result.e164;
+    ctx.issues.push({
+      code: 'custom',
+      message: PHONE_PROBLEM_MESSAGES[result.problem],
+      input: value,
+    });
+    return z.NEVER;
+  })
+  .openapi({
+    type: 'string',
+    description:
+      'Número móvel de São Tomé e Príncipe. Aceita 9912345, +239 991 2345, 00239 9912345; ' +
+      'é guardado em E.164 (+2399912345).',
+    example: '+2399912345',
+  });
+
+const emailSchema = z
+  .email()
+  .max(254)
+  .transform((value) => value.toLowerCase())
+  .openapi({ type: 'string', format: 'email', example: 'joana@example.org' });
+
+const recipientSchema = z
+  .strictObject({
+    phone: phoneSchema.optional(),
+    email: emailSchema.optional(),
+    userId: z
+      .string()
+      .min(1)
+      .max(255)
+      .optional()
+      .openapi({ description: 'Identificador do utilizador no Autentica (canal inapp).' }),
+    group: z
+      .unknown()
+      .optional()
+      .openapi({ description: 'Fase 2: ainda não disponível; um pedido com group é recusado.' }),
+  })
+  .openapi('NotificationRecipient', {
+    description:
+      'Cada canal pedido precisa do seu campo: sms → phone, email → email, inapp → userId. ' +
+      'Os campos de canais não pedidos não são guardados.',
+  });
+
+const templateRefSchema = z
+  .strictObject({
+    key: z.string().min(1).max(100).openapi({ example: 'recibo-pagamento' }),
+    version: z
+      .int()
+      .min(1)
+      .optional()
+      .openapi({ description: 'Por omissão, a versão mais recente.' }),
+  })
+  .openapi('NotificationTemplateRef');
+
+const variablesSchema = z
+  .record(z.string().min(1).max(64), z.union([z.string().max(10_000), z.number(), z.boolean()]))
+  .openapi({ example: { valor: '1 500,00 STN', referencia: 'GP-2026-0042' } });
+
+const textSchema = z
+  .strictObject({
+    sms: z.string().min(1).max(1_600).optional(),
+    emailSubject: singleLine(255).optional(),
+    emailHtml: z.string().min(1).max(200_000).optional(),
+    emailText: z.string().min(1).max(200_000).optional(),
+    inapp: z.string().min(1).max(4_000).optional(),
+  })
+  .openapi('NotificationText', {
+    description:
+      'Texto já pronto, em vez de um modelo. sms precisa de sms; email de emailSubject e de ' +
+      'emailHtml ou emailText; inapp de inapp. O texto de canais não pedidos não é guardado.',
+  });
+
+const sendersSchema = z
+  .strictObject({
+    sms: z
+      .string()
+      .min(1)
+      .max(64)
+      .optional()
+      .openapi({ description: 'Sender ID atribuído ao sistema; por omissão, o do sistema.' }),
+    email: emailSchema.optional().openapi({
+      description:
+        'Endereço de envio do sistema (ou o da sua instituição); por omissão, o configurado.',
+    }),
+  })
+  .openapi('NotificationSenders');
+
+export const createNotificationBodySchema = z
+  .strictObject({
+    channels: z.array(channelSchema).min(1).max(CHANNELS.length),
+    recipient: recipientSchema,
+    template: templateRefSchema.optional(),
+    variables: variablesSchema.optional(),
+    text: textSchema.optional(),
+    senders: sendersSchema.optional(),
+    callbackUrl: z
+      .url({ protocol: /^https?$/, error: 'Tem de ser um URL http(s) válido.' })
+      .max(2_048)
+      .optional()
+      .openapi({
+        description: 'Recebe as mudanças de estado deste pedido; substitui o webhook do sistema.',
+      }),
+    reference: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .openapi({ description: 'O identificador do próprio sistema; devolvido nas respostas.' }),
+  })
+  .superRefine((body, ctx) => {
+    const issue = (path: PropertyKey[], message: string): void => {
+      ctx.addIssue({ code: 'custom', path, message });
+    };
+
+    body.channels.forEach((channel, index) => {
+      if (body.channels.indexOf(channel) !== index) issue(['channels', index], 'Canal repetido.');
+    });
+
+    const { recipient } = body;
+    if (recipient.group !== undefined) {
+      issue(['recipient', 'group'], 'O envio a grupos ainda não está disponível.');
+    }
+    const needs: Record<Channel, [keyof typeof recipient, unknown]> = {
+      sms: ['phone', recipient.phone],
+      email: ['email', recipient.email],
+      inapp: ['userId', recipient.userId],
+    };
+    for (const channel of new Set(body.channels)) {
+      const [field, value] = needs[channel];
+      if (value === undefined) {
+        issue(['recipient', field], `Obrigatório para o canal ${channel}.`);
+      }
+    }
+
+    if ((body.template === undefined) === (body.text === undefined)) {
+      issue(['template'], 'Indique um modelo (template) ou o texto (text), mas não ambos.');
+      return;
+    }
+    if (body.text === undefined) return;
+    if (body.variables !== undefined) {
+      issue(['variables'], 'As variáveis só se usam com um modelo (template).');
+    }
+    const { text } = body;
+    for (const channel of new Set(body.channels)) {
+      if (channel === 'sms' && text.sms === undefined) {
+        issue(['text', 'sms'], 'Obrigatório para o canal sms.');
+      }
+      if (channel === 'email') {
+        if (text.emailSubject === undefined) {
+          issue(['text', 'emailSubject'], 'Obrigatório para o canal email.');
+        }
+        if (text.emailHtml === undefined && text.emailText === undefined) {
+          issue(['text', 'emailText'], 'Indique emailText, emailHtml ou ambos para o canal email.');
+        }
+      }
+      if (channel === 'inapp' && text.inapp === undefined) {
+        issue(['text', 'inapp'], 'Obrigatório para o canal inapp.');
+      }
+    }
+  })
+  .openapi('NotificationRequest');
+
+export type NotificationRequest = zod.output<typeof createNotificationBodySchema>;
+
+export const notificationParamsSchema = z.object({
+  id: z.uuid().openapi({ description: 'O id devolvido por POST /notifications.' }),
+});
+
+const deliverySummarySchema = z.object({
+  channel: channelSchema,
+  status: z.enum(DELIVERY_STATUSES),
+});
+
+export const notificationAcceptedSchema = z
+  .object({
+    id: z.uuid(),
+    reference: z.string().nullable(),
+    deliveries: z.array(deliverySummarySchema),
+  })
+  .openapi('NotificationAccepted');
+
+const timestamp = z.iso.datetime().nullable();
+
+export const notificationViewSchema = z
+  .object({
+    id: z.uuid(),
+    reference: z.string().nullable(),
+    createdAt: z.iso.datetime(),
+    template: z.object({ key: z.string(), version: z.int() }).nullable(),
+    deliveries: z.array(
+      deliverySummarySchema.extend({
+        attempts: z.int().openapi({ description: 'Tentativas de envio ao fornecedor.' }),
+        smsParts: z.int().nullable().openapi({ description: 'Partes de SMS (só sms).' }),
+        lastError: z.string().nullable().openapi({
+          description: 'Código e motivo curto do último erro do fornecedor; nunca o conteúdo.',
+        }),
+        createdAt: z.iso.datetime(),
+        sentAt: timestamp.openapi({ description: 'Aceite pelo fornecedor.' }),
+        deliveredAt: timestamp.openapi({ description: 'Entrega confirmada pelo fornecedor.' }),
+        failedAt: timestamp,
+        updatedAt: z.iso.datetime(),
+      }),
+    ),
+  })
+  .openapi('Notification');
+
+export type NotificationAccepted = zod.infer<typeof notificationAcceptedSchema>;
+export type NotificationView = zod.infer<typeof notificationViewSchema>;

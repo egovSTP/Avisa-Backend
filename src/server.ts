@@ -8,12 +8,18 @@
  */
 import { createApp } from './app.js';
 import { authConfigFromEnv, createAuthenticators } from './auth/index.js';
-import { loadEnvOrExit } from './config/env.js';
+import { apiDocsEnabled, loadEnvOrExit } from './config/env.js';
 import { createPool, databaseCheck } from './db/pool.js';
-import { features } from './features.js';
+import { createFeatures } from './features.js';
 import { pgApiKeyRepository } from './modules/api-keys/repository.js';
+import { pgNotificationRepository } from './modules/notifications/repository.js';
+import { notificationService } from './modules/notifications/service.js';
+import { pgSenderLookup } from './modules/senders/repository.js';
+import { pgTemplateLookup } from './modules/templates/repository.js';
+import { placeholderTemplateService } from './modules/templates/service.js';
 import { createLogger, type Logger } from './logging/logger.js';
 import { createQueueRuntime, queueCheck } from './queue/boss.js';
+import { pgBossDeliveryQueue } from './queue/delivery-queue.js';
 
 /** Below the usual 30 s grace period of container platforms. */
 const SHUTDOWN_TIMEOUT_MS = 25_000;
@@ -43,6 +49,20 @@ const authenticators = createAuthenticators({
   logger,
 });
 
+const features = createFeatures({
+  notifications: notificationService({
+    pool,
+    notifications: pgNotificationRepository(pool),
+    senders: pgSenderLookup(pool),
+    templates: pgTemplateLookup(pool),
+    // Until T1.5: {{variable}} substitution only.
+    templateService: placeholderTemplateService(),
+    queue: pgBossDeliveryQueue(queue),
+    logger,
+    contentRetentionDays: env.CONTENT_RETENTION_DAYS,
+  }),
+});
+
 let shuttingDown = false;
 
 const app = createApp({
@@ -52,6 +72,7 @@ const app = createApp({
   isShuttingDown: () => shuttingDown,
   authenticators,
   features,
+  apiDocs: apiDocsEnabled(env),
 });
 
 const server = app.listen(env.PORT, (error?: Error) => {

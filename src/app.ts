@@ -5,6 +5,7 @@
  * Order matters:
  *   helmet, request id, request log      every request
  *   GET /health/*, GET /openapi.json     public: outside authentication
+ *   GET /docs                            public, when apiDocs is on: Swagger UI for /openapi.json
  *   each feature, at its basePath        authenticator for its access (ADR 0004), then
  *                                        express.json, then its routes
  *   404, error handler                   problem+json for everything that goes wrong
@@ -14,6 +15,7 @@
  */
 import express, { Router } from 'express';
 import helmet from 'helmet';
+import swaggerUi from 'swagger-ui-express';
 import type { Access, Authenticators } from './auth/authenticators.js';
 import type { Env } from './config/env.js';
 import {
@@ -52,7 +54,12 @@ export interface AppDeps {
   /** One authenticator per access; createAuthenticators() in production. */
   authenticators: Authenticators;
   features?: readonly Feature[];
+  /** Serve Swagger UI at /docs (apiDocsEnabled(env) in the server). Default: off. */
+  apiDocs?: boolean;
 }
+
+export const OPENAPI_PATH = '/openapi.json';
+export const DOCS_PATH = '/docs';
 
 export function createApp(deps: AppDeps): express.Express {
   const app = express();
@@ -89,9 +96,22 @@ export function createApp(deps: AppDeps): express.Express {
 
   // Built once every feature has registered its paths.
   const document = buildOpenApiDocument(openapi);
-  app.get('/openapi.json', (_req, res) => {
+  app.get(OPENAPI_PATH, (_req, res) => {
     res.json(document);
   });
+
+  if (deps.apiDocs === true) {
+    // Static Swagger UI that loads the document above; it sends no credential on its own.
+    // "Try it out" calls the API like any client, so they still need an API key or token.
+    app.use(
+      DOCS_PATH,
+      swaggerUi.serveFiles(undefined, { swaggerOptions: { url: OPENAPI_PATH } }),
+      swaggerUi.setup(undefined, {
+        customSiteTitle: 'Avisa — API',
+        swaggerOptions: { url: OPENAPI_PATH, persistAuthorization: false },
+      }),
+    );
+  }
 
   app.use(api);
   app.use(notFound());

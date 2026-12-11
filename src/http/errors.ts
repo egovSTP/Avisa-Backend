@@ -9,7 +9,7 @@
 
 /** One invalid field of a request. pointer is a JSON Pointer (RFC 6901) into location. */
 export interface FieldError {
-  location?: 'params' | 'query' | 'body';
+  location?: 'params' | 'query' | 'body' | 'header';
   pointer: string;
   detail: string;
 }

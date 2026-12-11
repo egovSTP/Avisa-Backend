@@ -3,6 +3,7 @@
  * (support/database.ts with avisaRoles): applied by avisa_migrator, used by avisa_app.
  */
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import pg from 'pg';
 import {
   DATABASE_SETUP_TIMEOUT_MS,
@@ -49,6 +50,9 @@ const APP_PRIVILEGES: Record<(typeof TABLES)[number] | '_prisma_migrations', Pri
   webhook_dispatches: ['SELECT', 'INSERT', 'UPDATE'],
   usage_daily: ['SELECT', 'INSERT', 'UPDATE'],
 };
+
+/** Any well-formed request hash (notifications_request_hash_format). */
+const REQUEST_HASH = 'ab'.repeat(32);
 
 const PG_UNIQUE_VIOLATION = '23505';
 const PG_FOREIGN_KEY_VIOLATION = '23503';
@@ -106,8 +110,8 @@ async function insertSystem(): Promise<{ systemId: string; institutionId: string
 
 async function insertNotification(systemId: string, idempotencyKey: string): Promise<string> {
   const notification = await app.query<{ id: string }>(
-    `INSERT INTO notifications (system_id, idempotency_key, recipient_phone)
-     VALUES ($1, $2, '+2399912345') RETURNING id`,
+    `INSERT INTO notifications (system_id, idempotency_key, request_hash, recipient_phone)
+     VALUES ($1, $2, '${REQUEST_HASH}', '+2399912345') RETURNING id`,
     [systemId, idempotencyKey],
   );
   return firstRow(notification).id;
@@ -262,6 +266,36 @@ describe('privileges of avisa_app', () => {
   });
 });
 
+describe('pg-boss schema', () => {
+  it('is at the version the installed pg-boss needs', async () => {
+    // A pg-boss upgrade that changes its schema needs a migration (npm run pgboss:sql).
+    const file = new URL('../../node_modules/pg-boss/package.json', import.meta.url);
+    const needed = (JSON.parse(readFileSync(file, 'utf8')) as { pgboss: { schema: number } }).pgboss
+      .schema;
+
+    const { rows } = await app.query<{ version: string }>('SELECT version FROM pgboss.version');
+
+    expect(rows.map((row) => Number(row.version))).toEqual([needed]);
+  });
+
+  it('has one delivery queue per channel', async () => {
+    const { rows } = await app.query<{ name: string }>(
+      'SELECT name FROM pgboss.queue ORDER BY name',
+    );
+
+    expect(rows.map((row) => row.name)).toEqual(['deliver-email', 'deliver-inapp', 'deliver-sms']);
+  });
+
+  it('is not changeable by avisa_app', async () => {
+    await expect(app.query('CREATE TABLE pgboss.intruder (id int)')).rejects.toMatchObject({
+      code: PG_INSUFFICIENT_PRIVILEGE,
+    });
+    await expect(app.query('DROP TABLE pgboss.queue')).rejects.toMatchObject({
+      code: PG_INSUFFICIENT_PRIVILEGE,
+    });
+  });
+});
+
 describe('integrity rules in the database', () => {
   it('only accepts a default SMS sender that is assigned to the system', async () => {
     const { systemId } = await insertSystem();
@@ -300,8 +334,8 @@ describe('integrity rules in the database', () => {
 
     await expect(
       app.query(
-        `INSERT INTO notifications (system_id, idempotency_key, recipient_phone, template_version_id)
-         VALUES ($1, $2, '+2399912345', $3)`,
+        `INSERT INTO notifications (system_id, idempotency_key, request_hash, recipient_phone, template_version_id)
+         VALUES ($1, $2, '${REQUEST_HASH}', '+2399912345', $3)`,
         [other.systemId, randomUUID(), firstRow(version).id],
       ),
     ).rejects.toMatchObject({ code: PG_FOREIGN_KEY_VIOLATION });
@@ -311,10 +345,11 @@ describe('integrity rules in the database', () => {
     const { systemId } = await insertSystem();
 
     await expect(
-      app.query(`INSERT INTO notifications (system_id, idempotency_key) VALUES ($1, $2)`, [
-        systemId,
-        randomUUID(),
-      ]),
+      app.query(
+        `INSERT INTO notifications (system_id, idempotency_key, request_hash)
+         VALUES ($1, $2, '${REQUEST_HASH}')`,
+        [systemId, randomUUID()],
+      ),
     ).rejects.toMatchObject({
       code: PG_CHECK_VIOLATION,
       constraint: 'notifications_has_recipient',

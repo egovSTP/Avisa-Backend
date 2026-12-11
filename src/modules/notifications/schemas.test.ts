@@ -1,0 +1,146 @@
+import { parseWithPtMessages, toFieldErrors } from '../../http/problem.js';
+import { requestHash } from './request-hash.js';
+import { createNotificationBodySchema, idempotencyKeySchema } from './schemas.js';
+
+function parse(body: unknown) {
+  return parseWithPtMessages(createNotificationBodySchema, body);
+}
+
+/** The pointers of the failing fields, or [] when the body is valid. */
+function pointers(body: unknown): string[] {
+  const result = parse(body);
+  return result.success ? [] : toFieldErrors(result.error).map((error) => error.pointer);
+}
+
+const smsText = {
+  channels: ['sms'],
+  recipient: { phone: '991 2345' },
+  text: { sms: 'Pagamento recebido.' },
+};
+
+describe('the notification request', () => {
+  it('accepts raw text and normalises the recipient', () => {
+    const result = parse({
+      ...smsText,
+      channels: ['sms', 'email'],
+      recipient: { phone: '991 2345', email: 'Joana.Silva@Example.ORG' },
+      text: { sms: 'Olá', emailSubject: 'Recibo', emailText: 'Olá' },
+      reference: '  GP-1  ',
+    });
+
+    expect(result.success && result.data).toMatchObject({
+      recipient: { phone: '+2399912345', email: 'joana.silva@example.org' },
+      reference: 'GP-1',
+    });
+  });
+
+  it('accepts a template with variables', () => {
+    expect(
+      pointers({
+        channels: ['email'],
+        recipient: { email: 'a@example.org' },
+        template: { key: 'recibo', version: 2 },
+        variables: { valor: '1 500,00 STN', pago: true, total: 3 },
+      }),
+    ).toEqual([]);
+  });
+
+  it('needs the recipient field of each requested channel', () => {
+    expect(
+      pointers({
+        channels: ['sms', 'email', 'inapp'],
+        recipient: { phone: '9912345' },
+        text: { sms: 'a', emailSubject: 'b', emailText: 'c', inapp: 'd' },
+      }),
+    ).toEqual(['/recipient/email', '/recipient/userId']);
+  });
+
+  it('needs the text of each requested channel', () => {
+    expect(
+      pointers({
+        channels: ['sms', 'email'],
+        recipient: { phone: '9912345', email: 'a@example.org' },
+        text: { inapp: 'x' },
+      }),
+    ).toEqual(['/text/sms', '/text/emailSubject', '/text/emailText']);
+  });
+
+  it('wants a template or text, not both and not neither', () => {
+    expect(pointers({ channels: smsText.channels, recipient: smsText.recipient })).toEqual([
+      '/template',
+    ]);
+    expect(pointers({ ...smsText, template: { key: 'x' } })).toEqual(['/template']);
+    expect(pointers({ ...smsText, variables: { a: 1 } })).toEqual(['/variables']);
+  });
+
+  it('refuses invalid phones, groups, repeated channels and unknown fields', () => {
+    expect(pointers({ ...smsText, recipient: { phone: '2221234' } })).toEqual(['/recipient/phone']);
+    expect(pointers({ ...smsText, recipient: { phone: '9912345', group: 'g' } })).toEqual([
+      '/recipient/group',
+    ]);
+    expect(pointers({ ...smsText, channels: ['sms', 'sms'] })).toEqual(['/channels/1']);
+    expect(pointers({ ...smsText, channels: [] })).toEqual(['/channels']);
+    expect(pointers({ ...smsText, channels: ['push'] })).toEqual(['/channels/0']);
+    expect(pointers({ ...smsText, systemId: 'outro' })).toEqual(['/systemId']);
+  });
+
+  it('refuses an e-mail subject with a line break (header injection)', () => {
+    expect(
+      pointers({
+        channels: ['email'],
+        recipient: { email: 'a@example.org' },
+        text: { emailSubject: 'Recibo\r\nBcc: x@example.org', emailText: 'a' },
+      }),
+    ).toEqual(['/text/emailSubject']);
+  });
+
+  it('refuses a callback URL that is not http(s)', () => {
+    expect(pointers({ ...smsText, callbackUrl: 'ftp://example.org/x' })).toEqual(['/callbackUrl']);
+    expect(pointers({ ...smsText, callbackUrl: 'https://govpay.gov.st/avisa' })).toEqual([]);
+  });
+});
+
+describe('the Idempotency-Key header', () => {
+  it.each(['abcd1234', 'govpay:recibo/2026-0042', 'x'.repeat(128)])('accepts %p', (key) => {
+    expect(idempotencyKeySchema.safeParse(key).success).toBe(true);
+  });
+
+  it.each([undefined, 'short', 'x'.repeat(129), 'com espaço', 'acentuação-ç'])(
+    'refuses %p',
+    (key) => {
+      expect(idempotencyKeySchema.safeParse(key).success).toBe(false);
+    },
+  );
+});
+
+describe('requestHash', () => {
+  function hashOf(body: unknown): string {
+    const result = parse(body);
+    if (!result.success) throw new Error('invalid test body');
+    return requestHash(result.data);
+  }
+
+  it('is the same for the same request written differently', () => {
+    const a = hashOf({
+      channels: ['sms', 'email'],
+      recipient: { phone: '991 2345', email: 'A@Example.org' },
+      text: { sms: 'Olá', emailSubject: 'Recibo', emailText: 'Olá' },
+    });
+    const b = hashOf({
+      text: { emailText: 'Olá', emailSubject: 'Recibo', sms: 'Olá' },
+      recipient: { email: 'a@example.org', phone: '+2399912345' },
+      channels: ['email', 'sms'],
+    });
+
+    expect(a).toMatch(/^[0-9a-f]{64}$/);
+    expect(b).toBe(a);
+  });
+
+  it('changes with the content, the recipient or the reference', () => {
+    const base = hashOf(smsText);
+
+    expect(hashOf({ ...smsText, text: { sms: 'Pagamento recebido!' } })).not.toBe(base);
+    expect(hashOf({ ...smsText, recipient: { phone: '9912346' } })).not.toBe(base);
+    expect(hashOf({ ...smsText, reference: 'GP-1' })).not.toBe(base);
+  });
+});

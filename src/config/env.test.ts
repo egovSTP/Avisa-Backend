@@ -1,4 +1,4 @@
-import { EnvValidationError, parseEnv } from './env.js';
+import { apiDocsEnabled, EnvValidationError, parseEnv } from './env.js';
 
 const valid = {
   DATABASE_URL: 'postgresql://avisa:secret-password@localhost:5432/avisa',
@@ -58,7 +58,7 @@ describe('parseEnv', () => {
   it('applies defaults to optional variables', () => {
     expect(parseEnv(valid)).toEqual({
       NODE_ENV: 'development',
-      PORT: 3000,
+      PORT: 4000,
       LOG_LEVEL: 'info',
       DATABASE_URL: valid.DATABASE_URL,
       API_KEY_HEADER: 'X-API-Key',
@@ -71,7 +71,29 @@ describe('parseEnv', () => {
       AUTH_CLAIM_INSTITUTION_ID: ['institutionId', 'institution_id'],
       AUTH_ROLE_ADMIN: 'avisa-admin',
       AUTH_ROLE_INSTITUTION_MANAGER: 'avisa-institution-manager',
+      CONTENT_RETENTION_DAYS: 90,
     });
+  });
+
+  it('serves the API docs outside production unless told otherwise', () => {
+    expect(apiDocsEnabled(parseEnv(valid))).toBe(true);
+    expect(apiDocsEnabled(parseEnv({ ...valid, NODE_ENV: 'production' }))).toBe(false);
+    expect(
+      apiDocsEnabled(parseEnv({ ...valid, NODE_ENV: 'production', API_DOCS_ENABLED: 'true' })),
+    ).toBe(true);
+    expect(apiDocsEnabled(parseEnv({ ...valid, API_DOCS_ENABLED: 'false' }))).toBe(false);
+    expect(validationError({ ...valid, API_DOCS_ENABLED: 'yes' }).problems).toEqual([
+      'API_DOCS_ENABLED: must be true or false',
+    ]);
+  });
+
+  it('keeps content 1 to 3650 days', () => {
+    expect(parseEnv({ ...valid, CONTENT_RETENTION_DAYS: '30' }).CONTENT_RETENTION_DAYS).toBe(30);
+    for (const bad of ['0', '3651', '7.5', 'noventa']) {
+      expect(validationError({ ...valid, CONTENT_RETENTION_DAYS: bad }).problems).toEqual([
+        'CONTENT_RETENTION_DAYS: must be a whole number of days between 1 and 3650',
+      ]);
+    }
   });
 
   it('coerces PORT and keeps explicit values', () => {
