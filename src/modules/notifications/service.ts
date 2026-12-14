@@ -5,8 +5,10 @@
  *   1. Idempotency first: if the system already used this key, the original notification
  *      is returned (same request) or refused with 409 (another request). Nothing new is
  *      written or enqueued either way.
- *   2. The rules that need the database: senders assigned to the system, the template
- *      owned by it and covering every channel. All problems come back in one 400.
+ *   2. The rules that need the database: senders assigned to the system (else its
+ *      default; neither is a 400), the template owned by it and covering every channel.
+ *      All problems come back in one 400. Then the content: an SMS longer than
+ *      smsMaxParts parts is refused with 400, never truncated.
  *   3. One transaction: the notification, its content, one queued delivery per channel
  *      with its first event, and one queue job per delivery. Any failure rolls all of it
  *      back, the jobs included. A concurrent request with the same key that commits
@@ -15,7 +17,7 @@
  * The system is always the authenticated one (principal), never one from the request.
  */
 import type pg from 'pg';
-import { smsParts, toGsm7 } from '../../channels/sms/gsm7.js';
+import { gsm7Capacity, smsParts, smsSize, toGsm7 } from '../../channels/sms/gsm7.js';
 import type { SystemPrincipal } from '../../auth/principal.js';
 import { withTransaction } from '../../db/transaction.js';
 import {
@@ -53,6 +55,8 @@ export interface NotificationServiceDeps {
   logger: Logger;
   /** Days the content is kept before the retention purge (T4.3). */
   contentRetentionDays: number;
+  /** Most parts an SMS may take (SMS_MAX_PARTS); default DEFAULT_SMS_MAX_PARTS. */
+  smsMaxParts?: number;
   /** Counts `queued` per channel (T4.4). */
   metrics?: DeliveryMetrics;
 }
@@ -81,6 +85,8 @@ interface Plan {
   smsParts: number | null;
   content: Omit<NewContent, 'retentionDays'>;
 }
+
+export const DEFAULT_SMS_MAX_PARTS = 3;
 
 function fieldError(pointer: string, detail: string): FieldError {
   return { location: 'body', pointer, detail };
@@ -121,6 +127,22 @@ function toView(record: NotificationRecord): NotificationView {
 
 export function notificationService(deps: NotificationServiceDeps): NotificationService {
   const { notifications, senders, templates, templateService, queue, logger } = deps;
+  const smsMaxParts = deps.smsMaxParts ?? DEFAULT_SMS_MAX_PARTS;
+
+  /** 400 for an SMS text (already GSM-7) longer than smsMaxParts. */
+  function checkSmsLength(text: string, pointer: string, source: string): void {
+    const { units, parts } = smsSize(text);
+    if (parts <= smsMaxParts) return;
+    const limit = gsm7Capacity(smsMaxParts);
+    throw new ValidationError([
+      fieldError(
+        pointer,
+        `${source} tem ${String(units)} caracteres e ocuparia ${String(parts)} SMS; o máximo ` +
+          `é ${String(smsMaxParts)} ${smsMaxParts === 1 ? 'SMS' : 'SMS concatenadas'} ` +
+          `(${String(limit)} caracteres, sem acentos). Encurte o texto: não é cortado.`,
+      ),
+    ]);
+  }
 
   /** The original notification for a key already used, or 409 for another request. */
   async function repeat(
@@ -252,6 +274,13 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       if (errors.length > 0 || template === null) throw new ValidationError(errors);
       templateVersionId = template.id;
       rendered = await templateService.render(template, request.variables ?? {}, [...channels]);
+      if (rendered.sms !== undefined) {
+        checkSmsLength(
+          rendered.sms.text,
+          '/template',
+          `O texto SMS do modelo «${key}», com estas variáveis,`,
+        );
+      }
     } else {
       if (errors.length > 0) throw new ValidationError(errors);
       // The schema guarantees text, and the content of each requested channel.
@@ -260,6 +289,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       if (channels.has('sms') && text.sms !== undefined) {
         // Ready text goes through GSM-7 too: what is stored is what will be sent.
         const sms = toGsm7(text.sms);
+        checkSmsLength(sms, '/text/sms', 'O texto SMS');
         rendered.sms = { text: sms, parts: smsParts(sms) };
       }
       if (channels.has('email') && text.emailSubject !== undefined) {

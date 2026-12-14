@@ -73,8 +73,9 @@ model Institution {
   createdAt            DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt            DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  systems System[]
-  usage   UsageDaily[]
+  systems  System[]
+  usage    UsageDaily[]
+  smsUsage SmsUsageDaily[]
 
   @@index([defaultEmailSenderId])
   @@map("institutions")
@@ -118,6 +119,7 @@ model System {
   templates     Template[]
   notifications Notification[]
   usage         UsageDaily[]
+  smsUsage      SmsUsageDaily[]
 
   @@index([institutionId])
   @@index([emailSenderOverrideId])
@@ -159,6 +161,7 @@ model SmsSender {
 
   systems    SystemSmsSender[]
   deliveries Delivery[]
+  usage      SmsUsageDaily[]
 
   @@map("sms_senders")
 }
@@ -312,7 +315,7 @@ model Delivery {
   notification      Notification   @relation(fields: [notificationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   channel           Channel
   status            DeliveryStatus @default(queued)
-  /// The sender chosen when the notification was accepted (sms only).
+  /// The sender chosen when the notification was accepted (sms only; required for sms).
   smsSenderId       String?        @map("sms_sender_id") @db.Uuid
   smsSender         SmsSender?     @relation(fields: [smsSenderId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   /// The sender chosen when the notification was accepted (email only).
@@ -395,7 +398,8 @@ model WebhookDispatch {
   @@map("webhook_dispatches")
 }
 
-/// Usage per system per day (UTC), for limits and for billing each institution.
+/// E-mail usage per system per day (UTC), for limits and for billing each institution.
+/// SMS usage is in sms_usage_daily, by Sender ID as well.
 model UsageDaily {
   day           DateTime    @db.Date
   systemId      String      @map("system_id") @db.Uuid
@@ -403,10 +407,6 @@ model UsageDaily {
   /// The system's institution on that day, kept even if the system later moves.
   institutionId String      @map("institution_id")
   institution   Institution @relation(fields: [institutionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  /// SMS accepted by Unitel (status sent).
-  smsMessages   Int         @default(0) @map("sms_messages")
-  /// Parts of those SMS: what Unitel bills.
-  smsParts      Int         @default(0) @map("sms_parts")
   /// E-mails accepted by the SMTP server.
   emails        Int         @default(0)
   updatedAt     DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
@@ -415,4 +415,29 @@ model UsageDaily {
   @@index([institutionId, day])
   @@index([systemId, day])
   @@map("usage_daily")
+}
+
+/// SMS usage per day (UTC), per system, institution and Sender ID (one Unitel account
+/// each), for limits and billing. Incremented in the transaction that moves a delivery
+/// out of queued into sent (or straight to delivered): when Unitel accepted it.
+model SmsUsageDaily {
+  day           DateTime    @db.Date
+  systemId      String      @map("system_id") @db.Uuid
+  system        System      @relation(fields: [systemId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  /// The system's institution on that day, kept even if the system later moves.
+  institutionId String      @map("institution_id")
+  institution   Institution @relation(fields: [institutionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  smsSenderId   String      @map("sms_sender_id") @db.Uuid
+  smsSender     SmsSender   @relation(fields: [smsSenderId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  /// SMS accepted by Unitel.
+  messages      Int         @default(0)
+  /// Parts of those SMS: what Unitel bills.
+  parts         Int         @default(0)
+  updatedAt     DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@id([day, systemId, institutionId, smsSenderId])
+  @@index([institutionId, day])
+  @@index([systemId, day])
+  @@index([smsSenderId, day])
+  @@map("sms_usage_daily")
 }

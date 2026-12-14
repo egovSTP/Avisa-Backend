@@ -176,6 +176,11 @@ export function smsSize(text: string): SmsSize {
   };
 }
 
+/** The GSM-7 characters (septets) that fit in this many parts: 160, then 153 each. */
+export function gsm7Capacity(parts: number): number {
+  return parts <= 1 ? GSM7_SINGLE : parts * GSM7_PER_PART;
+}
+
 /** The number of parts a text takes as an SMS (see smsSize). An empty text is one part. */
 export function smsParts(text: string): number {
   return smsSize(text).parts;

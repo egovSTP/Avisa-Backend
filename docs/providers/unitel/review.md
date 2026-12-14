@@ -25,7 +25,15 @@ Consequence for Avisa: an `sms_senders` row maps to one Unitel account. The SMS 
 picks the account (ClientID + TokenID) from the delivery's sender, so the credentials are
 configured per sender, for example `UNITEL_ACCOUNTS` = a JSON map from Sender ID to the
 env var names holding its ClientID and TokenID. T2.2's "three sender ids" are now two
-known ones (GOV.ST, IMPOSTOS); is there a third?
+known ones (GOV.ST, IMPOSTOS). The third is **INIC**: INIC's own A2P account, already used
+by INIC's earlier SMS gateway (the `sms-gateway` project), with its own ClientID and TokenID.
+T2.2 seeds whatever `UNITEL_SENDERS` lists (`npm run senders:seed`).
+
+Open point: that gateway's request uses its own `UserID`, `UserName`, `CanalCode`,
+`RolesName` and password, not necessarily the ones shared by GOV.ST and IMPOSTOS. Avisa's
+configuration assumes those are shared by every account. If INIC's differ, the credentials
+must become per account (`UNITEL_SENDER_<KEY>_*`), or Unitel must move INIC onto Avisa's
+SMSGW credentials.
 
 ## What the documentation tells us
 
@@ -99,5 +107,9 @@ so that an undocumented refusal can never be sent twice; question 6 asks for the
 6. Which IP must go in `RemoteHost.RemoteIP`? Which IPs must we register?
 7. Maximum message length; GSM-7 and Unicode support; how multi-part messages are counted
    and billed; is `Msisdn` sent as a string or a number?
+   - **When is a message billed?** Avisa counts usage when Unitel accepts it
+     (`ResponseCode` 1, status `sent`), per Sender ID account (T2.2). Is that when Unitel
+     bills, or only on delivery? Is a message that is accepted but never delivered billed?
+     Is each part billed as one SMS?
 8. Rate limit per account. Timeout we should use.
 9. Rotate the password that came in the e-mail, and send the new one privately.

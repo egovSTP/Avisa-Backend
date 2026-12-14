@@ -14,6 +14,10 @@
  * is written. Any other change (a late report that would move it backwards, or out of a
  * final status) is recorded as an event with applied = false and changes nothing.
  *
+ * An SMS leaving queued for sent (or straight for delivered) is when the provider accepted
+ * it, and when Unitel bills it: its usage (sms_usage_daily) is counted in the same
+ * transaction, once, since a delivery leaves queued only once.
+ *
  * Applied changes are published on the DeliveryEventBus and counted, after the commit.
  */
 import type pg from 'pg';
@@ -21,6 +25,7 @@ import { withTransaction } from '../../db/transaction.js';
 import type { Logger } from '../../logging/logger.js';
 import type { DeliveryChannel } from '../../queue/delivery-queue.js';
 import type { DeliveryStatus } from '../notifications/schemas.js';
+import { countSmsAccepted } from '../usage/repository.js';
 import type { DeliveryEventBus, DeliveryStatusChanged } from './events.js';
 import type { DeliveryMetrics } from './metrics.js';
 
@@ -180,6 +185,19 @@ export function deliveryStateMachine(deps: StateMachineDeps): DeliveryStateMachi
       if (updated.rowCount !== 1) continue; // changed meanwhile: read it again
 
       const event = await insertEvent(client, change, from, true);
+      if (current.channel === 'sms' && from === 'queued' && change.to !== 'failed') {
+        const counted = await countSmsAccepted(client, {
+          deliveryId: change.deliveryId,
+          occurredAt: change.occurredAt ?? null,
+        });
+        if (!counted) {
+          // Not possible while deliveries_sms_has_sender holds; never block the change for it.
+          logger.error('SMS accepted but not counted: the delivery has no sender', {
+            alert: 'usage',
+            deliveryId: change.deliveryId,
+          });
+        }
+      }
       return {
         kind: 'applied',
         event: {

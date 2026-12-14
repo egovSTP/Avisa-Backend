@@ -72,6 +72,7 @@ describe('parseEnv', () => {
       AUTH_ROLE_ADMIN: 'avisa-admin',
       AUTH_ROLE_INSTITUTION_MANAGER: 'avisa-institution-manager',
       CONTENT_RETENTION_DAYS: 90,
+      SMS_MAX_PARTS: 3,
       DELIVERY_SMS_CONCURRENCY: 5,
       DELIVERY_EMAIL_CONCURRENCY: 5,
       DELIVERY_INAPP_CONCURRENCY: 10,
@@ -92,6 +93,12 @@ describe('parseEnv', () => {
     expect(
       parseEnv({ ...valid, DELIVERY_INAPP_MAX_ATTEMPTS: '1' }).DELIVERY_INAPP_MAX_ATTEMPTS,
     ).toBe(1);
+  });
+
+  it('keeps the SMS part limit between 1 and 10', () => {
+    expect(parseEnv({ ...valid, SMS_MAX_PARTS: '1' }).SMS_MAX_PARTS).toBe(1);
+    expect(() => parseEnv({ ...valid, SMS_MAX_PARTS: '0' })).toThrow();
+    expect(() => parseEnv({ ...valid, SMS_MAX_PARTS: '11' })).toThrow();
   });
 
   it('serves the API docs outside production unless told otherwise', () => {
