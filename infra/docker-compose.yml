@@ -35,11 +35,17 @@ services:
   mailpit:
     image: axllent/mailpit:v1.34.1
     environment:
-      # No TLS certificate is configured, so Mailpit does not offer STARTTLS.
-      MP_SMTP_REQUIRE_STARTTLS: 'false'
-      # Accept any SMTP credentials (or none), in plain text, like a local relay.
+      # STARTTLS required, as on the real server (the e-mail handler never sends without
+      # it), with a self-signed certificate Mailpit makes at start-up: the worker trusts it
+      # with SMTP_TLS_ALLOW_UNTRUSTED=true.
+      MP_SMTP_TLS_CERT: 'sans:localhost'
+      MP_SMTP_TLS_KEY: 'sans:localhost'
+      MP_SMTP_REQUIRE_STARTTLS: 'true'
+      # Accept any SMTP credentials (or none), once the connection is encrypted.
       MP_SMTP_AUTH_ACCEPT_ANY: 'true'
-      MP_SMTP_AUTH_ALLOW_INSECURE: 'true'
+      MP_SMTP_AUTH_ALLOW_INSECURE: 'false'
+      # Forced SMTP errors on demand (PUT /api/v1/chaos), to try the handler's mapping.
+      MP_ENABLE_CHAOS: 'true'
       MP_MAX_MESSAGES: '5000'
     # Emails are kept in memory: a restart empties the mailbox.
     ports:

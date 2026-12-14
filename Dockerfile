@@ -40,6 +40,7 @@ COPY --from=runtime-deps /app/node_modules node_modules
 COPY package.json ./
 COPY --from=build /app/dist dist
 USER node
-EXPOSE 4000
+# 4000: the API. 4001: the worker's health endpoints (WORKER_HEALTH_PORT).
+EXPOSE 4000 4001
 # Node handles SIGTERM itself (graceful shutdown in src/server.ts).
 CMD ["node", "dist/server.js"]

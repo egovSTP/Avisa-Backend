@@ -6,29 +6,39 @@
  * also supervises pg-boss (supervise: true): it gives up on jobs whose worker died
  * (expiry) and retries or dead-letters them. Run at least one worker process.
  *
- * Handlers: SMS through Unitel when UNITEL_BASE_URL is set (src/config/unitel.ts); fakes
- * for the rest until T2.4 (e-mail) and T3.1 (in-app), and for SMS when Unitel is not
- * configured. The fakes send nothing and report success, so they are refused in
+ * Handlers: SMS through Unitel when UNITEL_BASE_URL is set (src/config/unitel.ts), e-mail
+ * over SMTP when SMTP_HOST is set (src/config/smtp.ts); fakes for in-app until T3.3, and
+ * for SMS or e-mail when their provider is not configured. The fakes send nothing and report success, so they are refused in
  * production: there, a channel without a real handler is not worked, and its jobs wait in
  * the queue.
+ *
+ * Health: /health/live and /health/ready on WORKER_HEALTH_PORT (database, queue, and the
+ * SMTP login when e-mail is real). The SMTP login is also checked once at start; a failure
+ * is logged as an alert and makes the worker not ready, but does not stop SMS.
  *
  * On SIGTERM (or SIGINT): pg-boss stops taking jobs and waits for those running, then the
  * database pool closes and the process exits 0.
  */
+import { smtpCheck } from './channels/email/health.js';
+import { smtpEmailHandler } from './channels/email/smtp-handler.js';
+import { smtpTransports, type SmtpTransports } from './channels/email/transports.js';
 import { fakeChannelHandlers } from './channels/fake.js';
 import type { ChannelHandlers } from './channels/handler.js';
 import { createUnitelClient, type UnitelClient } from './channels/sms/unitel-client.js';
 import { unitelSmsHandler } from './channels/sms/unitel-handler.js';
 import { EnvValidationError, loadEnvOrExit, type Env } from './config/env.js';
+import { parseSmtpConfig, type SmtpConfig } from './config/smtp.js';
 import { parseUnitelConfig, type UnitelConfig } from './config/unitel.js';
-import { createPool } from './db/pool.js';
+import { createPool, databaseCheck } from './db/pool.js';
 import { createLogger, type Logger } from './logging/logger.js';
 import { deliveryEventBus } from './modules/deliveries/events.js';
 import { deliveryMetrics } from './modules/deliveries/metrics.js';
 import { deliveryProcessor } from './modules/deliveries/processor.js';
 import { pgDeliveryRepository } from './modules/deliveries/repository.js';
 import { deliveryStateMachine } from './modules/deliveries/state-machine.js';
-import { createQueueRuntime } from './queue/boss.js';
+import type { ReadinessCheck } from './modules/health/service.js';
+import { workerHealthServer } from './modules/health/worker-server.js';
+import { createQueueRuntime, queueCheck } from './queue/boss.js';
 import type { DeliveryChannel } from './queue/delivery-queue.js';
 import { startDeliveryWorkers, type DeliveryWorkerConfig } from './queue/delivery-workers.js';
 
@@ -58,9 +68,12 @@ function workerConfig(e: Env, channels: readonly DeliveryChannel[]): DeliveryWor
   };
 }
 
-function loadUnitelConfigOrExit(): UnitelConfig | null {
+/** Readiness may wait for an SMTP login over the internet: longer than the API's 2 s. */
+const WORKER_CHECK_TIMEOUT_MS = 8_000;
+
+function loadOrExit<T>(load: () => T): T {
   try {
-    return parseUnitelConfig(process.env);
+    return load();
   } catch (error) {
     if (error instanceof EnvValidationError) {
       process.stderr.write(`${error.message}\n`);
@@ -73,7 +86,7 @@ function loadUnitelConfigOrExit(): UnitelConfig | null {
 const production = env.NODE_ENV === 'production';
 const handlers: ChannelHandlers = production ? {} : fakeChannelHandlers();
 let unitelClient: UnitelClient | undefined;
-const unitel = loadUnitelConfigOrExit();
+const unitel: UnitelConfig | null = loadOrExit(() => parseUnitelConfig(process.env));
 if (unitel !== null) {
   unitelClient = createUnitelClient(unitel);
   handlers.sms = unitelSmsHandler({ config: unitel, client: unitelClient, logger });
@@ -89,8 +102,27 @@ if (unitel !== null) {
 } else if (production) {
   logger.error('UNITEL_BASE_URL is not set: SMS jobs wait in their queue');
 }
+const smtp: SmtpConfig | null = loadOrExit(() => parseSmtpConfig(process.env, env.NODE_ENV));
+let transports: SmtpTransports | undefined;
+const readiness: ReadinessCheck[] = [];
+let smtpReadiness: ReturnType<typeof smtpCheck> | undefined;
+if (smtp !== null) {
+  transports = smtpTransports(smtp);
+  handlers.email = smtpEmailHandler({ config: smtp, transports, logger });
+  smtpReadiness = smtpCheck(transports);
+  logger.info('e-mail over SMTP', {
+    host: smtp.host,
+    port: smtp.port,
+    defaultFrom: smtp.defaultFrom,
+  });
+  if (smtp.tlsAllowUntrusted) {
+    logger.warn('SMTP certificates are not checked (SMTP_TLS_ALLOW_UNTRUSTED): local use only');
+  }
+} else if (production) {
+  logger.error('SMTP_HOST is not set: e-mail jobs wait in their queue');
+}
 const fakes = (Object.keys(handlers) as DeliveryChannel[]).filter(
-  (channel) => channel !== 'sms' || unitel === null,
+  (channel) => (channel !== 'sms' || unitel === null) && (channel !== 'email' || smtp === null),
 );
 if (production) {
   logger.warn(
@@ -140,6 +172,37 @@ const processor = deliveryProcessor({
   maxAttempts,
 });
 
+readiness.push(databaseCheck(pool), queueCheck(queue));
+if (smtpReadiness !== undefined) {
+  readiness.push(smtpReadiness);
+  // Checked once at start: a wrong password or a server without STARTTLS shows at once.
+  smtpReadiness.verifyNow().then(
+    () => {
+      logger.info('SMTP login verified', { host: smtp?.host });
+    },
+    (error: unknown) => {
+      logger.error('SMTP login failed: e-mail is retried until it works; worker not ready', {
+        alert: 'smtp-config',
+        host: smtp?.host,
+        error,
+      });
+    },
+  );
+}
+const health = workerHealthServer({
+  logger,
+  readiness,
+  isShuttingDown: () => shuttingDown,
+  timeoutMs: WORKER_CHECK_TIMEOUT_MS,
+});
+health.on('error', (error) => {
+  logger.error('cannot serve the worker health endpoints', { port: env.WORKER_HEALTH_PORT, error });
+  void shutdown('health server failed', 1);
+});
+health.listen(env.WORKER_HEALTH_PORT, () => {
+  logger.info('worker health endpoints listening', { port: env.WORKER_HEALTH_PORT });
+});
+
 queue.start();
 queue
   .started()
@@ -174,7 +237,9 @@ async function shutdown(reason: string, code = 0): Promise<void> {
   deadline.unref();
   try {
     await queue.stop();
+    health.close();
     unitelClient?.close();
+    transports?.close();
     await pool.end();
     clearTimeout(deadline);
     logger.info('stopped');

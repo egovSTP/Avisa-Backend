@@ -19,8 +19,8 @@
  * - On the last attempt, an ambiguous answer or one with a providerRef is not turned into
  *   'failed' (the message may have gone): it is left for a delivery report.
  *
- * Unitel: src/channels/sms/unitel-handler.ts. Fakes in src/channels/fake.ts until T2.4
- * (SMTP) and T3.1 (inbox).
+ * Unitel: src/channels/sms/unitel-handler.ts. SMTP: src/channels/email/smtp-handler.ts.
+ * Fakes in src/channels/fake.ts until T3.3 (inbox), and when a provider is not configured.
  */
 import type { DeliveryChannel } from '../queue/delivery-queue.js';
 
@@ -30,6 +30,10 @@ export interface DeliveryToSend {
   notificationId: string;
   channel: DeliveryChannel;
   systemId: string;
+  /** Shown to people: the e-mail sender name ("GovPay <noreply@avisa.gov.st>"). */
+  systemDisplayName: string;
+  /** The system's Reply-To for e-mail, if it has one. */
+  systemEmailReplyTo: string | null;
   /** Provider attempts already made (before this one). */
   attempts: number;
   /** Set when an earlier attempt was accepted but not confirmed: poll, do not resend. */
@@ -46,6 +50,12 @@ export interface DeliveryToSend {
   /** The SMS Sender ID itself (sms_senders.name), e.g. GOV.ST. */
   smsSenderName: string | null;
   emailSenderId: string | null;
+  /**
+   * The e-mail sender chosen when the notification was accepted (the system's own, else
+   * its institution's, else Avisa's default from settings): its address and SMTP
+   * credential reference. Null only if none was set: SMTP_DEFAULT_FROM then.
+   */
+  emailSender: { address: string; credentialRef: string } | null;
   content: {
     smsText: string | null;
     emailSubject: string | null;

@@ -229,6 +229,14 @@ async function smsSenderOf(notificationId: string): Promise<string | null> {
   return row.sms_sender_id;
 }
 
+async function emailSenderOf(notificationId: string): Promise<string | null> {
+  const row = await one<{ email_sender_id: string | null }>(
+    `SELECT email_sender_id FROM deliveries WHERE notification_id = $1 AND channel = 'email'`,
+    [notificationId],
+  );
+  return row.email_sender_id;
+}
+
 async function countRows(table: string, where = 'TRUE', values: unknown[] = []): Promise<number> {
   const { rows } = await pool.query<{ n: string }>(
     `SELECT count(*) AS n FROM ${table} WHERE ${where}`,
@@ -560,9 +568,55 @@ describe('POST /notifications', () => {
     expect(ok.status).toBe(202);
     expect(await smsSenderOf((ok.body as NotificationAccepted).id)).toBe(ids.impostos);
 
-    const res = await post({ ...smsAndEmail, senders: { email: 'no-reply@avisa.gov.st' } });
+    const res = await post({ ...smsAndEmail, senders: { email: 'outro@avisa.gov.st' } });
     expect(res.status).toBe(400);
     expect(pointersOf(res)).toEqual(['/senders/email']);
+  });
+
+  it("uses Avisa's default e-mail sender when the system and its institution have none", async () => {
+    const emailOnly = {
+      channels: ['email'],
+      recipient: { email: 'joana@example.org' },
+      text: { emailSubject: 'Aviso', emailText: 'Olá.' },
+    };
+    const noreply = await one<{ id: string }>(
+      `SELECT id FROM email_senders WHERE address = 'noreply@avisa.gov.st'`,
+    );
+    // Set up by the migration.
+    expect(await one(`SELECT default_email_sender_id AS id FROM settings`)).toEqual(noreply);
+
+    const res = await post(emailOnly, randomUUID(), sigefKey);
+    expect(res.status).toBe(202);
+    expect(await emailSenderOf((res.body as NotificationAccepted).id)).toBe(noreply.id);
+
+    // Any system may also name it.
+    const named = await post({ ...smsAndEmail, senders: { email: 'noreply@avisa.gov.st' } });
+    expect(named.status).toBe(202);
+    expect(await emailSenderOf((named.body as NotificationAccepted).id)).toBe(noreply.id);
+  });
+
+  it('follows a change of the default e-mail sender (what the admin dashboard will do)', async () => {
+    const other = await one<{ id: string }>(
+      `INSERT INTO email_senders (address, credential_ref) VALUES ('avisos@avisa.gov.st', 'SMTP_AVISOS')
+       RETURNING id`,
+    );
+    const before = await one<{ id: string }>(`SELECT default_email_sender_id AS id FROM settings`);
+    await pool.query('UPDATE settings SET default_email_sender_id = $1', [other.id]);
+    try {
+      const res = await post(
+        {
+          channels: ['email'],
+          recipient: { email: 'joana@example.org' },
+          text: { emailSubject: 'Aviso', emailText: 'Olá.' },
+        },
+        randomUUID(),
+        sigefKey,
+      );
+      expect(res.status).toBe(202);
+      expect(await emailSenderOf((res.body as NotificationAccepted).id)).toBe(other.id);
+    } finally {
+      await pool.query('UPDATE settings SET default_email_sender_id = $1', [before.id]);
+    }
   });
 
   it('refuses an SMS without a sender when the system has no default', async () => {

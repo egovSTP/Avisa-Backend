@@ -167,9 +167,15 @@ jobs:
           # The worker validates its configuration, then keeps running (it waits for the
           # database): it must log past the configuration and still be up, then stop
           # cleanly on SIGTERM.
-          docker run -d --name worker-check --env-file check.env "${IMAGE}" node dist/worker.js
+          docker run -d --name worker-check -p 4001:4001 --env-file check.env "${IMAGE}" node dist/worker.js
           for attempt in $(seq 1 20); do
             if docker logs worker-check 2>&1 | grep -q 'channel handlers'; then break; fi
+            if [ "${attempt}" = 20 ]; then docker logs worker-check; exit 1; fi
+            sleep 1
+          done
+          # Its own /health/live answers without any dependency, on WORKER_HEALTH_PORT.
+          for attempt in $(seq 1 20); do
+            if curl -fsS http://localhost:4001/health/live; then echo; break; fi
             if [ "${attempt}" = 20 ]; then docker logs worker-check; exit 1; fi
             sleep 1
           done

@@ -61,12 +61,12 @@ npm run infra:down                 # stop; the database is kept
 npm run infra:reset                # stop and wipe the database volume (then infra:up)
 ```
 
-| Service          | Port (127.0.0.1 only) | What it is                                                   |
-| ---------------- | --------------------- | ------------------------------------------------------------ |
-| PostgreSQL 19    | 5432                  | The `avisa` database (and `avisa_shadow` for Prisma Migrate) |
-| Mailpit SMTP     | 1025                  | Catches every email; no STARTTLS, any credentials accepted   |
-| Mailpit web UI   | 8025                  | Read the caught emails: <http://localhost:8025>              |
-| Unitel simulator | 4010                  | Fake Unitel A2P SMS API, from `tools/unitel-sim`             |
+| Service          | Port (127.0.0.1 only) | What it is                                                      |
+| ---------------- | --------------------- | --------------------------------------------------------------- |
+| PostgreSQL 19    | 5432                  | The `avisa` database (and `avisa_shadow` for Prisma Migrate)    |
+| Mailpit SMTP     | 1025                  | Catches every email; STARTTLS required (self-signed), any login |
+| Mailpit web UI   | 8025                  | Read the caught emails: <http://localhost:8025>                 |
+| Unitel simulator | 4010                  | Fake Unitel A2P SMS API, from `tools/unitel-sim`                |
 
 Every port can be changed in `infra/.env` (`POSTGRES_PORT`, `MAILPIT_SMTP_PORT`,
 `MAILPIT_UI_PORT`, `UNITEL_SIM_PORT`), for example when another project already uses 5432. Keep `DATABASE_URL` in the root `.env` in step with it.
@@ -318,9 +318,51 @@ if it is still `queued`.
 SMS goes through Unitel when `UNITEL_BASE_URL` is set
 ([src/channels/sms/unitel-handler.ts](src/channels/sms/unitel-handler.ts); how each Unitel
 answer maps to an outcome: [docs/providers/unitel/status-mapping.md](docs/providers/unitel/status-mapping.md)).
-E-mail and in-app still have fake handlers (email `sent`, in-app `delivered`) until T3.1
-(SMTP) and T3.3 (in-app), and so does SMS when Unitel is not configured. The worker refuses
-the fakes in production: there, jobs wait in their queues until a real handler exists.
+E-mail goes over SMTP when `SMTP_HOST` is set
+([src/channels/email/smtp-handler.ts](src/channels/email/smtp-handler.ts)). In-app still
+has a fake handler (`delivered`) until T3.3, and so does a channel whose provider is not
+configured. The worker refuses the fakes in production: there, jobs wait in their queues
+until a real handler exists.
+
+**E-mail over SMTP.** Port 587 with STARTTLS required: a server that does not offer it, or
+whose certificate is not trusted, gets no message and no password (`SMTP_TLS`, retried).
+One pooled transport per SMTP login: a sender (`email_senders.credential_ref`, e.g.
+`SMTP_GOVPAY`) logs in with `<REF>_USER` / `<REF>_PASSWORD`; `SMTP_USER` /
+`SMTP_PASSWORD` is the `SMTP` reference.
+
+Avisa's default sender, used when neither the request, the system nor its institution
+names one, is in the database: `settings.default_email_sender_id`, pointing at
+`noreply@avisa.gov.st` (reference `SMTP`) to start. The admin API (T4.1) and dashboard
+(T5.2) change it there; no release needed. It is resolved when a request is accepted and
+stored on the delivery. `SMTP_DEFAULT_FROM` is a last resort, used only if the database
+has no default sender at all.
+
+- From: `"<System display name>" <sender address>`; Reply-To: `systems.email_reply_to`, if set.
+- Always an HTML and a text part (the missing one is made from the other), a Message-ID
+  `<delivery id>@avisa.gov.st` that is the same on every attempt and becomes the provider
+  reference, and the headers `Auto-Submitted: auto-generated`,
+  `X-Auto-Response-Suppress: All` and `X-Avisa-Notification: <notification id>`.
+
+| SMTP answer                              | Outcome  | Error code                         |
+| ---------------------------------------- | -------- | ---------------------------------- |
+| 250 to the message                       | `sent`   | (Message-ID as reference)          |
+| 5xx to the recipient or the message      | `failed` | `SMTP_<code>`                      |
+| 5xx to `MAIL FROM` (sender not allowed)  | `failed` | `SMTP_<code>`, alert               |
+| 4xx                                      | `retry`  | `SMTP_<code>`                      |
+| Login refused (even a 5xx such as 535)   | `retry`  | `SMTP_AUTH_<code>`, alert          |
+| No STARTTLS, untrusted certificate       | `retry`  | `SMTP_TLS`, alert                  |
+| Connection refused, dropped or timed out | `retry`  | `SMTP_CONNECTION` / `SMTP_TIMEOUT` |
+| The sender's login not configured        | `retry`  | `SMTP_NO_CREDENTIALS`, alert       |
+
+A refused login is retried rather than failed because it is Avisa's configuration, not
+the message: every e-mail would fail the same way until someone fixes it.
+
+**Worker health.** The worker serves `/health/live` and `/health/ready` on
+`WORKER_HEALTH_PORT` (default 4001): database, queue and, with SMTP, the login (connect,
+STARTTLS, log in; a result is reused for 60 s, a failure for 15 s). The login is also
+checked once at start. An SMTP problem makes the worker not ready and raises an alert; the
+API stays ready and e-mails wait in their queue. Probe 4000 for the API and 4001 for the
+worker.
 
 An answer that leaves it unknown whether the provider took the message (a timeout after
 the request was sent) is `retry` with `ambiguous: true`: the worker counts it in

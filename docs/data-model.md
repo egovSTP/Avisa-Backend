@@ -12,6 +12,7 @@ erDiagram
     systems ||--o{ system_api_keys : "authenticates with"
     email_senders |o--o{ institutions : "default sender of"
     email_senders |o--o{ systems : "override for"
+    email_senders |o--o| settings : "default for everyone"
     systems ||--o{ system_sms_senders : "may use"
     sms_senders ||--o{ system_sms_senders : "assigned to"
     system_sms_senders |o--o{ systems : "default of"
@@ -51,6 +52,7 @@ erDiagram
         text webhook_secret_ref
         uuid default_sms_sender_id FK
         uuid email_sender_override_id FK
+        text email_reply_to
         int sms_daily_limit
         int email_daily_limit
     }
@@ -187,6 +189,7 @@ erDiagram
 | `system_api_keys`       | The keys a system sends on the exposed API (ADR 0004): the SHA-256 hash only, a public prefix, label, expiry, last use, revocation.                                                                    |
 | `sms_senders`           | A Sender ID registered at Unitel, and whether it is active.                                                                                                                                            |
 | `system_sms_senders`    | Which SMS senders each system may use (many-to-many). A system's default SMS sender must be one of them.                                                                                               |
+| `settings`              | One row of Avisa-wide settings changed by the admin API: the default e-mail sender (`noreply@avisa.gov.st` to start).                                                                                  |
 | `email_senders`         | A mailbox Avisa sends from, with the name of its SMTP credential. Used as an institution's default or a system's override.                                                                             |
 | `templates`             | A message template owned by one system, addressed by a key unique within that system.                                                                                                                  |
 | `template_versions`     | An immutable version of a template: declared variables and content per channel. Its channels are those with content.                                                                                   |
@@ -217,7 +220,7 @@ migration, because Prisma cannot express them.
 - **Formats:** recipient phone in E.164 (`+2399912345`); e-mail addresses in lower case; at
   least one recipient; an idempotency key of 1 to 255 characters (the API accepts 8 to 128); a
   request hash of 64 hex characters; a reference of 1 to 128 characters; a system `name` is a
-  lower-case slug; a webhook URL needs a secret reference; an API key hash is 64 hex
+  lower-case slug; a system's e-mail Reply-To is in lower case; a webhook URL needs a secret reference; an API key hash is 64 hex
   characters and its prefix is `avisa_` plus 8 characters.
 - **Template versions:** at least one channel. E-mail has a subject and a text or HTML body;
   in-app has a body.
@@ -239,6 +242,7 @@ table needs:
 | `institutions`, `systems`, `sms_senders`, `email_senders`, `templates` | SELECT, INSERT, UPDATE |
 | `system_api_keys`                                                      | SELECT, INSERT, UPDATE |
 | `system_sms_senders`                                                   | SELECT, INSERT, DELETE |
+| `settings`                                                             | SELECT, UPDATE         |
 | `template_versions`, `notifications`, `delivery_events`                | SELECT, INSERT         |
 | `notification_contents`                                                | SELECT, INSERT, DELETE |
 | `deliveries`, `webhook_dispatches`, `usage_daily`, `sms_usage_daily`   | SELECT, INSERT, UPDATE |

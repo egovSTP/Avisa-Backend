@@ -3,8 +3,10 @@
  * API that assigns them comes in T4.1.
  *
  * - SMS: the Sender IDs assigned to the system (system_sms_senders), and its default.
- * - E-mail: the system's own sender (override), else its institution's default. When
- *   neither is set, the worker uses the global default from configuration (T2.4).
+ * - E-mail: the system's own sender (override), else its institution's default, else the
+ *   global default (settings.default_email_sender_id, noreply@avisa.gov.st to start,
+ *   changed by the admin API). Only when there is none at all does the worker fall back
+ *   to SMTP_DEFAULT_FROM.
  */
 import type { Queryable } from '../../db/transaction.js';
 
@@ -20,6 +22,8 @@ export interface EmailSenderOptions {
   override: SenderRecord | null;
   /** Its institution's default (institutions.default_email_sender_id). */
   institutionDefault: SenderRecord | null;
+  /** Avisa's default for everyone (settings.default_email_sender_id). */
+  globalDefault: SenderRecord | null;
 }
 
 export interface SenderLookup {
@@ -43,6 +47,9 @@ interface EmailOptionsRow {
   default_id: string | null;
   default_address: string | null;
   default_active: boolean | null;
+  global_id: string | null;
+  global_address: string | null;
+  global_active: boolean | null;
 }
 
 function sender(
@@ -78,19 +85,25 @@ export function pgSenderLookup(db: Queryable): SenderLookup {
     async findEmailSenderOptions(systemId) {
       const { rows } = await db.query<EmailOptionsRow>(
         `SELECT o.id AS override_id, o.address AS override_address, o.active AS override_active,
-                d.id AS default_id, d.address AS default_address, d.active AS default_active
+                d.id AS default_id, d.address AS default_address, d.active AS default_active,
+                g.id AS global_id, g.address AS global_address, g.active AS global_active
            FROM systems y
            JOIN institutions i ON i.id = y.institution_id
            LEFT JOIN email_senders o ON o.id = y.email_sender_override_id
            LEFT JOIN email_senders d ON d.id = i.default_email_sender_id
+           LEFT JOIN settings t ON t.id
+           LEFT JOIN email_senders g ON g.id = t.default_email_sender_id
           WHERE y.id = $1`,
         [systemId],
       );
       const row = rows[0];
-      if (row === undefined) return { override: null, institutionDefault: null };
+      if (row === undefined) {
+        return { override: null, institutionDefault: null, globalDefault: null };
+      }
       return {
         override: sender(row.override_id, row.override_address, row.override_active),
         institutionDefault: sender(row.default_id, row.default_address, row.default_active),
+        globalDefault: sender(row.global_id, row.global_address, row.global_active),
       };
     },
   };

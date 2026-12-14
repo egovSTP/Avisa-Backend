@@ -202,21 +202,27 @@ export function notificationService(deps: NotificationServiceDeps): Notification
     return fallback.id;
   }
 
-  /** Null without an error: no sender of its own, the worker uses the global default. */
+  /**
+   * The system's own sender, else its institution's, else Avisa's global default (which
+   * any system may also name). Null without an error only when none is set at all: the
+   * worker then uses SMTP_DEFAULT_FROM.
+   */
   async function resolveEmailSender(
     systemId: string,
     requested: string | undefined,
     errors: FieldError[],
   ): Promise<string | null> {
-    const { override, institutionDefault } = await senders.findEmailSenderOptions(systemId);
-    const own = [override, institutionDefault];
+    const { override, institutionDefault, globalDefault } =
+      await senders.findEmailSenderOptions(systemId);
+    const own = [override, institutionDefault, globalDefault];
     if (requested !== undefined) {
       const match = own.find((sender) => sender?.name === requested);
       if (match == null) {
         errors.push(
           fieldError(
             '/senders/email',
-            `O endereço «${requested}» não está atribuído a este sistema nem à sua instituição.`,
+            `O endereço «${requested}» não está atribuído a este sistema nem à sua instituição, ` +
+              'nem é o remetente geral do Avisa.',
           ),
         );
         return null;

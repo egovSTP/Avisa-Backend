@@ -19,6 +19,7 @@ const TABLES = [
   'institutions',
   'notification_contents',
   'notifications',
+  'settings',
   'sms_senders',
   'sms_usage_daily',
   'system_api_keys',
@@ -50,6 +51,7 @@ const APP_PRIVILEGES: Record<(typeof TABLES)[number] | '_prisma_migrations', Pri
   deliveries: ['SELECT', 'INSERT', 'UPDATE'],
   delivery_events: ['SELECT', 'INSERT'],
   webhook_dispatches: ['SELECT', 'INSERT', 'UPDATE'],
+  settings: ['SELECT', 'UPDATE'],
   usage_daily: ['SELECT', 'INSERT', 'UPDATE'],
 };
 

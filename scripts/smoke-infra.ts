@@ -120,7 +120,8 @@ async function checkMailpit(runId: string): Promise<CheckResult> {
     host: HOST,
     port: smtpPort,
     secure: false,
-    ignoreTLS: true, // Mailpit offers no STARTTLS locally.
+    requireTLS: true, // as the e-mail handler does
+    tls: { rejectUnauthorized: false }, // Mailpit's certificate is self-signed
   });
   const info = await transport.sendMail({
     from: 'Avisa (local) <nao-responder@avisa.local>',

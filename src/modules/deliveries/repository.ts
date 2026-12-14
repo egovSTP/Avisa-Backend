@@ -28,7 +28,11 @@ interface LockedRow {
   sms_sender_id: string | null;
   sms_sender_name: string | null;
   email_sender_id: string | null;
+  email_sender_address: string | null;
+  email_sender_credential_ref: string | null;
   system_id: string;
+  system_display_name: string;
+  system_email_reply_to: string | null;
   recipient_phone: string | null;
   recipient_email: string | null;
   recipient_user_id: string | null;
@@ -68,13 +72,18 @@ export function pgDeliveryRepository(): DeliveryRepository {
       const { rows } = await client.query<LockedRow>(
         `SELECT d.id, d.notification_id, d.channel, d.status, d.attempts, d.provider_reference,
                 d.provider_serial::text AS provider_serial, d.ambiguous_attempts,
-                d.sms_sender_id, s.name AS sms_sender_name, d.email_sender_id, n.system_id,
+                d.sms_sender_id, s.name AS sms_sender_name, d.email_sender_id,
+                e.address AS email_sender_address, e.credential_ref AS email_sender_credential_ref,
+                n.system_id, y.display_name AS system_display_name,
+                y.email_reply_to AS system_email_reply_to,
                 n.recipient_phone, n.recipient_email, n.recipient_user_id,
                 c.notification_id IS NOT NULL AS has_content,
                 c.sms_text, c.email_subject, c.email_text, c.email_html, c.inapp_title, c.inapp_body,
                 c.inapp_link
            FROM deliveries d
            JOIN notifications n ON n.id = d.notification_id
+           JOIN systems y ON y.id = n.system_id
+           LEFT JOIN email_senders e ON e.id = d.email_sender_id
            LEFT JOIN notification_contents c ON c.notification_id = d.notification_id
            LEFT JOIN sms_senders s ON s.id = d.sms_sender_id
           WHERE d.id = $1
@@ -89,6 +98,8 @@ export function pgDeliveryRepository(): DeliveryRepository {
         channel: row.channel,
         status: row.status,
         systemId: row.system_id,
+        systemDisplayName: row.system_display_name,
+        systemEmailReplyTo: row.system_email_reply_to,
         attempts: row.attempts,
         providerReference: row.provider_reference,
         providerSerial: row.provider_serial,
@@ -101,6 +112,13 @@ export function pgDeliveryRepository(): DeliveryRepository {
         smsSenderId: row.sms_sender_id,
         smsSenderName: row.sms_sender_name,
         emailSenderId: row.email_sender_id,
+        emailSender:
+          row.email_sender_address === null || row.email_sender_credential_ref === null
+            ? null
+            : {
+                address: row.email_sender_address,
+                credentialRef: row.email_sender_credential_ref,
+              },
         hasContent: row.has_content,
         content: {
           smsText: row.sms_text,

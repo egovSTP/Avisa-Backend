@@ -98,6 +98,9 @@ const deliverySchema = {
   DELIVERY_RETRY_DELAY_SECONDS: wholeNumber(1, 3600).default(30),
   DELIVERY_RETRY_DELAY_MAX_SECONDS: wholeNumber(1, 86_400).default(3600),
   DELIVERY_JOB_EXPIRE_SECONDS: wholeNumber(10, 3600).default(300),
+  // The worker's own /health/live and /health/ready (database, queue, SMTP login), for
+  // the platform's probes. Not the API's PORT.
+  WORKER_HEALTH_PORT: wholeNumber(1, 65_535).default(4001),
 };
 
 const envSchema = z.object({

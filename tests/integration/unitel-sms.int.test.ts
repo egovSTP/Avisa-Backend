@@ -138,6 +138,8 @@ function delivery(overrides: Partial<DeliveryToSend> = {}): DeliveryToSend {
     notificationId: randomUUID(),
     channel: 'sms',
     systemId: randomUUID(),
+    systemDisplayName: 'GovPay',
+    systemEmailReplyTo: null,
     attempts: 0,
     providerReference: null,
     providerSerial: String(nextSerial),
@@ -146,6 +148,7 @@ function delivery(overrides: Partial<DeliveryToSend> = {}): DeliveryToSend {
     smsSenderId: randomUUID(),
     smsSenderName: 'GOV.ST',
     emailSenderId: null,
+    emailSender: null,
     content: {
       smsText: TEXT,
       emailSubject: null,

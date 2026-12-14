@@ -87,7 +87,7 @@ model System {
   id                    String           @id @default(dbgenerated("uuidv7()")) @db.Uuid
   /// Stable lower-case slug, e.g. govpay. Used in logs and metrics.
   name                  String           @unique
-  /// Shown to people, and used as the e-mail sender name ("GovPay <no-reply@avisa.gov.st>").
+  /// Shown to people, and used as the e-mail sender name ("GovPay <noreply@avisa.gov.st>").
   displayName           String           @map("display_name")
   institutionId         String           @map("institution_id")
   institution           Institution      @relation(fields: [institutionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
@@ -107,6 +107,8 @@ model System {
   /// Overrides the institution's default e-mail sender (e.g. govpay@avisa.gov.st).
   emailSenderOverrideId String?          @map("email_sender_override_id") @db.Uuid
   emailSenderOverride   EmailSender?     @relation("SystemEmailSenderOverride", fields: [emailSenderOverrideId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  /// Optional Reply-To of the system's e-mails. Lower case.
+  emailReplyTo          String?          @map("email_reply_to")
   /// SMS parts per day (UTC); null means no limit.
   smsDailyLimit         Int?             @map("sms_daily_limit")
   /// E-mails per day (UTC); null means no limit.
@@ -184,7 +186,7 @@ model SystemSmsSender {
 /// A mailbox Avisa sends from, on avisa.gov.st by default.
 model EmailSender {
   id            String   @id @default(dbgenerated("uuidv7()")) @db.Uuid
-  /// Lower case, e.g. no-reply@avisa.gov.st.
+  /// Lower case, e.g. noreply@avisa.gov.st.
   address       String   @unique
   /// Used when no system name applies, e.g. mail from Avisa itself.
   displayName   String?  @map("display_name")
@@ -195,6 +197,7 @@ model EmailSender {
   updatedAt     DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   defaultForInstitutions Institution[] @relation("InstitutionDefaultEmailSender")
+  defaultForAll          Setting[]     @relation("GlobalDefaultEmailSender")
   overrideForSystems     System[]      @relation("SystemEmailSenderOverride")
   deliveries             Delivery[]
 
@@ -440,4 +443,17 @@ model SmsUsageDaily {
   @@index([systemId, day])
   @@index([smsSenderId, day])
   @@map("sms_usage_daily")
+}
+
+/// Avisa-wide settings the admin API changes (T4.1, T5.2). Exactly one row (id = true).
+model Setting {
+  id                   Boolean      @id @default(true)
+  /// The e-mail sender when neither the request, the system nor its institution names
+  /// one. Starts as noreply@avisa.gov.st.
+  defaultEmailSenderId String?      @map("default_email_sender_id") @db.Uuid
+  defaultEmailSender   EmailSender? @relation("GlobalDefaultEmailSender", fields: [defaultEmailSenderId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  updatedAt            DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([defaultEmailSenderId])
+  @@map("settings")
 }

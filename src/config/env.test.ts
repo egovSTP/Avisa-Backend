@@ -82,6 +82,7 @@ describe('parseEnv', () => {
       DELIVERY_RETRY_DELAY_SECONDS: 30,
       DELIVERY_RETRY_DELAY_MAX_SECONDS: 3600,
       DELIVERY_JOB_EXPIRE_SECONDS: 300,
+      WORKER_HEALTH_PORT: 4001,
     });
   });
 
