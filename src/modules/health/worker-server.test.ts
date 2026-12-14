@@ -40,10 +40,10 @@ async function serve(deps: Partial<WorkerHealthDeps> = {}) {
   return { logger, url: (path: string) => `http://127.0.0.1:${String(port)}${path}` };
 }
 
-describe('worker health server: GET /metrics/email-rate', () => {
+describe('worker health server: GET /health/email-rate', () => {
   it('answers 404 when the worker does not work e-mail', async () => {
     const { url } = await serve();
-    const response = await fetch(url('/metrics/email-rate'));
+    const response = await fetch(url('/health/email-rate'));
     expect(response.status).toBe(404);
   });
 
@@ -51,7 +51,7 @@ describe('worker health server: GET /metrics/email-rate', () => {
     const emailRate = jest.fn(() => Promise.resolve(STATUS));
     const { url } = await serve({ emailRate });
 
-    const response = await fetch(url('/metrics/email-rate'));
+    const response = await fetch(url('/health/email-rate'));
 
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toBe('application/json');
@@ -71,7 +71,7 @@ describe('worker health server: GET /metrics/email-rate', () => {
     const failure = new Error('connection terminated');
     const { url, logger } = await serve({ emailRate: () => Promise.reject(failure) });
 
-    const response = await fetch(url('/metrics/email-rate'));
+    const response = await fetch(url('/health/email-rate'));
 
     expect(response.status).toBe(503);
     expect(response.headers.get('content-type')).toBe('application/problem+json');
@@ -85,8 +85,14 @@ describe('worker health server: GET /metrics/email-rate', () => {
 
   it('refuses other methods', async () => {
     const { url } = await serve({ emailRate: () => Promise.resolve(STATUS) });
-    const response = await fetch(url('/metrics/email-rate'), { method: 'POST' });
+    const response = await fetch(url('/health/email-rate'), { method: 'POST' });
     expect(response.status).toBe(405);
+  });
+
+  it('is under /health, which needs no credentials; /metrics/email-rate is gone', async () => {
+    const { url } = await serve({ emailRate: () => Promise.resolve(STATUS) });
+    const response = await fetch(url('/metrics/email-rate'));
+    expect(response.status).toBe(404);
   });
 
   it('still answers /health/live', async () => {

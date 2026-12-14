@@ -16,6 +16,11 @@
  *      message (an ambiguous answer, or one with a reference): that one is left queued
  *      with AWAITING_DELIVERY_REPORT. An ambiguous answer is counted in
  *      ambiguous_attempts, which the handler reads before sending again.
+ *      'throttled' (e-mail refused for the provider's hourly cap, T3.2) is about the
+ *      provider, not the message: no attempt is counted and no transition is made (the
+ *      delivery stays queued, only its last error code is recorded), and
+ *      DeliveryThrottledError is thrown after the commit, so the e-mail loop cools the
+ *      gate down and reschedules the job. It is never 'failed', even on the last run.
  *
  * The attempt counter only counts attempts that finished: a run cut short by a crash
  * rolls back. pg-boss counts every run (job.retryCount), so a delivery whose worker keeps

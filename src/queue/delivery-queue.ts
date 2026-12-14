@@ -8,7 +8,9 @@
  *
  * One queue per channel (installed by the migration 20261211130000_pgboss_queue). The
  * job id is the delivery id, so the same delivery cannot be enqueued twice, and the job
- * carries ids only: never a recipient or content (T4.3).
+ * carries ids only: never a recipient or content (T4.3). One exception: an e-mail job the
+ * provider refused for its hourly cap is completed and replaced by a successor with a
+ * fresh id (email-worker.ts), since the delivery id is taken by the completed job.
  */
 import type pg from 'pg';
 import { ServiceUnavailableError } from '../http/errors.js';

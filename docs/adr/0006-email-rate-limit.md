@@ -48,8 +48,11 @@ every `@avisa.gov.st` mailbox (bucket `smtp`), since SiteGround counts per site.
 reservation is one transaction under `pg_advisory_xact_lock` per bucket: delete the
 bucket's slots older than an hour, count the rest, and if the budget allows it fetch one
 job (`minPriority` 10 once `normalCap` is reached) with pg-boss `fetch({ db })` and insert
-its slot. The job's activation and its slot commit or roll back together. All times come
-from `clock_timestamp()`.
+its slot. The job's activation and its slot commit or roll back together. A job whose slot
+cannot be recorded (its delivery is missing, its id is not a UUID) is failed with
+`INVALID_JOB` in the same transaction, under a savepoint, rather than rolled back to the top
+of the queue where it would block every e-mail behind it. All times come from
+`clock_timestamp()`.
 
 **The e-mail fetch loop** replaces `boss.work()` for `deliver-email` only, with
 `DELIVERY_EMAIL_CONCURRENCY` loops per instance. It reproduces what `work()` gave: the
@@ -57,7 +60,8 @@ run's AbortSignal on shutdown and on expiry, complete or fail with the attempt
 (`{ id, retryCount }`), so pg-boss's retry back-off and dead letter still apply. A full
 window makes a loop sleep until the oldest slot leaves it (at most 30 s at a time), never a
 2 s poll against a full window. A run that never reached the provider gives its slot back.
-On shutdown the loops stop before pg-boss and the pool.
+On shutdown every queue stops fetching at once (pg-boss `offWork` for the `work()` queues),
+and the loops' jobs are waited for, at most 15 s, before pg-boss and the pool stop.
 
 **Counted at reservation, not at SMTP send.** A slot is taken when the job is fetched, a
 moment before the SMTP transaction, and is kept by a send that ends in `retry` (the server
@@ -80,18 +84,19 @@ template's e-mail job pg-boss priority 10. It is fetched first, and only it may 
 slots between `normalCap` and `effective`, so a burst of normal mail never holds an access
 code back for most of an hour. Free-text notifications, SMS and in-app keep priority 0.
 
-**Exposed.** `GET /metrics/email-rate` on the worker's health port (used, effective,
+**Exposed.** `GET /health/email-rate` on the worker's health port (used, effective,
 normalCap, secondsToNextSlot, coolingDownUntil, waiting). Every 5 minutes the worker logs
 `alert: 'email-backlog'` if the e-mails waiting have stayed above `effective` for a full
 hour.
 
-**The metrics route is not authenticated: a recorded exception.** `/metrics/email-rate` is
-served on the worker's health port (`WORKER_HEALTH_PORT`), which serves no API and, like
-`/health/live` and `/health/ready`, is reachable only inside the cluster. It exposes
-counters only: no ids, recipients or content. CLAUDE.md rule 1 governs the API process;
-this is a recorded exception for the worker's internal port. T4.4 will fold these counters
-into `/metrics`, with whatever protection that task decides. The platform must not expose
-the worker port publicly.
+The counters sit under `/health` on the worker's internal health port
+(`WORKER_HEALTH_PORT`), beside `/health/live` and `/health/ready`, which CLAUDE.md rule 1
+exempts from authentication. They carry no ids, recipients or content. T4.4 folds them into
+`/metrics`. The platform must not expose the worker port publicly.
+
+**Rolling deploys.** Workers from before this change still run `boss.work()` on
+`deliver-email`, ungated, and would send past the budget beside the new loops. Stop the old
+workers before the new ones start.
 
 ## Consequences
 
@@ -104,8 +109,9 @@ the worker port publicly.
   hour that costs nothing.
 - An e-mail to several recipients counts as one slot today; Avisa sends one recipient per
   delivery, so this holds until that changes.
-- The "Too many recipients" matcher is a documented pattern, to be corrected once a real
-  refusal is seen.
+- The rate-refusal matcher (`RATE_LIMIT_TEXT` in `smtp-handler.ts`: "too many recipients",
+  "rate limit", "sending rate exceeded", Exim's "exceeded the max emails per hour", ...) is
+  built from documented phrasings, to be corrected once a real SiteGround refusal is seen.
 - Open: INIC's SiteGround plan (400 or 800 per hour). Open: whether `avisa.gov.st` is its
   own site or shares `inic.gov.st`'s; if it shares, Avisa shares the cap with INIC's staff
   mail and Autentica, and the margin must be much lower than 0.8.

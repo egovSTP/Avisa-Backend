@@ -242,7 +242,8 @@ curl -X POST "$AVISA/notifications" -H "X-API-Key: $KEY" -H "Idempotency-Key: go
 - The notification, its content, one `queued` delivery per channel with its first event
   and one pg-boss job per delivery are written in one transaction: pg-boss inserts the
   jobs with the transaction's own connection (`send()` with the `db` option), so there is
-  no outbox. The job id is the delivery id; jobs carry ids only.
+  no outbox. The job id is the delivery id (except an e-mail job replaced after a throttle,
+  whose successor has a fresh id); jobs carry ids only.
 - SMS text, from a template or ready-made, is sent in the GSM-7 basic set without
   accents (`ã` → `a`, `«»` → `"`), and its part count is stored on the delivery at once
   ([src/channels/sms/gsm7.ts](src/channels/sms/gsm7.ts)). A text over `SMS_MAX_PARTS`
@@ -402,7 +403,7 @@ Only the e-mail job of a notification made from such a template jumps the queue 
 priority 10) and may use the reserved share; its SMS and in-app jobs, and free-text
 notifications, keep priority 0. Flag access codes and password resets, not newsletters.
 
-`GET /metrics/email-rate` on the worker's health port answers the rate as JSON, the same on
+`GET /health/email-rate` on the worker's health port answers the rate as JSON, the same on
 every instance (it reads the database); 404 when the worker does not work e-mail:
 
 ```json
@@ -416,20 +417,25 @@ every instance (it reads the database); 404 when the worker does not work e-mail
 }
 ```
 
-`used` counts the slots of the last hour; `secondsToNextSlot` is 0 while one is free;
+`used` counts the slots of the last hour; `secondsToNextSlot` is 0 while one is free and no
+pause runs, otherwise the longer of the wait for a slot and the rest of the pause;
 `coolingDownUntil` is set during a pause; `waiting` is pg-boss's count of ready e-mail jobs
-(refreshed about once a minute). The route is not authenticated, a recorded exception to
-CLAUDE.md rule 1 ([ADR 0006](docs/adr/0006-email-rate-limit.md)): it carries counters only,
-on the worker's internal health port, which serves no API; never expose that port outside
-the cluster.
+(refreshed about once a minute). The counters sit under `/health` on the worker's internal
+port, which CLAUDE.md rule 1 leaves unauthenticated; they carry no ids, recipients or
+content. T4.4 folds them into `/metrics`. Never expose the worker port outside the cluster.
+
+**Deploying a change to the e-mail worker.** Workers from before T3.2 still run pg-boss
+`work()` on `deliver-email`, ungated: during a rolling deploy they would send past the
+hourly budget. Stop the old workers before the new ones start.
 
 **Worker health.** The worker serves `/health/live` and `/health/ready` on
 `WORKER_HEALTH_PORT` (default 4001): database, queue and, with SMTP, the login (connect,
 STARTTLS, log in; a result is reused for 60 s, a failure for 15 s). The login is also
 checked once at start. An SMTP problem makes the worker not ready and raises an alert; the
 API stays ready and e-mails wait in their queue. Probe 4000 for the API and 4001 for the
-worker. The same port serves `GET /metrics/email-rate` (above). On SIGTERM the worker stops
-its e-mail loops first and waits for their jobs, then pg-boss, then the pool.
+worker. The same port serves `GET /health/email-rate` (above). On SIGTERM every queue stops
+taking jobs at once; the worker waits for the e-mail loops' jobs (at most 15 s), then for
+pg-boss's (at most 10 s), then closes the pool.
 
 An answer that leaves it unknown whether the provider took the message (a timeout after
 the request was sent) is `retry` with `ambiguous: true`: the worker counts it in

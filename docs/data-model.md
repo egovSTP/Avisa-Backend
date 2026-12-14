@@ -289,7 +289,8 @@ The `pgboss` schema (the job queue, ADR 0002) is installed by a migration as wel
 pg-boss's own SQL (`npm run pgboss:sql`). `avisa_app` has USAGE on it, data privileges on its
 tables and EXECUTE on its functions, from the default privileges.
 Its queues, also created by migrations, are `deliver-sms`, `deliver-email` and
-`deliver-inapp` (one job per delivery, the job id is the delivery id) and their dead
+`deliver-inapp` (one job per delivery, the job id is the delivery id, except the successor of
+an e-mail job refused for the hourly cap, which has a fresh id: T3.2) and their dead
 letter queue `deliver-dead`, and `webhook` (one job per webhook dispatch, the job id is the
 dispatch id) with its dead letter queue `webhook-dead`. Their retry and expiry settings are
 set by the worker at start-up from its configuration.

@@ -6,11 +6,13 @@
  *                      works (when e-mail goes through SMTP). 503 problem+json otherwise,
  *                      and while shutting down.
  *
- *   GET /metrics/email-rate
+ *   GET /health/email-rate
  *                      the hourly e-mail rate (T3.2), as JSON: slots used in the last hour,
  *                      the budget, the time to the next free slot, the cooldown and the
  *                      e-mails waiting. The same for every instance (it reads the database).
- *                      404 when this worker does not work e-mail; T4.4 folds it into /metrics.
+ *                      404 when this worker does not work e-mail. Under /health, which
+ *                      CLAUDE.md rule 1 leaves unauthenticated, on the worker's internal port
+ *                      (never exposed publicly); T4.4 folds it into /metrics.
  *
  * The same answers as the API's /health (routes.ts), so the platform probes both alike.
  * An SMTP problem makes the worker not ready; the API stays ready and e-mails wait in
@@ -79,7 +81,7 @@ export function workerHealthServer(deps: WorkerHealthDeps): Server {
       send(200, { status: 'ok' });
       return;
     }
-    if (path === '/metrics/email-rate') {
+    if (path === '/health/email-rate') {
       serveEmailRate(deps, send);
       return;
     }
