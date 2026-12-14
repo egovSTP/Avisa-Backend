@@ -27,11 +27,13 @@
  * Health: /health/live and /health/ready on WORKER_HEALTH_PORT (database, queue, and the
  * SMTP login when e-mail is real). The SMTP login is also checked once at start; a failure
  * is logged as an alert and makes the worker not ready, but does not stop SMS. With e-mail
- * worked, /metrics/email-rate reports the hourly rate.
+ * worked, /health/email-rate reports the hourly rate.
  *
- * On SIGTERM (or SIGINT): the e-mail loops stop taking jobs and wait for those running,
- * then pg-boss does the same for its workers, then the database pool closes and the
- * process exits 0. The e-mail loops go first: settling their jobs needs pg-boss and the pool.
+ * On SIGTERM (or SIGINT): every queue stops taking jobs at once (pg-boss's work() workers
+ * through offWork, the e-mail loops through their stop()); the e-mail loops' running jobs
+ * are waited for, at most 15 s, then pg-boss waits for its own (at most 10 s), then the
+ * database pool closes and the process exits 0. The e-mail loops are waited for before
+ * pg-boss stops: settling their jobs needs pg-boss and the pool.
  */
 import { startEmailBacklogCheck, type EmailBacklogCheck } from './channels/email/backlog-check.js';
 import { smtpCheck } from './channels/email/health.js';
@@ -66,8 +68,12 @@ import { startDeliveryWorkers, type DeliveryWorkerConfig } from './queue/deliver
 import { startEmailWorker, type EmailWorker } from './queue/email-worker.js';
 import { pgBossWebhookQueue } from './queue/webhook-queue.js';
 import { startWebhookWorkers } from './queue/webhook-workers.js';
+import { stopFetching } from './queue/worker-shutdown.js';
 
-/** pg-boss waits this long for running jobs on shutdown; below the usual 30 s grace. */
+/**
+ * The shutdown's budget, below the usual 30 s grace: up to 15 s for the e-mail loops
+ * (EMAIL_STOP_TIMEOUT_MS), then up to 10 s for pg-boss's own workers (boss.ts).
+ */
 const SHUTDOWN_TIMEOUT_MS = 25_000;
 
 const env = loadEnvOrExit();
@@ -366,8 +372,10 @@ async function shutdown(reason: string, code = 0): Promise<void> {
   deadline.unref();
   try {
     emailBacklog?.stop();
-    // Before pg-boss and the pool: the e-mail loops settle their jobs with both.
-    await emailWorker?.stop();
+    // Every queue stops fetching now, not only once the e-mail runs are over. The e-mail
+    // loops are waited for before pg-boss and the pool close: they settle their jobs with both.
+    const boss = queue.isStarted ? await queue.started() : undefined;
+    await stopFetching({ boss, emailWorker, logger });
     await queue.stop();
     health.close();
     unitelClient?.close();
