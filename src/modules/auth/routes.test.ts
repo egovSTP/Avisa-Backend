@@ -302,6 +302,7 @@ describe('frontend access (session cookie)', () => {
       kind: 'user',
       userId: oidc.next.idClaims.sub,
       roles: ['offline_access', TEST_ROLES.admin],
+      email: 'ana.costa@inic.gov.st',
     });
   });
 

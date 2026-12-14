@@ -90,7 +90,7 @@ export async function removeSuppression(
 /** The addresses suppressed now, newest first (T4.1 pages through them). */
 export async function listSuppressions(
   db: Queryable,
-  options: { limit?: number; offset?: number } = {},
+  options: { limit?: number; offset?: number; address?: string } = {},
 ): Promise<Suppression[]> {
   const { rows } = await db.query<{
     address: string;
@@ -101,9 +101,10 @@ export async function listSuppressions(
     removed_by: string | null;
   }>(
     `SELECT address, reason, status, suppressed_at, removed_at, removed_by
-       FROM email_suppressions WHERE removed_at IS NULL
+       FROM email_suppressions
+      WHERE removed_at IS NULL AND ($3::text IS NULL OR address = lower($3))
       ORDER BY suppressed_at DESC, address LIMIT $1 OFFSET $2`,
-    [options.limit ?? 100, options.offset ?? 0],
+    [options.limit ?? 100, options.offset ?? 0, options.address ?? null],
   );
   return rows.map((row) => ({
     address: row.address,

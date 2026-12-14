@@ -25,6 +25,11 @@ export interface UserPrincipal {
   roles: readonly string[];
   /** From the institution claim, when the token carries one. */
   institutionId: string | undefined;
+  /**
+   * The person's own e-mail from Autentica, when the session has it: the only place an
+   * admin test send may go (T4.1). Never taken from a request.
+   */
+  email?: string | null;
 }
 
 export type Principal = SystemPrincipal | UserPrincipal;

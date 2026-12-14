@@ -100,6 +100,12 @@ export class UnsupportedMediaTypeError extends AppError {
   override readonly title = 'Formato do pedido não suportado';
 }
 
+export class TooManyRequestsError extends AppError {
+  override readonly status = 429;
+  override readonly code = 'too-many-requests';
+  override readonly title = 'Demasiados pedidos';
+}
+
 export class InternalError extends AppError {
   override readonly status = 500;
   override readonly code = 'internal-error';

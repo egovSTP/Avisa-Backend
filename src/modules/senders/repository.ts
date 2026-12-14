@@ -26,6 +26,27 @@ export interface EmailSenderOptions {
   globalDefault: SenderRecord | null;
 }
 
+export type EmailSenderSource = 'system' | 'institution' | 'avisa';
+
+/**
+ * The sender a system's e-mails go from when the request names none: the first active
+ * one of its own, its institution's and Avisa's default. Null when none is active (the
+ * worker then uses SMTP_DEFAULT_FROM). The admin API shows it in the system view.
+ */
+export function effectiveEmailSender(
+  options: EmailSenderOptions,
+): { sender: SenderRecord; source: EmailSenderSource } | null {
+  const candidates: [SenderRecord | null, EmailSenderSource][] = [
+    [options.override, 'system'],
+    [options.institutionDefault, 'institution'],
+    [options.globalDefault, 'avisa'],
+  ];
+  for (const [sender, source] of candidates) {
+    if (sender?.active === true) return { sender, source };
+  }
+  return null;
+}
+
 export interface SenderLookup {
   /** The SMS sender with this Sender ID, only if it is assigned to the system. */
   findAssignedSmsSender(systemId: string, name: string): Promise<SenderRecord | null>;

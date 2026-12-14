@@ -85,14 +85,21 @@ enum WebhookStatus {
   @@map("webhook_status")
 }
 
-/// Read-only cache of the Institutions API, plus Avisa's own settings for it.
+/// Read-only cache of the Institutions API (T4.1), plus Avisa's own settings for it.
+/// Refreshed by the institutions-sync job and on demand by an admin; never created or
+/// edited by hand. The API lists active institutions only: one that leaves the list is
+/// kept, with status inactive.
 model Institution {
-  /// The institution's id in the Institutions API.
+  /// The institution's id in the Institutions API (Autentica's InstitutionId claim).
   id                   String       @id
   name                 String
+  /// Not given by the Institutions API (1.0.0); kept for a later source.
   acronym              String?
-  /// As reported by the Institutions API; Avisa does not interpret it.
+  /// As reported by the Institutions API (active), or inactive once it is no longer listed.
   status               String
+  /// Código da Unidade de Gestão (codeUG).
+  codeUg               String?      @map("code_ug")
+  ministryName         String?      @map("ministry_name")
   syncedAt             DateTime     @map("synced_at") @db.Timestamptz(6)
   /// Avisa setting: e-mail sender for this institution's systems, unless a system overrides it.
   defaultEmailSenderId String?      @map("default_email_sender_id") @db.Uuid
@@ -346,6 +353,12 @@ model Notification {
   templateVersion   TemplateVersion? @relation(fields: [templateVersionId, systemId], references: [id, systemId], onDelete: Restrict, onUpdate: Restrict)
   /// Per-request webhook address; overrides systems.webhook_url.
   callbackUrl       String?          @map("callback_url")
+  /// A test send from the admin panel (T4.1): to the person's own phone or e-mail, with
+  /// the template's sample values. Delivered and counted in usage like any other; no
+  /// status webhook goes to the system.
+  isTest            Boolean          @default(false) @map("is_test")
+  /// Who asked for the test send (Autentica sub); set exactly when is_test (CHECK).
+  testRequestedBy   String?          @map("test_requested_by")
   createdAt         DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
 
   content    NotificationContent?
@@ -355,6 +368,7 @@ model Notification {
   @@unique([systemId, idempotencyKey])
   @@index([systemId, createdAt(sort: Desc)])
   @@index([templateVersionId, systemId])
+  @@index([testRequestedBy, createdAt])
   @@map("notifications")
 }
 
@@ -648,4 +662,31 @@ model SeenLogoutToken {
 
   @@index([expiresAt])
   @@map("seen_logout_tokens")
+}
+
+/// One row per write through the admin API or the admin CLI (T4.1), in the transaction of
+/// the write. Append-only for avisa_app. The diff holds the changed fields, never a
+/// secret, key or hash; a citizen's e-mail address appears masked.
+/// CHECK (hand-written): actor_profile is admin, institution-manager or cli.
+model AdminAuditLog {
+  id            BigInt   @id @default(autoincrement())
+  occurredAt    DateTime @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  /// Autentica sub of the person, or cli:<operating-system user> for the CLI.
+  actorSub      String   @map("actor_sub")
+  actorProfile  String   @map("actor_profile")
+  /// e.g. system.update, api-key.issue, template.publish.
+  action        String
+  /// e.g. system, institution, template; and its id.
+  targetType    String   @map("target_type")
+  targetId      String?  @map("target_id")
+  /// The institution the target belongs to, when it has one: what a manager may see.
+  institutionId String?  @map("institution_id")
+  /// { field: { from, to } } for the non-secret fields written.
+  diff          Json     @default("{}")
+  requestId     String?  @map("request_id")
+
+  @@index([occurredAt(sort: Desc)])
+  @@index([targetType, targetId])
+  @@index([institutionId, occurredAt(sort: Desc)])
+  @@map("admin_audit_log")
 }

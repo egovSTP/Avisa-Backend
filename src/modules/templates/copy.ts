@@ -73,7 +73,11 @@ export async function copyBaseTemplate(
   pool: pg.Pool,
   request: CopyRequest,
 ): Promise<CopiedTemplate> {
-  const key = request.key ?? request.baseKey;
+  checkKey(request.key ?? request.baseKey);
+  return withTransaction(pool, (client) => copyBaseTemplateIn(client, request));
+}
+
+function checkKey(key: string): void {
   if (!TEMPLATE_KEY.test(key)) {
     throw new ValidationError([
       {
@@ -83,63 +87,70 @@ export async function copyBaseTemplate(
       },
     ]);
   }
-  return withTransaction(pool, async (client) => {
-    const base = (
-      await client.query<{
-        template_id: string;
-        description: string | null;
-        version_id: string;
-        version: number;
-      }>(
-        `SELECT t.id AS template_id, t.description, v.id AS version_id, v.version
-           FROM templates t JOIN template_versions v ON v.template_id = t.id
-          WHERE t.system_id IS NULL AND t.key = $1 AND t.active AND v.published_at IS NOT NULL
-          ORDER BY v.version DESC LIMIT 1`,
-        [request.baseKey],
-      )
-    ).rows[0];
-    if (base === undefined) {
-      throw new NotFoundError(`Não existe nenhum modelo pronto a usar «${request.baseKey}».`);
-    }
+}
 
-    await client.query('SAVEPOINT copy');
-    let templateId: string;
-    try {
-      const inserted = await client.query<{ id: string }>(
-        `INSERT INTO templates (system_id, key, description, based_on_template_id)
-         VALUES ($1, $2, $3, $4) RETURNING id`,
-        [request.systemId, key, request.description ?? base.description, base.template_id],
-      );
-      const id = inserted.rows[0]?.id;
-      if (id === undefined) throw new Error('INSERT INTO templates returned no row');
-      templateId = id;
-    } catch (error) {
-      if ((error as { code?: string }).code === PG_UNIQUE_VIOLATION) {
-        await client.query('ROLLBACK TO SAVEPOINT copy');
-        throw new ConflictError(
-          `Este sistema já tem um modelo «${key}». Escolha outra chave para a cópia.`,
-        );
-      }
-      throw error;
-    }
+/** The copy on a client already in a transaction (the admin API audits in the same one). */
+export async function copyBaseTemplateIn(
+  client: pg.PoolClient,
+  request: CopyRequest,
+): Promise<CopiedTemplate> {
+  const key = request.key ?? request.baseKey;
+  checkKey(key);
+  const base = (
+    await client.query<{
+      template_id: string;
+      description: string | null;
+      version_id: string;
+      version: number;
+    }>(
+      `SELECT t.id AS template_id, t.description, v.id AS version_id, v.version
+         FROM templates t JOIN template_versions v ON v.template_id = t.id
+        WHERE t.system_id IS NULL AND t.key = $1 AND t.active AND v.published_at IS NOT NULL
+        ORDER BY v.version DESC LIMIT 1`,
+      [request.baseKey],
+    )
+  ).rows[0];
+  if (base === undefined) {
+    throw new NotFoundError(`Não existe nenhum modelo pronto a usar «${request.baseKey}».`);
+  }
 
-    const version = await client.query<{ id: string }>(
-      `INSERT INTO template_versions (template_id, system_id, version, variables, sms_text,
-                                      email_subject, email_text, email_html, inapp_title,
-                                      inapp_body, inapp_link, published_at)
-       SELECT $1, $2, 1, variables, sms_text, email_subject, email_text, email_html,
-              inapp_title, inapp_body, inapp_link, NULL
-         FROM template_versions WHERE id = $3
-       RETURNING id`,
-      [templateId, request.systemId, base.version_id],
+  await client.query('SAVEPOINT copy');
+  let templateId: string;
+  try {
+    const inserted = await client.query<{ id: string }>(
+      `INSERT INTO templates (system_id, key, description, based_on_template_id)
+       VALUES ($1, $2, $3, $4) RETURNING id`,
+      [request.systemId, key, request.description ?? base.description, base.template_id],
     );
-    const versionId = version.rows[0]?.id;
-    if (versionId === undefined) throw new Error('INSERT INTO template_versions returned no row');
-    return {
-      templateId,
-      versionId,
-      key,
-      basedOn: { id: base.template_id, key: request.baseKey, version: base.version },
-    };
-  });
+    const id = inserted.rows[0]?.id;
+    if (id === undefined) throw new Error('INSERT INTO templates returned no row');
+    templateId = id;
+  } catch (error) {
+    if ((error as { code?: string }).code === PG_UNIQUE_VIOLATION) {
+      await client.query('ROLLBACK TO SAVEPOINT copy');
+      throw new ConflictError(
+        `Este sistema já tem um modelo «${key}». Escolha outra chave para a cópia.`,
+      );
+    }
+    throw error;
+  }
+
+  const version = await client.query<{ id: string }>(
+    `INSERT INTO template_versions (template_id, system_id, version, variables, sms_text,
+                                    email_subject, email_text, email_html, inapp_title,
+                                    inapp_body, inapp_link, published_at)
+     SELECT $1, $2, 1, variables, sms_text, email_subject, email_text, email_html,
+            inapp_title, inapp_body, inapp_link, NULL
+       FROM template_versions WHERE id = $3
+     RETURNING id`,
+    [templateId, request.systemId, base.version_id],
+  );
+  const versionId = version.rows[0]?.id;
+  if (versionId === undefined) throw new Error('INSERT INTO template_versions returned no row');
+  return {
+    templateId,
+    versionId,
+    key,
+    basedOn: { id: base.template_id, key: request.baseKey, version: base.version },
+  };
 }

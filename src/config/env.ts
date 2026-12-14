@@ -74,7 +74,7 @@ const authSchema = {
 
   AUTH_CLOCK_TOLERANCE_SECONDS: seconds(300).default(30),
   AUTH_SERVICE_ACCOUNT_PREFIX: z.string().default('service-account-'),
-  AUTH_CLAIM_INSTITUTION_ID: csv().default(['institutionId', 'institution_id']),
+  AUTH_CLAIM_INSTITUTION_ID: csv().default(['InstitutionId', 'institutionId', 'institution_id']),
   AUTH_CLAIM_INSTITUTION_NAME: csv().default(['institutionName', 'institution_name']),
   AUTH_ROLE_ADMIN: z.string().default('avisa-admin'),
   AUTH_ROLE_INSTITUTION_MANAGER: z.string().default('avisa-institution-manager'),
@@ -184,11 +184,51 @@ const webhookSchema = {
     .optional(),
 };
 
+/** Five cron fields (minute hour day month weekday), as pg-boss schedule() takes them. */
+const cronExpression = z
+  .string()
+  .trim()
+  .regex(/^\S+( \S+){4}$/, 'must be a cron expression with five fields, e.g. 0 2 * * *');
+
+/**
+ * The admin API (T4.1) and the Institutions API it caches. The PDI application's
+ * consumer key and secret get a token from Autentica (client credentials); the partner
+ * API key goes in x-api-key. The three go together: without them the institutions cache
+ * is not refreshed (the admin API still works on what it holds).
+ */
+const adminSchema = {
+  INSTITUTION_API_URL: httpUrl().default('https://api-pdi.gov.st/search/1.0.0'),
+  // Default: <AUTENTICA_ISSUER>/protocol/openid-connect/token
+  INSTITUTION_API_TOKEN_URL: httpUrl().optional(),
+  INSTITUTION_API_KEY: z.string().min(1, 'is required').optional(),
+  PDI_CONSUMER_KEY: z.string().min(1, 'is required').optional(),
+  PDI_CONSUMER_SECRET: z.string().min(1, 'is required').optional(),
+  INSTITUTION_API_TIMEOUT_SECONDS: wholeNumber(1, 120).default(15),
+  // UTC. Daily at 02:00 by default.
+  INSTITUTION_SYNC_CRON: cronExpression.default('0 2 * * *'),
+  // Domains an e-mail sender may be on.
+  EMAIL_SENDER_ALLOWED_DOMAINS: csv()
+    .refine((domains) => domains.length > 0 && domains.every((d) => /^[a-z0-9.-]+$/i.test(d)), {
+      error: 'must be a comma-separated list of domain names',
+    })
+    .transform((domains) => domains.map((domain) => domain.toLowerCase()))
+    .default(['avisa.gov.st']),
+  // Test sends from the admin panel per person per day (UTC).
+  ADMIN_TEST_SEND_DAILY_LIMIT: wholeNumber(0, 1000).default(10),
+};
+
+const INSTITUTION_API_GROUP = [
+  'INSTITUTION_API_KEY',
+  'PDI_CONSUMER_KEY',
+  'PDI_CONSUMER_SECRET',
+] as const;
+
 const envSchema = z
   .object({
     ...authSchema,
     ...deliverySchema,
     ...webhookSchema,
+    ...adminSchema,
     NODE_ENV: z
       .enum(['development', 'test', 'production'], {
         error: 'must be one of: development, test, production',
@@ -238,9 +278,26 @@ const envSchema = z
         });
       }
     }
+    const institutionApi = INSTITUTION_API_GROUP.filter((name) => env[name] !== undefined);
+    if (institutionApi.length > 0 && institutionApi.length < INSTITUTION_API_GROUP.length) {
+      for (const name of INSTITUTION_API_GROUP.filter((n) => env[n] === undefined)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [name],
+          message: `is required with ${institutionApi.join(', ')} (the Institutions API)`,
+        });
+      }
+    }
     if (env.NODE_ENV !== 'production') return;
-    // The session cookie is Secure, and the OIDC exchange carries the client secret.
-    for (const name of ['FRONTEND_URL', 'AUTENTICA_REDIRECT_URI', 'AUTENTICA_ISSUER'] as const) {
+    // The session cookie is Secure, and the OIDC exchange carries the client secret; the
+    // Institutions API calls carry the PDI credentials.
+    for (const name of [
+      'FRONTEND_URL',
+      'AUTENTICA_REDIRECT_URI',
+      'AUTENTICA_ISSUER',
+      'INSTITUTION_API_URL',
+      'INSTITUTION_API_TOKEN_URL',
+    ] as const) {
       const value = env[name];
       if (value !== undefined && !value.startsWith('https://') && !isLoopback(value)) {
         ctx.addIssue({ code: 'custom', path: [name], message: 'must be https in production' });

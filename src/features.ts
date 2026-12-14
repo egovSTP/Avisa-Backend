@@ -5,15 +5,35 @@
  */
 import type { Feature } from './app.js';
 import { ServiceUnavailableError } from './http/errors.js';
+import { adminFeature, type AdminDeps } from './modules/admin/routes.js';
 import { notificationsFeature } from './modules/notifications/routes.js';
 import type { NotificationService } from './modules/notifications/service.js';
 
 export interface FeatureDeps {
   notifications: NotificationService;
+  /** The admin API (T4.1). Absent in tests that only drive the exposed API. */
+  admin?: AdminDeps;
 }
 
 export function createFeatures(deps: FeatureDeps): readonly Feature[] {
-  return [notificationsFeature(deps.notifications)];
+  return [
+    notificationsFeature(deps.notifications),
+    ...(deps.admin === undefined ? [] : [adminFeature(deps.admin)]),
+  ];
+}
+
+/**
+ * Anything at all, every call of which is refused: for dependencies that are only
+ * reached when a request is served.
+ */
+function refusing(): never {
+  const refuse = (): Promise<never> =>
+    Promise.reject(new ServiceUnavailableError('Serviço indisponível neste processo.'));
+  const proxy: unknown = new Proxy(refuse, {
+    get: (_target, property) => (property === 'then' ? undefined : proxy),
+    apply: refuse,
+  });
+  return proxy as never;
 }
 
 /**
@@ -22,7 +42,16 @@ export function createFeatures(deps: FeatureDeps): readonly Feature[] {
  * refuseAllAuthenticators().
  */
 export function documentationOnlyDeps(): FeatureDeps {
-  const refuse = (): Promise<never> =>
-    Promise.reject(new ServiceUnavailableError('Serviço indisponível neste processo.'));
-  return { notifications: { submit: refuse, get: refuse } };
+  return {
+    notifications: refusing(),
+    admin: {
+      pool: refusing(),
+      roles: { admin: '', institutionManager: '' },
+      institutions: refusing(),
+      systems: refusing(),
+      senders: refusing(),
+      templates: refusing(),
+      testSendDailyLimit: 0,
+    },
+  };
 }

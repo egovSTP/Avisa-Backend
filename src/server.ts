@@ -20,6 +20,16 @@ import { deliveryMetrics } from './modules/deliveries/metrics.js';
 import { deliveryStateMachine } from './modules/deliveries/state-machine.js';
 import { pgNotificationRepository } from './modules/notifications/repository.js';
 import { notificationService } from './modules/notifications/service.js';
+import {
+  institutionApiClient,
+  institutionApiConfigFromEnv,
+} from './modules/institutions/client.js';
+import { institutionSync } from './modules/institutions/sync.js';
+import { senderAdminService } from './modules/senders/admin.js';
+import { systemService } from './modules/systems/service.js';
+import { templateAdminService } from './modules/templates/admin.js';
+import { parseMasterKey } from './modules/webhooks/secrets.js';
+import { webhookSecretService } from './modules/webhooks/secret-service.js';
 import { pgSenderLookup } from './modules/senders/repository.js';
 import { pgSuppressionLookup } from './modules/suppressions/repository.js';
 import { pgTemplateLookup } from './modules/templates/repository.js';
@@ -107,21 +117,54 @@ const stateMachine = deliveryStateMachine({
   inTransaction: [webhookRecorder(pgWebhookRepository(), pgBossWebhookQueue(queue))],
 });
 
+const notifications = notificationService({
+  pool,
+  notifications: pgNotificationRepository(pool),
+  senders: pgSenderLookup(pool),
+  templates: pgTemplateLookup(pool),
+  templateService: templateService(),
+  queue: pgBossDeliveryQueue(queue),
+  suppressions: pgSuppressionLookup(pool),
+  stateMachine,
+  logger,
+  contentRetentionDays: env.CONTENT_RETENTION_DAYS,
+  smsMaxParts: env.SMS_MAX_PARTS,
+  metrics,
+});
+
+// The admin API (T4.1), behind the Avisa-Frontend session.
+const institutionApi = institutionApiConfigFromEnv(env);
+if (institutionApi === null) {
+  logger.warn(
+    'INSTITUTION_API_KEY, PDI_CONSUMER_KEY and PDI_CONSUMER_SECRET are not set: an admin ' +
+      'cannot refresh the institutions list',
+  );
+}
 const features = createFeatures({
-  notifications: notificationService({
+  notifications,
+  admin: {
     pool,
-    notifications: pgNotificationRepository(pool),
-    senders: pgSenderLookup(pool),
-    templates: pgTemplateLookup(pool),
-    templateService: templateService(),
-    queue: pgBossDeliveryQueue(queue),
-    suppressions: pgSuppressionLookup(pool),
-    stateMachine,
-    logger,
-    contentRetentionDays: env.CONTENT_RETENTION_DAYS,
-    smsMaxParts: env.SMS_MAX_PARTS,
-    metrics,
-  }),
+    roles: authConfig.roles,
+    institutions: institutionSync({
+      pool,
+      source: institutionApi === null ? null : institutionApiClient(institutionApi),
+      logger,
+    }),
+    systems: systemService({
+      pool,
+      webhookSecrets: webhookSecretService(
+        pool,
+        env.WEBHOOK_SECRETS_KEY === undefined ? undefined : parseMasterKey(env.WEBHOOK_SECRETS_KEY),
+      ),
+    }),
+    senders: senderAdminService({ pool, allowedDomains: env.EMAIL_SENDER_ALLOWED_DOMAINS }),
+    templates: templateAdminService({
+      pool,
+      notifications,
+      testSendDailyLimit: env.ADMIN_TEST_SEND_DAILY_LIMIT,
+    }),
+    testSendDailyLimit: env.ADMIN_TEST_SEND_DAILY_LIMIT,
+  },
 });
 
 let shuttingDown = false;
