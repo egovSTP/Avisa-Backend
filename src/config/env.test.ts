@@ -82,6 +82,12 @@ describe('parseEnv', () => {
       DELIVERY_RETRY_DELAY_SECONDS: 30,
       DELIVERY_RETRY_DELAY_MAX_SECONDS: 3600,
       DELIVERY_JOB_EXPIRE_SECONDS: 300,
+      WEBHOOK_CONCURRENCY: 5,
+      WEBHOOK_MAX_ATTEMPTS: 10,
+      WEBHOOK_MAX_AGE_HOURS: 24,
+      WEBHOOK_RETRY_DELAY_SECONDS: 30,
+      WEBHOOK_RETRY_DELAY_MAX_SECONDS: 3600,
+      WEBHOOK_TIMEOUT_SECONDS: 10,
     });
   });
 
@@ -155,5 +161,41 @@ describe('parseEnv', () => {
       'X-Avisa-Key',
     );
     expect(validationError({ ...valid, API_KEY_HEADER: 'X API Key' }).problems).toHaveLength(1);
+  });
+
+  it('accepts a 32-byte webhook secrets key and refuses anything else without echoing it', () => {
+    const key = Buffer.alloc(32, 7).toString('base64');
+    expect(parseEnv({ ...valid, WEBHOOK_SECRETS_KEY: key }).WEBHOOK_SECRETS_KEY).toBe(key);
+
+    const short = Buffer.alloc(16, 7).toString('base64');
+    const error = validationError({ ...valid, WEBHOOK_SECRETS_KEY: short });
+    expect(error.problems).toEqual([
+      'WEBHOOK_SECRETS_KEY: must be 32 bytes in base64 (e.g. openssl rand -base64 32)',
+    ]);
+    expect(error.message).not.toContain(short);
+    expect(validationError({ ...valid, WEBHOOK_SECRETS_KEY: 'not base64!' }).problems).toHaveLength(
+      1,
+    );
+  });
+
+  it('parses the webhook allowlist: host names, IP addresses and CIDR blocks', () => {
+    expect(
+      parseEnv({
+        ...valid,
+        WEBHOOK_ALLOWED_HOSTS: 'govpay.intranet.gov.st, 10.10.0.0/16,192.168.1.5',
+      }).WEBHOOK_ALLOWED_HOSTS,
+    ).toEqual(['govpay.intranet.gov.st', '10.10.0.0/16', '192.168.1.5']);
+    expect(
+      validationError({ ...valid, WEBHOOK_ALLOWED_HOSTS: 'https://govpay.gov.st' }).problems,
+    ).toHaveLength(1);
+    expect(
+      validationError({ ...valid, WEBHOOK_ALLOWED_HOSTS: '10.0.0.0/33' }).problems,
+    ).toHaveLength(1);
+  });
+
+  it('keeps the webhook settings within their ranges', () => {
+    expect(() => parseEnv({ ...valid, WEBHOOK_MAX_ATTEMPTS: '0' })).toThrow();
+    expect(() => parseEnv({ ...valid, WEBHOOK_TIMEOUT_SECONDS: '61' })).toThrow();
+    expect(parseEnv({ ...valid, WEBHOOK_MAX_AGE_HOURS: '72' }).WEBHOOK_MAX_AGE_HOURS).toBe(72);
   });
 });
