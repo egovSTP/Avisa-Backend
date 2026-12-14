@@ -418,7 +418,10 @@ every instance (it reads the database); 404 when the worker does not work e-mail
 
 `used` counts the slots of the last hour; `secondsToNextSlot` is 0 while one is free;
 `coolingDownUntil` is set during a pause; `waiting` is pg-boss's count of ready e-mail jobs
-(refreshed about once a minute).
+(refreshed about once a minute). The route is not authenticated, a recorded exception to
+CLAUDE.md rule 1 ([ADR 0006](docs/adr/0006-email-rate-limit.md)): it carries counters only,
+on the worker's internal health port, which serves no API; never expose that port outside
+the cluster.
 
 **Worker health.** The worker serves `/health/live` and `/health/ready` on
 `WORKER_HEALTH_PORT` (default 4001): database, queue and, with SMTP, the login (connect,

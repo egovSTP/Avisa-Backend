@@ -85,6 +85,14 @@ normalCap, secondsToNextSlot, coolingDownUntil, waiting). Every 5 minutes the wo
 `alert: 'email-backlog'` if the e-mails waiting have stayed above `effective` for a full
 hour.
 
+**The metrics route is not authenticated: a recorded exception.** `/metrics/email-rate` is
+served on the worker's health port (`WORKER_HEALTH_PORT`), which serves no API and, like
+`/health/live` and `/health/ready`, is reachable only inside the cluster. It exposes
+counters only: no ids, recipients or content. CLAUDE.md rule 1 governs the API process;
+this is a recorded exception for the worker's internal port. T4.4 will fold these counters
+into `/metrics`, with whatever protection that task decides. The platform must not expose
+the worker port publicly.
+
 ## Consequences
 
 - The limit holds across any number of worker instances, and mail above it waits as an
