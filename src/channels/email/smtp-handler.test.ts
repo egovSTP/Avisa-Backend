@@ -1,4 +1,8 @@
-import { mapSmtpError } from './smtp-handler.js';
+import { jest } from '@jest/globals';
+import type { Logger } from '../../logging/logger.js';
+import type { DeliveryToSend } from '../handler.js';
+import { mapSmtpError, smtpEmailHandler, type SmtpErrorLike } from './smtp-handler.js';
+import type { SmtpTransports } from './transports.js';
 
 describe('mapSmtpError', () => {
   it.each([
@@ -85,5 +89,121 @@ describe('mapSmtpError', () => {
         }),
       ).toMatchObject({ outcome: 'retry', errorCode: 'SMTP_AUTH_535', configFault: true });
     });
+
+    // One case per phrase family hosts use; SiteGround runs Exim.
+    it.each([
+      [452, 'RCPT TO', '452 4.5.3 Too many recipients'],
+      [451, 'DATA', '451 4.7.1 too many messages, slow down'],
+      [550, 'RCPT TO', '550 5.7.1 ratelimit exceeded for this sender'],
+      [421, 'MAIL FROM', '421 4.7.0 rate limit reached'],
+      [550, 'DATA', '550 5.4.6 daily sending limit reached'],
+      [451, 'RCPT TO', '451 4.7.1 Sending rate exceeded'],
+      [550, 'RCPT TO', '550 Domain avisa.gov.st has exceeded the max emails per hour (100/100)'],
+      [550, 'MAIL FROM', '550 5.7.1 you may send 100 messages per hour'],
+    ] as const)('%i to %s "%s" is throttled', (responseCode, command, response) => {
+      expect(mapSmtpError({ code: 'EENVELOPE', responseCode, command, response })).toEqual({
+        outcome: 'throttled',
+        errorCode: 'SMTP_RATE_LIMITED',
+        providerStatus: String(responseCode),
+        configFault: false,
+      });
+    });
+
+    it.each([
+      [550, 'RCPT TO', '550 5.1.1 no such user', 'failed', 'SMTP_550', false],
+      [421, 'DATA', '421 try again later', 'retry', 'SMTP_421', false],
+      [553, 'MAIL FROM', '553 5.7.1 sender not allowed', 'failed', 'SMTP_553', true],
+    ] as const)(
+      '%i to %s "%s" is not a rate refusal',
+      (responseCode, command, response, outcome, errorCode, configFault) => {
+        expect(mapSmtpError({ code: 'EENVELOPE', responseCode, command, response })).toMatchObject({
+          outcome,
+          errorCode,
+          configFault,
+        });
+      },
+    );
+  });
+});
+
+describe('smtpEmailHandler logging', () => {
+  function fakeLogger() {
+    return { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() };
+  }
+
+  function handlerRefusedWith(error: SmtpErrorLike) {
+    const logger = fakeLogger();
+    const transport = {
+      sendMail: jest.fn(() => Promise.reject(Object.assign(new Error('x'), error))),
+    };
+    const transports = {
+      get: () => transport,
+      verify: () => Promise.resolve(),
+      refs: () => ['SMTP'],
+      close: () => undefined,
+    } as unknown as SmtpTransports;
+    const handler = smtpEmailHandler({
+      config: { defaultFrom: 'noreply@avisa.gov.st', messageIdDomain: 'avisa.gov.st', host: 'h' },
+      transports,
+      logger: logger as unknown as Logger,
+    });
+    return { handler, logger };
+  }
+
+  const delivery = {
+    deliveryId: '0193a7c0-0000-7000-8000-000000000001',
+    notificationId: '0193a7c0-0000-7000-8000-0000000000aa',
+    channel: 'email',
+    systemId: 's',
+    systemDisplayName: 'GovPay',
+    systemEmailReplyTo: null,
+    attempts: 0,
+    providerReference: null,
+    providerSerial: '1',
+    ambiguousAttempts: 0,
+    recipient: { phone: null, email: 'joana@example.org', userId: null },
+    smsSenderId: null,
+    smsSenderName: null,
+    emailSenderId: null,
+    emailSender: null,
+    content: {
+      smsText: null,
+      emailSubject: 'Assunto',
+      emailText: 'Corpo',
+      emailHtml: null,
+      inappTitle: null,
+      inappBody: null,
+      inappLink: null,
+    },
+  } satisfies DeliveryToSend;
+
+  it('warns that the host refused for its sending limit', async () => {
+    const { handler, logger } = handlerRefusedWith({
+      code: 'EENVELOPE',
+      responseCode: 451,
+      command: 'RCPT TO',
+      response: '451 4.7.1 Sending rate exceeded',
+    });
+    const result = await handler.send(delivery, { signal: new AbortController().signal });
+    expect(result.outcome).toBe('throttled');
+    expect(logger.warn).toHaveBeenCalledWith(
+      'the SMTP server refused for its sending limit',
+      expect.objectContaining({ errorCode: 'SMTP_RATE_LIMITED', providerStatus: '451' }),
+    );
+    expect(logger.info).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it('logs a plain 4xx as an attempt to be retried', async () => {
+    const { handler, logger } = handlerRefusedWith({
+      code: 'EENVELOPE',
+      responseCode: 421,
+      command: 'RCPT TO',
+      response: '421 try again later',
+    });
+    const result = await handler.send(delivery, { signal: new AbortController().signal });
+    expect(result.outcome).toBe('retry');
+    expect(logger.info).toHaveBeenCalledWith('SMTP attempt to be retried', expect.anything());
+    expect(logger.warn).not.toHaveBeenCalled();
   });
 });

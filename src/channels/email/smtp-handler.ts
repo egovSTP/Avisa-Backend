@@ -14,7 +14,9 @@
  * nothing sent in plain text.
  *
  * A 4xx or 5xx whose text names the host's sending limit ("too many recipients", "rate
- * limit") is 'throttled', whatever its class: the message is fine, the hour is full.
+ * limit", "sending rate exceeded", "exceeded the max emails per hour") is 'throttled',
+ * whatever its class and whatever the command, MAIL FROM included (no alert then): the
+ * message is fine, the hour is full.
  *
  * "sent" means the server accepted it. Bounces that come later (a later task) turn it failed.
  * The Message-ID is the same on every attempt (message.ts), so a resend after a
@@ -32,8 +34,13 @@ export const EMAIL_ERRORS = {
   rateLimited: 'SMTP_RATE_LIMITED',
 } as const;
 
-/** What a host says when it refuses mail for its hourly or per-message sending limit. */
-const RATE_LIMIT_TEXT = /too many (recipients|messages|emails)|rate limit|sending limit/i;
+/**
+ * What a host says when it refuses mail for its hourly or per-message sending limit, e.g.
+ * "452 Too many recipients", "451 Sending rate exceeded", or Exim's (SiteGround's)
+ * "550 ... has exceeded the max emails per hour".
+ */
+const RATE_LIMIT_TEXT =
+  /too many (recipients|messages|emails)|rate ?limit|sending (limit|rate)|rate exceeded|exceeded the max|(per|an) hour/i;
 
 export interface SmtpErrorLike {
   code?: string;
@@ -201,6 +208,8 @@ export function smtpEmailHandler(deps: SmtpHandlerDeps): ChannelHandler {
           );
         } else if (mapped.outcome === 'failed') {
           logger.warn('the SMTP server refused the e-mail', details);
+        } else if (mapped.outcome === 'throttled') {
+          logger.warn('the SMTP server refused for its sending limit', details);
         } else {
           logger.info('SMTP attempt to be retried', details);
         }
