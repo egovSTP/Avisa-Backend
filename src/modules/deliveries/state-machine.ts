@@ -19,6 +19,8 @@
  * transaction, once, since a delivery leaves queued only once.
  *
  * Applied changes are published on the DeliveryEventBus and counted, after the commit.
+ * Work that must commit with the change (recording its webhook, T1.6) goes in
+ * inTransaction hooks, which run after its delivery_events row is written.
  */
 import type pg from 'pg';
 import { withTransaction } from '../../db/transaction.js';
@@ -77,11 +79,19 @@ export interface DeliveryStateMachine {
   transition(change: StatusChange): Promise<TransitionResult>;
 }
 
+/** Runs inside the transaction of an applied change; an error rolls the change back. */
+export type InTransactionHook = (
+  client: pg.PoolClient,
+  event: DeliveryStatusChanged,
+) => Promise<void>;
+
 export interface StateMachineDeps {
   pool: pg.Pool;
   events: DeliveryEventBus;
   metrics: DeliveryMetrics;
   logger: Logger;
+  /** In order, for every applied change (e.g. the webhook recorder). */
+  inTransaction?: readonly InTransactionHook[];
 }
 
 interface CurrentRow {
@@ -198,22 +208,21 @@ export function deliveryStateMachine(deps: StateMachineDeps): DeliveryStateMachi
           });
         }
       }
-      return {
-        kind: 'applied',
-        event: {
-          eventId: event.id,
-          deliveryId: change.deliveryId,
-          notificationId: current.notification_id,
-          systemId: current.system_id,
-          channel: current.channel,
-          from,
-          to: change.to,
-          occurredAt: event.occurredAt,
-          providerStatus: change.providerStatus ?? null,
-          errorCode: change.to === 'failed' ? (change.errorCode ?? null) : null,
-          parts: parts ?? current.sms_parts,
-        },
+      const applied: DeliveryStatusChanged = {
+        eventId: event.id,
+        deliveryId: change.deliveryId,
+        notificationId: current.notification_id,
+        systemId: current.system_id,
+        channel: current.channel,
+        from,
+        to: change.to,
+        occurredAt: event.occurredAt,
+        providerStatus: change.providerStatus ?? null,
+        errorCode: change.to === 'failed' ? (change.errorCode ?? null) : null,
+        parts: parts ?? current.sms_parts,
       };
+      for (const hook of deps.inTransaction ?? []) await hook(client, applied);
+      return { kind: 'applied', event: applied };
     }
     throw new Error(`delivery ${change.deliveryId} kept changing during a status change`);
   }

@@ -10,6 +10,7 @@ plus the columns that Phase 2 (in-app inbox) builds on.
 erDiagram
     institutions ||--o{ systems : "has"
     systems ||--o{ system_api_keys : "authenticates with"
+    systems ||--o{ system_webhook_secrets : "signs webhooks with"
     email_senders |o--o{ institutions : "default sender of"
     email_senders |o--o{ systems : "override for"
     email_senders |o--o| settings : "default for everyone"
@@ -26,6 +27,8 @@ erDiagram
     email_senders |o--o{ deliveries : "sent from"
     deliveries ||--|{ delivery_events : "history"
     delivery_events ||--o| webhook_dispatches : "reported by"
+    notifications ||--o{ webhook_dispatches : "in order of"
+    webhook_dispatches ||--o{ webhook_attempts : "calls"
     systems ||--o{ usage_daily : "counted in"
     institutions ||--o{ usage_daily : "billed in"
     systems ||--o{ sms_usage_daily : "counted in"
@@ -49,7 +52,6 @@ erDiagram
         text wso2_client_id UK
         system_status status
         text webhook_url
-        text webhook_secret_ref
         uuid default_sms_sender_id FK
         uuid email_sender_override_id FK
         text email_reply_to
@@ -65,6 +67,13 @@ erDiagram
         timestamptz expires_at
         timestamptz last_used_at
         timestamptz revoked_at
+    }
+    system_webhook_secrets {
+        uuid id PK
+        uuid system_id FK
+        text prefix UK "whsec_ + 8, not secret"
+        bytea encrypted "AES-256-GCM, never in clear"
+        timestamptz expires_at
     }
     sms_senders {
         uuid id PK
@@ -158,11 +167,19 @@ erDiagram
     webhook_dispatches {
         uuid id PK
         bigint delivery_event_id FK, UK
+        uuid notification_id FK
         text url
         webhook_status status
         int attempts
         smallint last_response_status
         timestamptz next_attempt_at
+    }
+    webhook_attempts {
+        bigint id PK
+        uuid dispatch_id FK
+        int attempt
+        smallint response_status
+        text error
     }
     usage_daily {
         date day PK
@@ -182,24 +199,26 @@ erDiagram
 
 ## Tables
 
-| Table                   | One line                                                                                                                                                                                               |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `institutions`          | Read-only cache of the Institutions API (id, name, acronym, status, `synced_at`), plus the institution's default e-mail sender.                                                                        |
-| `systems`               | A State system allowed to send: institution, status, webhook, default senders, daily limits, and its PDI application (reference).                                                                      |
-| `system_api_keys`       | The keys a system sends on the exposed API (ADR 0004): the SHA-256 hash only, a public prefix, label, expiry, last use, revocation.                                                                    |
-| `sms_senders`           | A Sender ID registered at Unitel, and whether it is active.                                                                                                                                            |
-| `system_sms_senders`    | Which SMS senders each system may use (many-to-many). A system's default SMS sender must be one of them.                                                                                               |
-| `settings`              | One row of Avisa-wide settings changed by the admin API: the default e-mail sender (`noreply@avisa.gov.st` to start).                                                                                  |
-| `email_senders`         | A mailbox Avisa sends from, with the name of its SMTP credential. Used as an institution's default or a system's override.                                                                             |
-| `templates`             | A message template owned by one system, addressed by a key unique within that system.                                                                                                                  |
-| `template_versions`     | An immutable version of a template: declared variables and content per channel. Its channels are those with content.                                                                                   |
-| `notifications`         | One accepted request: system, idempotency key and request hash, the caller's reference, recipient, template version, callback.                                                                         |
-| `notification_contents` | The personal content of a notification (variables, rendered text per channel), deleted whole by the retention purge.                                                                                   |
-| `deliveries`            | One channel of one notification: status, sender used, provider reference, the serial Avisa gives the provider (Unitel's SerialNo), attempts and ambiguous attempts, last error, SMS parts, timestamps. |
-| `delivery_events`       | Append-only history of every status change of a delivery, with the provider's raw status code; `applied = false` marks a late update that did not change the status. Never the message body.           |
-| `webhook_dispatches`    | The webhook call that reports one delivery event to its system: status, attempts, last response code, next retry.                                                                                      |
-| `usage_daily`           | E-mails accepted per system and institution per day (UTC), for limits and billing.                                                                                                                     |
-| `sms_usage_daily`       | SMS (messages and parts) accepted by Unitel per day (UTC), system, institution and Sender ID (one Unitel account each), counted in the transaction that moves the delivery to `sent`.                  |
+| Table                    | One line                                                                                                                                                                                               |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `institutions`           | Read-only cache of the Institutions API (id, name, acronym, status, `synced_at`), plus the institution's default e-mail sender.                                                                        |
+| `systems`                | A State system allowed to send: institution, status, webhook, default senders, e-mail Reply-To, daily limits, and its PDI application (reference).                                                     |
+| `system_api_keys`        | The keys a system sends on the exposed API (ADR 0004): the SHA-256 hash only, a public prefix, label, expiry, last use, revocation.                                                                    |
+| `sms_senders`            | A Sender ID registered at Unitel, and whether it is active.                                                                                                                                            |
+| `system_sms_senders`     | Which SMS senders each system may use (many-to-many). A system's default SMS sender must be one of them.                                                                                               |
+| `settings`               | One row of Avisa-wide settings changed by the admin API: the default e-mail sender (`noreply@avisa.gov.st` to start).                                                                                  |
+| `email_senders`          | A mailbox Avisa sends from, with the name of its SMTP credential. Used as an institution's default or a system's override.                                                                             |
+| `templates`              | A message template owned by one system, addressed by a key unique within that system.                                                                                                                  |
+| `template_versions`      | An immutable version of a template: declared variables and content per channel. Its channels are those with content.                                                                                   |
+| `notifications`          | One accepted request: system, idempotency key and request hash, the caller's reference, recipient, template version, callback.                                                                         |
+| `notification_contents`  | The personal content of a notification (variables, rendered text per channel), deleted whole by the retention purge.                                                                                   |
+| `deliveries`             | One channel of one notification: status, sender used, provider reference, the serial Avisa gives the provider (Unitel's SerialNo), attempts and ambiguous attempts, last error, SMS parts, timestamps. |
+| `delivery_events`        | Append-only history of every status change of a delivery, with the provider's raw status code; `applied = false` marks a late update that did not change the status. Never the message body.           |
+| `system_webhook_secrets` | The secrets that sign a system's webhooks (T1.6, ADR 0005): encrypted with AES-256-GCM, a public prefix, expiry. Two sign at once during a rotation.                                                   |
+| `webhook_dispatches`     | The webhook that reports one applied delivery event to its system, written with the event: status, attempts, last response code. Sent in order per notification.                                       |
+| `webhook_attempts`       | Append-only: one row per HTTP call of a webhook, with its response status or error code. Never the response body.                                                                                      |
+| `usage_daily`            | E-mails accepted per system and institution per day (UTC), for limits and billing.                                                                                                                     |
+| `sms_usage_daily`        | SMS (messages and parts) accepted by Unitel per day (UTC), system, institution and Sender ID (one Unitel account each), counted in the transaction that moves the delivery to `sent`.                  |
 
 ## Rules the database enforces
 
@@ -220,14 +239,15 @@ migration, because Prisma cannot express them.
 - **Formats:** recipient phone in E.164 (`+2399912345`); e-mail addresses in lower case; at
   least one recipient; an idempotency key of 1 to 255 characters (the API accepts 8 to 128); a
   request hash of 64 hex characters; a reference of 1 to 128 characters; a system `name` is a
-  lower-case slug; a system's e-mail Reply-To is in lower case; a webhook URL needs a secret reference; an API key hash is 64 hex
-  characters and its prefix is `avisa_` plus 8 characters.
+  lower-case slug; a system's e-mail Reply-To is in lower case; an API key hash is 64 hex
+  characters and its prefix is `avisa_` plus 8 characters; a webhook secret's prefix is
+  `whsec_` plus 8 characters, and its ciphertext is longer than its IV and tag.
 - **Template versions:** at least one channel. E-mail has a subject and a text or HTML body;
   in-app has a body.
 
 Each foreign key is `ON DELETE RESTRICT`, except content: deleting a notification would also
 delete its `notification_contents`. Nothing else is ever deleted. A system is retired, a
-sender deactivated and an API key revoked instead.
+sender deactivated, an API key revoked and a webhook secret expired instead.
 
 ## Privileges
 
@@ -240,10 +260,11 @@ table needs:
 | Table                                                                  | `avisa_app` may        |
 | ---------------------------------------------------------------------- | ---------------------- |
 | `institutions`, `systems`, `sms_senders`, `email_senders`, `templates` | SELECT, INSERT, UPDATE |
-| `system_api_keys`                                                      | SELECT, INSERT, UPDATE |
+| `system_api_keys`, `system_webhook_secrets`                            | SELECT, INSERT, UPDATE |
 | `system_sms_senders`                                                   | SELECT, INSERT, DELETE |
 | `settings`                                                             | SELECT, UPDATE         |
 | `template_versions`, `notifications`, `delivery_events`                | SELECT, INSERT         |
+| `webhook_attempts`                                                     | SELECT, INSERT         |
 | `notification_contents`                                                | SELECT, INSERT, DELETE |
 | `deliveries`, `webhook_dispatches`, `usage_daily`, `sms_usage_daily`   | SELECT, INSERT, UPDATE |
 | `_prisma_migrations`                                                   | nothing                |
@@ -253,8 +274,9 @@ pg-boss's own SQL (`npm run pgboss:sql`). `avisa_app` has USAGE on it, data priv
 tables and EXECUTE on its functions, from the default privileges.
 Its queues, also created by migrations, are `deliver-sms`, `deliver-email` and
 `deliver-inapp` (one job per delivery, the job id is the delivery id) and their dead
-letter queue `deliver-dead`. Their retry and expiry settings are set by the worker at
-start-up from its configuration.
+letter queue `deliver-dead`, and `webhook` (one job per webhook dispatch, the job id is the
+dispatch id) with its dead letter queue `webhook-dead`. Their retry and expiry settings are
+set by the worker at start-up from its configuration.
 
 `avisa_app` cannot create, alter or drop anything. The integration test
 [migrations.int.test.ts](../tests/integration/migrations.int.test.ts) checks this matrix
@@ -268,8 +290,10 @@ exactly.
 - The recipient (phone, e-mail, user id) stays in `notifications` after the purge, as part
   of the delivery record.
 - `last_error`, `detail` and `provider_status` hold codes and short reasons, never a message
-  body or a recipient. Webhook secrets and SMTP credentials are stored only as references (the
-  name of a vault key or environment variable).
+  body or a recipient. SMTP credentials are stored only as references (the name of a vault
+  key or environment variable). Webhook secrets are stored encrypted with
+  `WEBHOOK_SECRETS_KEY`, which lives outside the database (ADR 0005).
+- Webhooks carry ids, statuses and error codes only: no content and no recipient.
 
 ## Indexes for the known lookups
 
@@ -281,6 +305,7 @@ exactly.
 | A delivery report from a provider                         | `deliveries (channel, provider_reference)`                                          |
 | A delivery's history                                      | `delivery_events (delivery_id, id)`                                                 |
 | Webhooks due for a retry                                  | `webhook_dispatches (status, next_attempt_at)`                                      |
+| A notification's next webhook, in order                   | `webhook_dispatches (notification_id, delivery_event_id)`                           |
 | Content due for the purge                                 | `notification_contents (purge_after)`                                               |
 | Usage of an institution or a system over a period         | `usage_daily (institution_id, day)`, `(system_id, day)`                             |
 | SMS usage of an institution, system or Sender ID          | `sms_usage_daily (institution_id, day)`, `(system_id, day)`, `(sms_sender_id, day)` |

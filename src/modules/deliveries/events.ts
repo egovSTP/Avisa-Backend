@@ -1,11 +1,11 @@
 /**
  * Domain events: one per status change of a delivery, published in-process after the
- * change has committed. T1.6 (webhooks) subscribes here.
+ * change has committed.
  *
  * In-process means a crash between the commit and a listener's work loses that
- * listener's reaction; the change itself and its delivery_events row are safe. A
- * listener that must not miss anything (webhooks) should also be able to catch up
- * from delivery_events.
+ * listener's reaction; the change itself and its delivery_events row are safe. Work that
+ * must not be lost does not listen here: webhooks (T1.6) are recorded in the change's own
+ * transaction instead (StateMachineDeps.inTransaction, ADR 0005).
  */
 import type { Logger } from '../../logging/logger.js';
 import type { DeliveryChannel } from '../../queue/delivery-queue.js';

@@ -103,9 +103,50 @@ const deliverySchema = {
   WORKER_HEALTH_PORT: wholeNumber(1, 65_535).default(4001),
 };
 
+/** A host name (letters, digits, dots, dashes), an IP address or a CIDR block. */
+function isHostOrCidr(entry: string): boolean {
+  return (
+    isIpOrCidr(entry) ||
+    /^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/.test(
+      entry,
+    )
+  );
+}
+
+/**
+ * Status webhooks (T1.6, ADR 0005): the key that encrypts the signing secrets, how many
+ * calls run at once per worker process, the retry policy, the call timeout and the
+ * private addresses webhooks may reach (SSRF).
+ */
+const webhookSchema = {
+  // 32 random bytes, base64 (openssl rand -base64 32). Optional here: the worker sends
+  // no webhook and the CLI refuses to issue secrets without it.
+  WEBHOOK_SECRETS_KEY: z
+    .string()
+    .refine(
+      (value) => /^[A-Za-z0-9+/]+={0,2}$/.test(value) && Buffer.from(value, 'base64').length === 32,
+      {
+        error: 'must be 32 bytes in base64 (e.g. openssl rand -base64 32)',
+      },
+    )
+    .optional(),
+  WEBHOOK_CONCURRENCY: wholeNumber(1, 100).default(5),
+  WEBHOOK_MAX_ATTEMPTS: wholeNumber(1, 50).default(10),
+  WEBHOOK_MAX_AGE_HOURS: wholeNumber(1, 720).default(24),
+  WEBHOOK_RETRY_DELAY_SECONDS: wholeNumber(1, 3600).default(30),
+  WEBHOOK_RETRY_DELAY_MAX_SECONDS: wholeNumber(1, 86_400).default(3600),
+  WEBHOOK_TIMEOUT_SECONDS: wholeNumber(1, 60).default(10),
+  WEBHOOK_ALLOWED_HOSTS: csv()
+    .refine((entries) => entries.every(isHostOrCidr), {
+      error: 'must be a comma-separated list of host names, IP addresses or CIDR blocks',
+    })
+    .optional(),
+};
+
 const envSchema = z.object({
   ...authSchema,
   ...deliverySchema,
+  ...webhookSchema,
   NODE_ENV: z
     .enum(['development', 'test', 'production'], {
       error: 'must be one of: development, test, production',
