@@ -112,21 +112,13 @@ model System {
   createdAt             DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt             DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-<<<<<<< HEAD
   smsSenders     SystemSmsSender[]     @relation("SystemSmsSenders")
   apiKeys        SystemApiKey[]
   webhookSecrets SystemWebhookSecret[]
   templates      Template[]
   notifications  Notification[]
   usage          UsageDaily[]
-=======
-  smsSenders    SystemSmsSender[] @relation("SystemSmsSenders")
-  apiKeys       SystemApiKey[]
-  templates     Template[]
-  notifications Notification[]
-  usage         UsageDaily[]
-  smsUsage      SmsUsageDaily[]
->>>>>>> origin/main
+  smsUsage       SmsUsageDaily[]
 
   @@index([institutionId])
   @@index([emailSenderOverrideId])
@@ -435,7 +427,6 @@ model WebhookDispatch {
   @@map("webhook_dispatches")
 }
 
-<<<<<<< HEAD
 /// One HTTP call of a webhook dispatch. Append-only: avisa_app may only INSERT and SELECT.
 model WebhookAttempt {
   id             BigInt          @id @default(autoincrement())
@@ -455,11 +446,8 @@ model WebhookAttempt {
   @@map("webhook_attempts")
 }
 
-/// Usage per system per day (UTC), for limits and for billing each institution.
-=======
 /// E-mail usage per system per day (UTC), for limits and for billing each institution.
 /// SMS usage is in sms_usage_daily, by Sender ID as well.
->>>>>>> origin/main
 model UsageDaily {
   day           DateTime    @db.Date
   systemId      String      @map("system_id") @db.Uuid

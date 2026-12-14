@@ -6,22 +6,16 @@
  * also supervises pg-boss (supervise: true): it gives up on jobs whose worker died
  * (expiry) and retries or dead-letters them. Run at least one worker process.
  *
-<<<<<<< HEAD
  * It also sends the status webhooks (T1.6, ADR 0005): every applied status change
  * records its webhook in the same transaction, and the webhook worker calls the systems,
  * a notification's events in order. Without WEBHOOK_SECRETS_KEY no webhook is sent:
  * they wait in their queue.
  *
- * Handlers: fakes until T2.1 (SMS), T3.1 (e-mail) and Phase 2 (in-app). The fakes send
- * nothing and report success, so they are refused in production: there, a channel
- * without a real handler is not worked, and its jobs wait in the queue.
-=======
  * Handlers: SMS through Unitel when UNITEL_BASE_URL is set (src/config/unitel.ts); fakes
  * for the rest until T2.4 (e-mail) and T3.1 (in-app), and for SMS when Unitel is not
  * configured. The fakes send nothing and report success, so they are refused in
  * production: there, a channel without a real handler is not worked, and its jobs wait in
  * the queue.
->>>>>>> origin/main
  *
  * On SIGTERM (or SIGINT): pg-boss stops taking jobs and waits for those running, then the
  * database pool closes and the process exits 0.
