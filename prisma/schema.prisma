@@ -225,16 +225,18 @@ model EmailSender {
 
 /// A message template owned by one system, addressed by its key.
 model Template {
-  id          String   @id @default(dbgenerated("uuidv7()")) @db.Uuid
-  systemId    String   @map("system_id") @db.Uuid
-  system      System   @relation(fields: [systemId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  id           String   @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  systemId     String   @map("system_id") @db.Uuid
+  system       System   @relation(fields: [systemId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   /// e.g. payment-receipt. Unique per system.
-  key         String
-  description String?
+  key          String
+  description  String?
   /// An inactive template is refused for new notifications.
-  active      Boolean  @default(true)
-  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  active       Boolean  @default(true)
+  /// High-priority e-mails (e.g. verification codes) may use the reserved share of the hourly allowance.
+  highPriority Boolean  @default(false) @map("high_priority")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   versions TemplateVersion[]
 
@@ -363,7 +365,8 @@ model Delivery {
   failedAt          DateTime?      @map("failed_at") @db.Timestamptz(6)
   updatedAt         DateTime       @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  events DeliveryEvent[]
+  events         DeliveryEvent[]
+  emailSendSlots EmailSendSlot[]
 
   @@unique([notificationId, channel])
   @@index([status, nextAttemptAt])
@@ -447,6 +450,30 @@ model WebhookAttempt {
 
   @@unique([dispatchId, attempt])
   @@map("webhook_attempts")
+}
+
+/// One e-mail send attempt that took a slot of a bucket's hourly allowance. Counted over a
+/// sliding hour by taken_at; deleted when the attempt is released. Removed with its delivery.
+/// bucket: ^[a-z][a-z0-9_-]{0,31}$ (CHECK in the migration).
+model EmailSendSlot {
+  id         BigInt   @id @default(autoincrement())
+  bucket     String
+  takenAt    DateTime @default(dbgenerated("clock_timestamp()")) @map("taken_at") @db.Timestamptz(6)
+  deliveryId String   @map("delivery_id") @db.Uuid
+  delivery   Delivery @relation(fields: [deliveryId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  jobId      String   @map("job_id") @db.Uuid
+
+  @@index([bucket, takenAt])
+  @@map("email_send_slots")
+}
+
+/// The cooldown of one e-mail bucket, set when the provider refuses for rate reasons.
+/// bucket: same format as email_send_slots (CHECK in the migration).
+model EmailRateBucket {
+  bucket        String    @id
+  cooldownUntil DateTime? @map("cooldown_until") @db.Timestamptz(6)
+
+  @@map("email_rate_buckets")
 }
 
 /// E-mail usage per system per day (UTC), for limits and for billing each institution.

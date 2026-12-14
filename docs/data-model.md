@@ -26,6 +26,7 @@ erDiagram
     sms_senders |o--o{ deliveries : "sent from"
     email_senders |o--o{ deliveries : "sent from"
     deliveries ||--|{ delivery_events : "history"
+    deliveries ||--o{ email_send_slots : "takes"
     delivery_events ||--o| webhook_dispatches : "reported by"
     notifications ||--o{ webhook_dispatches : "in order of"
     webhook_dispatches ||--o{ webhook_attempts : "calls"
@@ -96,6 +97,7 @@ erDiagram
         uuid system_id FK
         text key "unique per system"
         boolean active
+        boolean high_priority
     }
     template_versions {
         uuid id PK
@@ -181,6 +183,17 @@ erDiagram
         smallint response_status
         text error
     }
+    email_send_slots {
+        bigint id PK
+        text bucket
+        timestamptz taken_at
+        uuid delivery_id FK
+        uuid job_id
+    }
+    email_rate_buckets {
+        text bucket PK
+        timestamptz cooldown_until
+    }
     usage_daily {
         date day PK
         uuid system_id PK, FK
@@ -208,7 +221,7 @@ erDiagram
 | `system_sms_senders`     | Which SMS senders each system may use (many-to-many). A system's default SMS sender must be one of them.                                                                                               |
 | `settings`               | One row of Avisa-wide settings changed by the admin API: the default e-mail sender (`noreply@avisa.gov.st` to start).                                                                                  |
 | `email_senders`          | A mailbox Avisa sends from, with the name of its SMTP credential. Used as an institution's default or a system's override.                                                                             |
-| `templates`              | A message template owned by one system, addressed by a key unique within that system.                                                                                                                  |
+| `templates`              | A message template owned by one system, addressed by a key unique within that system; `high_priority` lets its e-mails use the reserved share of the hourly allowance (T3.2).                          |
 | `template_versions`      | An immutable version of a template: declared variables and content per channel. Its channels are those with content.                                                                                   |
 | `notifications`          | One accepted request: system, idempotency key and request hash, the caller's reference, recipient, template version, callback.                                                                         |
 | `notification_contents`  | The personal content of a notification (variables, rendered text per channel), deleted whole by the retention purge.                                                                                   |
@@ -217,6 +230,8 @@ erDiagram
 | `system_webhook_secrets` | The secrets that sign a system's webhooks (T1.6, ADR 0005): encrypted with AES-256-GCM, a public prefix, expiry. Two sign at once during a rotation.                                                   |
 | `webhook_dispatches`     | The webhook that reports one applied delivery event to its system, written with the event: status, attempts, last response code. Sent in order per notification.                                       |
 | `webhook_attempts`       | Append-only: one row per HTTP call of a webhook, with its response status or error code. Never the response body.                                                                                      |
+| `email_send_slots`       | One row per e-mail send attempt that took a slot of a bucket's hourly allowance (T3.2); counted over a sliding hour by `taken_at`, deleted when released. Removed with its delivery.                   |
+| `email_rate_buckets`     | The cooldown (`cooldown_until`) of one e-mail bucket, set when the provider refuses for rate reasons.                                                                                                  |
 | `usage_daily`            | E-mails accepted per system and institution per day (UTC), for limits and billing.                                                                                                                     |
 | `sms_usage_daily`        | SMS (messages and parts) accepted by Unitel per day (UTC), system, institution and Sender ID (one Unitel account each), counted in the transaction that moves the delivery to `sent`.                  |
 
@@ -265,7 +280,8 @@ table needs:
 | `settings`                                                             | SELECT, UPDATE         |
 | `template_versions`, `notifications`, `delivery_events`                | SELECT, INSERT         |
 | `webhook_attempts`                                                     | SELECT, INSERT         |
-| `notification_contents`                                                | SELECT, INSERT, DELETE |
+| `notification_contents`, `email_send_slots`                            | SELECT, INSERT, DELETE |
+| `email_rate_buckets`                                                   | SELECT, INSERT, UPDATE |
 | `deliveries`, `webhook_dispatches`, `usage_daily`, `sms_usage_daily`   | SELECT, INSERT, UPDATE |
 | `_prisma_migrations`                                                   | nothing                |
 

@@ -15,6 +15,8 @@ import { PRISMA_TIMEOUT_MS, runPrisma, type PrismaRun } from './support/prisma.j
 const TABLES = [
   'deliveries',
   'delivery_events',
+  'email_rate_buckets',
+  'email_send_slots',
   'email_senders',
   'institutions',
   'notification_contents',
@@ -54,6 +56,8 @@ const APP_PRIVILEGES: Record<(typeof TABLES)[number] | '_prisma_migrations', Pri
   delivery_events: ['SELECT', 'INSERT'],
   webhook_dispatches: ['SELECT', 'INSERT', 'UPDATE'],
   webhook_attempts: ['SELECT', 'INSERT'],
+  email_send_slots: ['SELECT', 'INSERT', 'DELETE'],
+  email_rate_buckets: ['SELECT', 'INSERT', 'UPDATE'],
   system_webhook_secrets: ['SELECT', 'INSERT', 'UPDATE'],
   settings: ['SELECT', 'UPDATE'],
   usage_daily: ['SELECT', 'INSERT', 'UPDATE'],
