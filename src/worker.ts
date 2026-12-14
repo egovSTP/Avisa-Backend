@@ -93,9 +93,12 @@ const fakes = (Object.keys(handlers) as DeliveryChannel[]).filter(
   (channel) => channel !== 'sms' || unitel === null,
 );
 if (production) {
-  logger.warn('channels without a real handler are not worked; their jobs wait', {
-    worked: Object.keys(handlers),
-  });
+  logger.warn(
+    'only real channel handlers in production: other channels are not worked; their jobs wait',
+    {
+      worked: Object.keys(handlers),
+    },
+  );
 } else if (fakes.length > 0) {
   logger.warn('fake channel handlers: nothing is really sent on these channels', {
     channels: fakes,
