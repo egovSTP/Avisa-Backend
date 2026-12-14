@@ -195,20 +195,6 @@ export function deliveryStateMachine(deps: StateMachineDeps): DeliveryStateMachi
       if (updated.rowCount !== 1) continue; // changed meanwhile: read it again
 
       const event = await insertEvent(client, change, from, true);
-<<<<<<< HEAD
-      const applied: DeliveryStatusChanged = {
-        eventId: event.id,
-        deliveryId: change.deliveryId,
-        notificationId: current.notification_id,
-        systemId: current.system_id,
-        channel: current.channel,
-        from,
-        to: change.to,
-        occurredAt: event.occurredAt,
-        providerStatus: change.providerStatus ?? null,
-        errorCode: change.to === 'failed' ? (change.errorCode ?? null) : null,
-        parts: parts ?? current.sms_parts,
-=======
       if (current.channel === 'sms' && from === 'queued' && change.to !== 'failed') {
         const counted = await countSmsAccepted(client, {
           deliveryId: change.deliveryId,
@@ -222,22 +208,18 @@ export function deliveryStateMachine(deps: StateMachineDeps): DeliveryStateMachi
           });
         }
       }
-      return {
-        kind: 'applied',
-        event: {
-          eventId: event.id,
-          deliveryId: change.deliveryId,
-          notificationId: current.notification_id,
-          systemId: current.system_id,
-          channel: current.channel,
-          from,
-          to: change.to,
-          occurredAt: event.occurredAt,
-          providerStatus: change.providerStatus ?? null,
-          errorCode: change.to === 'failed' ? (change.errorCode ?? null) : null,
-          parts: parts ?? current.sms_parts,
-        },
->>>>>>> origin/main
+      const applied: DeliveryStatusChanged = {
+        eventId: event.id,
+        deliveryId: change.deliveryId,
+        notificationId: current.notification_id,
+        systemId: current.system_id,
+        channel: current.channel,
+        from,
+        to: change.to,
+        occurredAt: event.occurredAt,
+        providerStatus: change.providerStatus ?? null,
+        errorCode: change.to === 'failed' ? (change.errorCode ?? null) : null,
+        parts: parts ?? current.sms_parts,
       };
       for (const hook of deps.inTransaction ?? []) await hook(client, applied);
       return { kind: 'applied', event: applied };

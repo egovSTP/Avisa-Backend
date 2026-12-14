@@ -447,11 +447,8 @@ Integration tests need Docker: they start their own PostgreSQL 19 with Testconta
 | `openapi:export`            | Write the OpenAPI document to `dist/openapi.json` (no database needed)  |
 | `pgboss:sql`                | Print pg-boss's install or upgrade SQL, for a migration                 |
 | `templates:seed`            | Add the two example templates to a system (not in production)           |
-<<<<<<< HEAD
 | `webhook-secrets`           | Issue, rotate, list and revoke a system's webhook signing secrets       |
-=======
 | `senders:seed`              | Add the `UNITEL_SENDERS` Sender IDs; `-- --system <name>` assigns them  |
->>>>>>> origin/main
 | `db:migrate`                | Apply pending migrations (`prisma migrate deploy`, as avisa_migrator)   |
 | `db:migrate:dev`            | Create and apply a migration from `prisma/schema.prisma` (development)  |
 | `db:status`                 | Show which migrations are applied                                       |
