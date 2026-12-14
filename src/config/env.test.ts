@@ -69,8 +69,13 @@ describe('parseEnv', () => {
       AUTH_CLOCK_TOLERANCE_SECONDS: 30,
       AUTH_SERVICE_ACCOUNT_PREFIX: 'service-account-',
       AUTH_CLAIM_INSTITUTION_ID: ['institutionId', 'institution_id'],
+      AUTH_CLAIM_INSTITUTION_NAME: ['institutionName', 'institution_name'],
       AUTH_ROLE_ADMIN: 'avisa-admin',
       AUTH_ROLE_INSTITUTION_MANAGER: 'avisa-institution-manager',
+      AUTENTICA_SCOPES: 'openid profile email',
+      AUTH_POST_LOGOUT_PATH: '/sessao-terminada',
+      SESSION_IDLE_MINUTES: 30,
+      SESSION_ABSOLUTE_MINUTES: 600,
       CONTENT_RETENTION_DAYS: 90,
       SMS_MAX_PARTS: 3,
       DELIVERY_SMS_CONCURRENCY: 5,
@@ -198,5 +203,44 @@ describe('parseEnv', () => {
     expect(() => parseEnv({ ...valid, WEBHOOK_MAX_ATTEMPTS: '0' })).toThrow();
     expect(() => parseEnv({ ...valid, WEBHOOK_TIMEOUT_SECONDS: '61' })).toThrow();
     expect(parseEnv({ ...valid, WEBHOOK_MAX_AGE_HOURS: '72' }).WEBHOOK_MAX_AGE_HOURS).toBe(72);
+  });
+
+  describe('Avisa-Frontend login (ADR 0006)', () => {
+    const login = {
+      FRONTEND_URL: 'https://avisa.gov.st',
+      AUTENTICA_CLIENT_SECRET: 'client-secret',
+      SESSION_SECRET: 's'.repeat(32),
+    };
+
+    it('is optional, and has defaults when set', () => {
+      expect(parseEnv(valid).FRONTEND_URL).toBeUndefined();
+      const env = parseEnv({ ...valid, ...login });
+      expect(env.SESSION_IDLE_MINUTES).toBe(30);
+      expect(env.SESSION_ABSOLUTE_MINUTES).toBe(600);
+      expect(env.AUTH_POST_LOGOUT_PATH).toBe('/sessao-terminada');
+    });
+
+    it('needs FRONTEND_URL, AUTENTICA_CLIENT_SECRET and SESSION_SECRET together', () => {
+      const error = validationError({ ...valid, FRONTEND_URL: login.FRONTEND_URL });
+      expect(error.problems).toEqual([
+        'AUTENTICA_CLIENT_SECRET: is required with FRONTEND_URL (the Avisa-Frontend login)',
+        'SESSION_SECRET: is required with FRONTEND_URL (the Avisa-Frontend login)',
+      ]);
+    });
+
+    it('refuses a short session secret without echoing it', () => {
+      const error = validationError({ ...valid, ...login, SESSION_SECRET: 'short-secret' });
+      expect(error.message).not.toContain('short-secret');
+    });
+
+    it('requires https in production, except on loopback', () => {
+      const production = { ...valid, ...login, NODE_ENV: 'production' };
+      expect(
+        validationError({ ...production, FRONTEND_URL: 'http://avisa.gov.st' }).problems,
+      ).toEqual(['FRONTEND_URL: must be https in production']);
+      expect(parseEnv({ ...production, FRONTEND_URL: 'http://localhost:3000' }).FRONTEND_URL).toBe(
+        'http://localhost:3000',
+      );
+    });
   });
 });

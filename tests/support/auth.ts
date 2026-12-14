@@ -179,7 +179,10 @@ export function testAutenticaConfig(
     algorithms: ['RS256'],
     clockToleranceSeconds: 30,
     serviceAccountPrefix: 'service-account-',
-    claims: { institutionId: ['institutionId', 'institution_id'] },
+    claims: {
+      institutionId: ['institutionId', 'institution_id'],
+      institutionName: ['institutionName', 'institution_name'],
+    },
     ...overrides,
   };
 }

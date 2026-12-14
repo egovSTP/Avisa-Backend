@@ -24,9 +24,9 @@ Rules and conventions for anyone working here (people and Claude Code) are in
 ```sh
 npm ci
 cp infra/.env.example infra/.env   # choose local passwords
-npm run infra:up                   # PostgreSQL, Mailpit, Unitel simulator
+npm run infra:up                   # PostgreSQL, Mailpit, Unitel simulator, Keycloak
 npm run infra:smoke                # check that all three answer
-cp .env.example .env      # then adjust the values (the database URLs must match infra/.env)
+cp .env.example .env      # set SESSION_SECRET; the database URLs must match infra/.env
 npm run db:migrate        # apply the migrations, as avisa_migrator
 npm run dev               # API process, restarts on change
 npm run dev:worker        # worker process, restarts on change
@@ -70,7 +70,7 @@ npm run infra:reset                # stop and wipe the database volume (then inf
 | Unitel simulator | 4010                  | Fake Unitel A2P SMS API, from `tools/unitel-sim`                |
 
 Every port can be changed in `infra/.env` (`POSTGRES_PORT`, `MAILPIT_SMTP_PORT`,
-`MAILPIT_UI_PORT`, `UNITEL_SIM_PORT`), for example when another project already uses 5432. Keep `DATABASE_URL` in the root `.env` in step with it.
+`MAILPIT_UI_PORT`, `UNITEL_SIM_PORT`, `KEYCLOAK_PORT`), for example when another project already uses 5432. Keep `DATABASE_URL` in the root `.env` in step with it.
 
 ### Database roles
 
@@ -180,22 +180,41 @@ browse every endpoint, its request and response shapes and its errors. To try
 production unless `API_DOCS_ENABLED=true`. It only shows the public document; calls made
 from it are authenticated like any other.
 
-**Authentication** ([src/auth](src/auth), [ADR 0004](docs/adr/0004-how-identity-reaches-avisa.md))
-has two ways in, and each feature declares one as its `access`:
+**Authentication** ([src/auth](src/auth), [ADR 0004](docs/adr/0004-how-identity-reaches-avisa.md),
+[ADR 0006](docs/adr/0006-avisa-frontend-login-bff.md)) has two ways in, and each feature
+declares one as its `access`:
 
-| `access`   | Routes           | Credential                                                     |
-| ---------- | ---------------- | -------------------------------------------------------------- |
-| `pdi`      | `/notifications` | `X-API-Key`: the system's Avisa API key, through the PDI       |
-| `frontend` | `/admin`, `/me`  | `Authorization: Bearer` with the user's Autentica access token |
+| `access`   | Routes           | Credential                                                       |
+| ---------- | ---------------- | ---------------------------------------------------------------- |
+| `pdi`      | `/notifications` | `X-API-Key`: the system's Avisa API key, through the PDI         |
+| `frontend` | `/admin`, `/me`  | The `__Host-avisa-session` cookie Avisa set at login (plus CSRF) |
+
+**Avisa-Frontend login** ([src/modules/auth](src/modules/auth), ADR 0006). Avisa is the
+confidential OIDC client of Autentica and keeps the session in `user_sessions`; the
+browser only holds an opaque cookie. Avisa-Frontend proxies its `/api/*` to this API, so
+the browser sees one origin:
+
+| Route                           | What it does                                                          |
+| ------------------------------- | --------------------------------------------------------------------- |
+| `GET /auth/login?returnTo=`     | Redirects to Autentica (code + PKCE S256), with a signed login cookie |
+| `GET /auth/callback`            | Checks state and tokens, creates the session, back to `returnTo`      |
+| `GET /auth/me`                  | Name, e-mail, institution and profiles of the session (401 without)   |
+| `POST /auth/logout`             | Ends the session; returns `{logoutUrl}` to end Autentica's session    |
+| `POST /auth/backchannel-logout` | Autentica, server to server: ends the sessions of that `sid` or `sub` |
+
+State-changing requests with the session cookie need `Origin` equal to `FRONTEND_URL` (or
+`Sec-Fetch-Site: same-origin`) and `X-Requested-With: XMLHttpRequest`. The login is off
+(503) until `FRONTEND_URL`, `AUTENTICA_CLIENT_SECRET` and `SESSION_SECRET` are set.
 
 The authenticator puts a typed principal on `req.principal`: `{kind: 'system',
 systemId, institutionId, apiKeyPrefix}` or `{kind: 'user', userId, roles,
 institutionId}`. Guards (`requireSystem()`, `requireUser()`, `requireAdmin(roles)`,
 `requireInstitutionManager(roles)`) answer 403. Header names, the Autentica issuer and
 client, claim names and role names are configuration (the `API_KEY_HEADER`, `PDI_*`,
-`AUTENTICA_*` and `AUTH_*` variables in `.env.example`). Tests use real keys held in
-memory and mint Autentica tokens with a local key pair; see
-[tests/support/auth.ts](tests/support/auth.ts).
+`AUTENTICA_*`, `SESSION_*` and `AUTH_*` variables in `.env.example`). Tests use real keys
+held in memory, mint Autentica tokens with a local key pair and fake Autentica's OIDC
+endpoints; see [tests/support/auth.ts](tests/support/auth.ts) and
+[tests/support/sessions.ts](tests/support/sessions.ts).
 
 **API keys.** A system gets its key from Avisa, then registers on the PDI as usual;
 WSO2 checks its PDI token and passes the call on with the key. Avisa stores only the
@@ -514,7 +533,7 @@ src/
   channels/sms|email|inapp/
   queue/           pg-boss setup and job definitions
   db/              Prisma client and repositories (the only place allowed to import it)
-  auth/            authentication: system API keys, Autentica tokens, principal, guards
+  auth/            authentication: system API keys, sessions, OIDC client, principal, guards
   middleware/      request id, request log, validate(), 404 and error handler
 tests/
   integration/     *.int.test.ts against real services (supertest, Testcontainers)

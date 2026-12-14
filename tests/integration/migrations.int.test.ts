@@ -19,6 +19,7 @@ const TABLES = [
   'institutions',
   'notification_contents',
   'notifications',
+  'seen_logout_tokens',
   'settings',
   'sms_senders',
   'sms_usage_daily',
@@ -29,6 +30,7 @@ const TABLES = [
   'template_versions',
   'templates',
   'usage_daily',
+  'user_sessions',
   'webhook_attempts',
   'webhook_dispatches',
 ] as const;
@@ -57,6 +59,8 @@ const APP_PRIVILEGES: Record<(typeof TABLES)[number] | '_prisma_migrations', Pri
   system_webhook_secrets: ['SELECT', 'INSERT', 'UPDATE'],
   settings: ['SELECT', 'UPDATE'],
   usage_daily: ['SELECT', 'INSERT', 'UPDATE'],
+  user_sessions: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+  seen_logout_tokens: ['SELECT', 'INSERT', 'DELETE'],
 };
 
 /** Any well-formed request hash (notifications_request_hash_format). */
