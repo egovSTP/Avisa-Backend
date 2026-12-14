@@ -97,52 +97,62 @@ empties the mailbox. Tests can read the same emails through its API
 
 ### The Unitel simulator
 
-We do not have Unitel's API documentation yet. The simulator's request and response
-shapes are provisional and live in one file,
-[tools/unitel-sim/contract.ts](tools/unitel-sim/contract.ts), which T2.1 aligns with
-the real API.
+A stand-in for Unitel's A2P SMS API, following its documentation
+([docs/providers/unitel/a2p-api.md](docs/providers/unitel/a2p-api.md)). Its request and
+answer shapes live in [tools/unitel-sim/contract.ts](tools/unitel-sim/contract.ts). Like
+Unitel, it has one endpoint and no status query or delivery report. To have the worker send
+through it, set `UNITEL_BASE_URL=http://localhost:4010/smsa2pEmpresarial` and the other
+`UNITEL_*` variables in `.env` (any non-empty values; see [.env.example](.env.example)).
 
 ```sh
-# Send an SMS: answers {"messageId": "sim-..."}
-curl -X POST http://localhost:4010/send -H 'content-type: application/json' \
-  -d '{"from":"AVISA","to":"+2399912345","text":"Teste"}'
-
-# Its delivery status: accepted, then delivered (or failed) after the configured delay
-curl http://localhost:4010/status/sim-...
+# Send an SMS: answers [{"ResponseHeader":{"ResponseCode":1,...},"ResponseBody":{...}}]
+curl -X POST http://localhost:4010/smsa2pEmpresarial/send_sms -H 'content-type: application/json' -d '{
+  "OperationRequest": {
+    "RequestHeader": {
+      "User": {"UserID": "u"}, "RemoteHost": {"RemoteIP": "10.0.0.5"},
+      "Autorization": {"UserName": "n", "CanalCode": "c", "RolesName": "r", "Password": "p"},
+      "Token": {"TokenID": "t"}
+    },
+    "RequestBody": {"SMSA2P": {"SerialNo": "1000000000001", "Msisdn": "2399912345",
+                               "Txt": "Teste", "ClientID": "c1"}}
+  }}'
 ```
 
-The simulator never stores or logs the message text, and logs phone numbers masked.
+The simulator never stores or logs the message text, the password or the token, and logs
+phone numbers masked. It keeps every accepted request as its own message, even with a
+SerialNo it has already seen, so tests can count real sends.
 
 #### Making the simulator fail
 
 Change its behaviour while it runs, without a restart:
 
 ```sh
-# Answer every send with an HTTP error (default status 503)
+# Refuse with a ResponseCode (HTTP 200): -2, -100, or any undocumented code
 curl -X PATCH http://localhost:4010/admin/behaviour -H 'content-type: application/json' \
-  -d '{"sendMode":"error","errorStatus":502}'
+  -d '{"sendMode":"code","responseCode":-100}'
+
+# Check the accounts and the caller's IP, like Unitel: a wrong token gets -2, another IP -100
+curl -X PATCH http://localhost:4010/admin/behaviour -H 'content-type: application/json' \
+  -d '{"sendMode":"ok","accounts":{"c1":"t"},"allowedIps":["10.0.0.5"]}'
+
+# Answer every send with an HTTP error (default status 503; 429 for throttling)
+curl -X PATCH http://localhost:4010/admin/behaviour -H 'content-type: application/json' \
+  -d '{"sendMode":"error","errorStatus":429}'
 
 # Time out: hold the request for timeoutMs, then drop the connection without an answer.
 # acceptOnTimeout: true also keeps the message, as if Unitel sent it and only the answer
-# was lost; use it to test that a retry never sends twice.
+# was lost; use it to test that a retry does not send blindly.
 curl -X PATCH http://localhost:4010/admin/behaviour -H 'content-type: application/json' \
   -d '{"sendMode":"timeout","timeoutMs":15000,"acceptOnTimeout":true}'
-
-# Accept, then report "failed" (or "delivered", or "none" to stay accepted) after 5 s
-curl -X PATCH http://localhost:4010/admin/behaviour -H 'content-type: application/json' \
-  -d '{"sendMode":"ok","outcome":"failed","deliveryDelayMs":5000}'
 
 curl http://localhost:4010/admin/behaviour        # current behaviour
 curl http://localhost:4010/admin/messages         # messages so far (masked, no text)
 curl -X POST http://localhost:4010/admin/reset    # back to the start-up behaviour; forget messages
 ```
 
-A behaviour change applies to messages sent after it; earlier messages keep the
-outcome they were accepted with.
-
 To start in a given behaviour instead, set the `SIM_*` variables in `infra/.env`
-(`SIM_SEND_MODE`, `SIM_ERROR_STATUS`, `SIM_TIMEOUT_MS`, `SIM_ACCEPT_ON_TIMEOUT`,
-`SIM_DELIVERY_OUTCOME`, `SIM_DELIVERY_DELAY_MS`; meanings in
+(`SIM_SEND_MODE`, `SIM_RESPONSE_CODE`, `SIM_ERROR_STATUS`, `SIM_TIMEOUT_MS`,
+`SIM_ACCEPT_ON_TIMEOUT`, `SIM_ACCOUNTS`, `SIM_ALLOWED_IPS`; meanings in
 [infra/.env.example](infra/.env.example)) and run `npm run infra:up` again.
 
 ## The API skeleton
@@ -298,9 +308,23 @@ runs it again (the crashed attempt was rolled back and does not count). A job th
 out of pg-boss retries goes to `deliver-dead`, which fails its delivery with `WORKER_LOST`
 if it is still `queued`.
 
-Only fake handlers exist so far (SMS and email `sent`, in-app `delivered`); the real
-ones come with T2.1 (Unitel), T3.1 (SMTP) and T3.3 (in-app). The worker refuses the
-fakes in production: there, jobs wait in their queues until the real handlers exist.
+SMS goes through Unitel when `UNITEL_BASE_URL` is set
+([src/channels/sms/unitel-handler.ts](src/channels/sms/unitel-handler.ts); how each Unitel
+answer maps to an outcome: [docs/providers/unitel/status-mapping.md](docs/providers/unitel/status-mapping.md)).
+E-mail and in-app still have fake handlers (email `sent`, in-app `delivered`) until T3.1
+(SMTP) and T3.3 (in-app), and so does SMS when Unitel is not configured. The worker refuses
+the fakes in production: there, jobs wait in their queues until a real handler exists.
+
+An answer that leaves it unknown whether the provider took the message (a timeout after
+the request was sent) is `retry` with `ambiguous: true`: the worker counts it in
+`ambiguous_attempts`, and the Unitel handler resends at most once, with the same SerialNo,
+before leaving the delivery `queued` with `AWAITING_DELIVERY_REPORT`. When the attempts run
+out on such an answer, the delivery is not marked `failed`, for the same reason.
+
+To check the Unitel credentials, IP allowlist and a Sender ID from staging, send one real
+SMS with `npm run sms:test -- --staging +2399912345 [--sender GOV.ST]`
+([scripts/send-test-sms.ts](scripts/send-test-sms.ts)). It is billed, and it bypasses the
+API and the queue.
 
 **Errors** are RFC 9457 `application/problem+json`, with titles and details in pt-PT:
 

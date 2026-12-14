@@ -1,7 +1,7 @@
 /**
- * How the simulator behaves: answer normally, fail, or time out, and what delivery
- * report to give afterwards. Set at start-up from SIM_* environment variables and
- * changed at run time through the admin endpoints (see app.ts).
+ * How the simulator behaves: accept, refuse with a ResponseCode, answer with an HTTP error,
+ * or time out. Set at start-up from SIM_* environment variables and changed at run time
+ * through the admin endpoints (see app.ts).
  *
  * This is about the simulator, not about Unitel: it is not part of contract.ts.
  */
@@ -10,21 +10,31 @@ import { z } from 'zod';
 const milliseconds = z.number().int().min(0).max(600_000);
 
 export const behaviourSchema = z.strictObject({
-  /** ok: accept the SMS. error: answer with errorStatus. timeout: never answer. */
-  sendMode: z.enum(['ok', 'error', 'timeout']),
+  /**
+   * ok: check the account and IP (below), then accept.
+   * code: answer HTTP 200 with responseCode (a refusal, or any undocumented code).
+   * error: answer with errorStatus.
+   * timeout: never answer.
+   */
+  sendMode: z.enum(['ok', 'code', 'error', 'timeout']),
+  /** ResponseCode returned in code mode. */
+  responseCode: z.number().int(),
   /** HTTP status returned in error mode. */
   errorStatus: z.number().int().min(400).max(599),
   /** Timeout mode: how long the request hangs before the connection is dropped. */
   timeoutMs: milliseconds,
   /**
-   * Timeout mode: whether the message was accepted anyway, as if the provider sent it
-   * and only the answer was lost. Use it to test that a retry never sends twice.
+   * Timeout mode: whether the message was accepted anyway, as if Unitel sent it and only
+   * the answer was lost. Use it to test that a retry does not send blindly.
    */
   acceptOnTimeout: z.boolean(),
-  /** Delivery report for accepted messages; none: the status stays accepted. */
-  outcome: z.enum(['delivered', 'failed', 'none']),
-  /** How long after acceptance the delivery report arrives. */
-  deliveryDelayMs: milliseconds,
+  /**
+   * ok mode: the accounts, ClientID -> TokenID. A token that does not match its ClientID
+   * is refused with -2. Null: any account is accepted.
+   */
+  accounts: z.record(z.string(), z.string()).nullable(),
+  /** ok mode: RemoteIP values allowed; any other is refused with -100. Null: any. */
+  allowedIps: z.array(z.string()).nullable(),
 });
 export type Behaviour = z.infer<typeof behaviourSchema>;
 
@@ -33,23 +43,54 @@ export const behaviourPatchSchema = behaviourSchema.partial();
 
 export const DEFAULT_BEHAVIOUR: Behaviour = {
   sendMode: 'ok',
+  responseCode: -2,
   errorStatus: 503,
   timeoutMs: 30_000,
   acceptOnTimeout: false,
-  outcome: 'delivered',
-  deliveryDelayMs: 2_000,
+  accounts: null,
+  allowedIps: null,
 };
+
+/** clientId:token,clientId:token */
+const accountsFromEnv = z.string().transform((value, ctx) => {
+  const accounts: Record<string, string> = {};
+  for (const entry of value.split(',').map((item) => item.trim())) {
+    if (entry === '') continue;
+    const [clientId, token, ...rest] = entry.split(':');
+    if (
+      clientId === undefined ||
+      clientId === '' ||
+      token === undefined ||
+      token === '' ||
+      rest.length > 0
+    ) {
+      ctx.addIssue({ code: 'custom', message: 'must be clientId:token pairs, comma-separated' });
+      return z.NEVER;
+    }
+    accounts[clientId] = token;
+  }
+  return accounts;
+});
 
 const envSchema = z.object({
   SIM_SEND_MODE: behaviourSchema.shape.sendMode.default(DEFAULT_BEHAVIOUR.sendMode),
+  SIM_RESPONSE_CODE: z.coerce
+    .number()
+    .pipe(behaviourSchema.shape.responseCode)
+    .default(DEFAULT_BEHAVIOUR.responseCode),
   SIM_ERROR_STATUS: z.coerce.number().pipe(behaviourSchema.shape.errorStatus).default(503),
   SIM_TIMEOUT_MS: z.coerce.number().pipe(milliseconds).default(DEFAULT_BEHAVIOUR.timeoutMs),
   SIM_ACCEPT_ON_TIMEOUT: z.stringbool().default(DEFAULT_BEHAVIOUR.acceptOnTimeout),
-  SIM_DELIVERY_OUTCOME: behaviourSchema.shape.outcome.default(DEFAULT_BEHAVIOUR.outcome),
-  SIM_DELIVERY_DELAY_MS: z.coerce
-    .number()
-    .pipe(milliseconds)
-    .default(DEFAULT_BEHAVIOUR.deliveryDelayMs),
+  SIM_ACCOUNTS: accountsFromEnv.optional(),
+  SIM_ALLOWED_IPS: z
+    .string()
+    .transform((value) =>
+      value
+        .split(',')
+        .map((item) => item.trim())
+        .filter((item) => item !== ''),
+    )
+    .optional(),
 });
 
 /** Reads SIM_* variables; empty values count as unset. Throws a readable error. */
@@ -67,10 +108,11 @@ export function behaviourFromEnv(raw: Record<string, string | undefined>): Behav
   const env = result.data;
   return {
     sendMode: env.SIM_SEND_MODE,
+    responseCode: env.SIM_RESPONSE_CODE,
     errorStatus: env.SIM_ERROR_STATUS,
     timeoutMs: env.SIM_TIMEOUT_MS,
     acceptOnTimeout: env.SIM_ACCEPT_ON_TIMEOUT,
-    outcome: env.SIM_DELIVERY_OUTCOME,
-    deliveryDelayMs: env.SIM_DELIVERY_DELAY_MS,
+    accounts: env.SIM_ACCOUNTS ?? null,
+    allowedIps: env.SIM_ALLOWED_IPS ?? null,
   };
 }

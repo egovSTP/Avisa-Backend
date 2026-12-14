@@ -320,7 +320,11 @@ model Delivery {
   emailSender       EmailSender?   @relation(fields: [emailSenderId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   /// The provider's message reference (or the one Avisa gave it), reused on retries.
   providerReference String?        @map("provider_reference")
+  /// A number Avisa gives the provider for this delivery (Unitel's SerialNo): unique, the same on every attempt.
+  providerSerial    BigInt         @unique @default(autoincrement()) @map("provider_serial")
   attempts          Int            @default(0)
+  /// Attempts whose outcome was unknown (timeout after the request was sent): the provider may have the message.
+  ambiguousAttempts Int            @default(0) @map("ambiguous_attempts") @db.SmallInt
   /// When a queued delivery is due, or a sent one stops waiting for its report.
   nextAttemptAt     DateTime?      @map("next_attempt_at") @db.Timestamptz(6)
   /// Error code and short reason from the last attempt. Never the message body or recipient.

@@ -18,7 +18,15 @@ try {
 const port = Number(process.env.SIM_PORT ?? 4010);
 const server = createSimApp({ behaviour }).listen(port, () => {
   process.stdout.write(
-    `${JSON.stringify({ time: new Date().toISOString(), event: 'started', port, behaviour })}\n`,
+    `${JSON.stringify({
+      time: new Date().toISOString(),
+      event: 'started',
+      port,
+      sendMode: behaviour.sendMode,
+      // Client ids only: never the tokens.
+      accounts: behaviour.accounts === null ? null : Object.keys(behaviour.accounts),
+      allowedIps: behaviour.allowedIps,
+    })}\n`,
   );
 });
 
