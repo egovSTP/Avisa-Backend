@@ -1,5 +1,6 @@
 export { apiKeyAuth, type ApiKeyAuthOptions } from './api-key-auth.js';
-export { autenticaAuth, type AutenticaAuthOptions } from './autentica-auth.js';
+export { readUserAccessToken, type UserClaims } from './autentica-auth.js';
+export { sessionAuth, type SessionAuthOptions } from './session-auth.js';
 export {
   createAuthenticators,
   refuseAllAuthenticators,
@@ -14,6 +15,7 @@ export {
   type AutenticaAuthConfig,
   type PdiSourceConfig,
   type RoleConfig,
+  type SessionLoginConfig,
 } from './config.js';
 export { requireAdmin, requireInstitutionManager, requireSystem, requireUser } from './guards.js';
 export {

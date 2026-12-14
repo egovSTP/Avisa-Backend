@@ -5,16 +5,17 @@
  *
  * - pdi:      the exposed API (/notifications): State systems through the PDI, with
  *             their Avisa API key.
- * - frontend: Avisa-Frontend (/admin, /me), directly, with the user's Autentica token.
+ * - frontend: Avisa-Frontend (/admin, /me), directly, with the session cookie Avisa set
+ *             when the person signed in through Autentica (ADR 0006).
  */
 import type { RequestHandler } from 'express';
 import { UnauthorizedError } from '../http/errors.js';
 import type { Logger } from '../logging/logger.js';
 import type { ApiKeyLookup } from '../modules/api-keys/repository.js';
+import type { SessionRepository } from '../modules/auth/repository.js';
 import { apiKeyAuth } from './api-key-auth.js';
-import { autenticaAuth } from './autentica-auth.js';
 import type { AuthConfig } from './config.js';
-import { remoteKeySet } from './verify.js';
+import { loginNotConfigured, sessionAuth } from './session-auth.js';
 
 export type Access = 'pdi' | 'frontend';
 
@@ -23,19 +24,20 @@ export type Authenticators = Readonly<Record<Access, RequestHandler>>;
 export interface AuthenticatorDeps {
   config: AuthConfig;
   apiKeys: ApiKeyLookup;
+  /** Needed when config.login is set; without either, the frontend access answers 503. */
+  sessions?: SessionRepository;
   logger: Logger;
 }
 
-/** Production wiring: API keys from PostgreSQL, Autentica's JWKS fetched and cached. */
+/** Production wiring: API keys and sessions from PostgreSQL. */
 export function createAuthenticators(deps: AuthenticatorDeps): Authenticators {
-  const { config, apiKeys, logger } = deps;
+  const { config, apiKeys, sessions, logger } = deps;
   return {
     pdi: apiKeyAuth({ config: config.apiKey, keys: apiKeys, logger }),
-    frontend: autenticaAuth({
-      config: config.autentica,
-      keys: remoteKeySet(config.autenticaJwksUrl),
-      logger,
-    }),
+    frontend:
+      config.login === undefined || sessions === undefined
+        ? loginNotConfigured()
+        : sessionAuth({ sessions, frontendOrigin: config.login.frontendOrigin, logger }),
   };
 }
 

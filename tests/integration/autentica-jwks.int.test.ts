@@ -1,60 +1,24 @@
 /**
- * The Autentica path with the production wiring (createAuthenticators): the realm's
- * JWKS served over HTTP by a local server. Fetching, caching and failure. Needs no
- * Docker: API keys are in memory here (tests/support/auth.ts).
+ * Reading the login's access token with the production key set (remoteKeySet): the
+ * realm's JWKS served over HTTP by a local server. Fetching, caching and failure. Needs
+ * no Docker.
  */
-import request from 'supertest';
-import { createApp, type Feature } from '../../src/app.js';
-import { createAuthenticators } from '../../src/auth/authenticators.js';
+import { readUserAccessToken } from '../../src/auth/autentica-auth.js';
+import { remoteKeySet } from '../../src/auth/verify.js';
+import { TokenRejected } from '../../src/auth/verify.js';
+import { ServiceUnavailableError } from '../../src/http/errors.js';
 import {
   autenticaUserClaims,
   createSigner,
-  fakeApiKeyLookup,
   mintToken,
-  testApiKeyConfig,
   testAutenticaConfig,
-  TEST_ROLES,
   type TestSigner,
 } from '../support/auth.js';
 import { startJwksServer, type JwksServer } from '../support/jwks-server.js';
 import { captureLogs } from './support/logs.js';
 
-const echo: Feature = {
-  basePath: '/echo',
-  access: 'frontend',
-  register(router) {
-    router.get('/', (req, res) => {
-      res.json(req.principal);
-    });
-  },
-};
-
 let autentica: TestSigner;
 let jwks: JwksServer;
-
-function buildApp() {
-  const { logger } = captureLogs();
-  return createApp({
-    nodeEnv: 'test',
-    logger,
-    readiness: [],
-    authenticators: createAuthenticators({
-      config: {
-        apiKey: testApiKeyConfig(),
-        autentica: testAutenticaConfig(),
-        autenticaJwksUrl: jwks.url,
-        roles: TEST_ROLES,
-      },
-      apiKeys: fakeApiKeyLookup(),
-      logger,
-    }),
-    features: [echo],
-  });
-}
-
-function bearer(token: string): string {
-  return `Bearer ${token}`;
-}
 
 beforeEach(async () => {
   autentica = await createSigner('autentica-1');
@@ -65,39 +29,38 @@ afterEach(async () => {
   await jwks.close().catch(() => undefined);
 });
 
+function reader() {
+  const keys = remoteKeySet(jwks.url);
+  const { logger } = captureLogs();
+  return (token: string) =>
+    readUserAccessToken(token, { config: testAutenticaConfig(), keys, logger });
+}
+
 describe('Autentica remote JWKS', () => {
   it('fetches the key set once and reuses it', async () => {
-    const app = buildApp();
+    const read = reader();
     for (let i = 0; i < 3; i += 1) {
       const token = await mintToken(autenticaUserClaims(), { signer: autentica });
-      const res = await request(app).get('/echo').set('Authorization', bearer(token));
-      expect(res.status).toBe(200);
-      expect(res.body).toMatchObject({ kind: 'user', userId: autenticaUserClaims().sub });
+      await expect(read(token)).resolves.toMatchObject({ userId: autenticaUserClaims().sub });
     }
     expect(jwks.hits).toBe(1);
   });
 
   it('refuses a token whose kid the key set does not have, without hammering the server', async () => {
-    const app = buildApp();
+    const read = reader();
     const stranger = await createSigner('unknown-kid');
     for (let i = 0; i < 3; i += 1) {
       const token = await mintToken(autenticaUserClaims(), { signer: stranger });
-      expect((await request(app).get('/echo').set('Authorization', bearer(token))).status).toBe(
-        401,
-      );
+      await expect(read(token)).rejects.toBeInstanceOf(TokenRejected);
     }
     // First fetch, then the cooldown stops a refetch per forged kid.
     expect(jwks.hits).toBe(1);
   });
 
-  it('answers 503 when the JWKS endpoint is down', async () => {
-    const app = buildApp();
+  it('is a 503 when the JWKS endpoint is down', async () => {
+    const read = reader();
     await jwks.close();
     const token = await mintToken(autenticaUserClaims(), { signer: autentica });
-
-    const res = await request(app).get('/echo').set('Authorization', bearer(token));
-
-    expect(res.status).toBe(503);
-    expect(res.headers['content-type']).toMatch(/^application\/problem\+json/);
+    await expect(read(token)).rejects.toBeInstanceOf(ServiceUnavailableError);
   });
 });

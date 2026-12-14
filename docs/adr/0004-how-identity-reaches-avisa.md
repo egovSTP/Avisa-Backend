@@ -1,6 +1,6 @@
 # 0004. How identity reaches Avisa
 
-- Status: accepted
+- Status: accepted; the `frontend` credential is superseded by [0006](0006-avisa-frontend-login-bff.md)
 - Date: 2026-12-11
 - Amends: [0003](0003-access-only-through-the-pdi.md)
 

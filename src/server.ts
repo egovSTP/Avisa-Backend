@@ -7,11 +7,14 @@
  * SHUTDOWN_TIMEOUT_MS, the remaining connections are cut and the process exits 1.
  */
 import { createApp } from './app.js';
-import { authConfigFromEnv, createAuthenticators } from './auth/index.js';
+import { authConfigFromEnv, createAuthenticators, remoteKeySet } from './auth/index.js';
+import { createOidcClient } from './auth/oidc.js';
 import { apiDocsEnabled, loadEnvOrExit } from './config/env.js';
 import { createPool, databaseCheck } from './db/pool.js';
 import { createFeatures } from './features.js';
 import { pgApiKeyRepository } from './modules/api-keys/repository.js';
+import { pgSessionRepository } from './modules/auth/repository.js';
+import { authService, type AuthService } from './modules/auth/service.js';
 import { deliveryMetrics } from './modules/deliveries/metrics.js';
 import { pgNotificationRepository } from './modules/notifications/repository.js';
 import { notificationService } from './modules/notifications/service.js';
@@ -24,6 +27,8 @@ import { pgBossDeliveryQueue } from './queue/delivery-queue.js';
 
 /** Below the usual 30 s grace period of container platforms. */
 const SHUTDOWN_TIMEOUT_MS = 25_000;
+/** How often expired sessions and logout-token entries are deleted. */
+const SESSION_PURGE_INTERVAL_MS = 15 * 60_000;
 
 const env = loadEnvOrExit();
 const logger = createLogger({ level: env.LOG_LEVEL, service: 'avisa-api' });
@@ -44,9 +49,43 @@ if (
   // ADR 0004: without them, a leaked API key works without going through the PDI.
   logger.warn('PDI source checks are off: set PDI_ALLOWED_IPS or PDI_GATEWAY_SECRET');
 }
+// The Avisa-Frontend login (ADR 0006). Without its configuration, /auth and the
+// frontend access answer 503; the exposed API works the same.
+const login = authConfig.login;
+const sessions = pgSessionRepository(pool, {
+  idleMinutes: login?.idleMinutes ?? 30,
+  absoluteMinutes: login?.absoluteMinutes ?? 600,
+});
+let auth: AuthService | undefined;
+if (login === undefined) {
+  logger.warn(
+    'Avisa-Frontend login is off: set FRONTEND_URL, AUTENTICA_CLIENT_SECRET, SESSION_SECRET',
+  );
+} else {
+  auth = authService({
+    oidc: createOidcClient(
+      {
+        issuer: authConfig.autentica.issuer,
+        clientId: authConfig.autentica.clientId,
+        clientSecret: login.clientSecret,
+        redirectUri: login.redirectUri,
+        scope: login.scope,
+        allowInsecureRequests: login.allowInsecureRequests,
+      },
+      logger,
+    ),
+    sessions,
+    login,
+    autentica: authConfig.autentica,
+    roles: authConfig.roles,
+    keys: remoteKeySet(authConfig.autenticaJwksUrl),
+    logger,
+  });
+}
 const authenticators = createAuthenticators({
   config: authConfig,
   apiKeys: pgApiKeyRepository(pool),
+  sessions,
   logger,
 });
 
@@ -75,8 +114,26 @@ const app = createApp({
   isShuttingDown: () => shuttingDown,
   authenticators,
   features,
+  auth: {
+    ...(auth === undefined ? {} : { service: auth }),
+    ...(login === undefined ? {} : { login }),
+  },
   apiDocs: apiDocsEnabled(env),
 });
+
+// Expired sessions are refused on every lookup; this only keeps the table small.
+const sessionPurge = setInterval(() => {
+  if (login === undefined) return;
+  sessions.purgeExpired().then(
+    (count) => {
+      if (count > 0) logger.info('expired sessions deleted', { count });
+    },
+    (error: unknown) => {
+      logger.warn('session purge failed', { error });
+    },
+  );
+}, SESSION_PURGE_INTERVAL_MS);
+sessionPurge.unref();
 
 const server = app.listen(env.PORT, (error?: Error) => {
   if (error !== undefined) {
@@ -115,6 +172,7 @@ async function shutdown(reason: string): Promise<void> {
 
   try {
     // Stops accepting connections, closes idle keep-alive ones, waits for the rest.
+    clearInterval(sessionPurge);
     await new Promise<void>((resolve) => {
       server.close(() => {
         resolve();

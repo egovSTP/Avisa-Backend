@@ -219,6 +219,8 @@ erDiagram
 | `webhook_attempts`       | Append-only: one row per HTTP call of a webhook, with its response status or error code. Never the response body.                                                                                      |
 | `usage_daily`            | E-mails accepted per system and institution per day (UTC), for limits and billing.                                                                                                                     |
 | `sms_usage_daily`        | SMS (messages and parts) accepted by Unitel per day (UTC), system, institution and Sender ID (one Unitel account each), counted in the transaction that moves the delivery to `sent`.                  |
+| `user_sessions`          | A person's Avisa-Frontend session (ADR 0006): SHA-256 of the cookie, identity and roles read at login, Keycloak `sid`, the ID token (logout hint only). No access or refresh token.                    |
+| `seen_logout_tokens`     | The `jti` of each accepted back-channel logout token, until it expires, so a replay is refused (ADR 0006).                                                                                             |
 
 ## Rules the database enforces
 
@@ -257,17 +259,19 @@ Migrations run as `avisa_migrator`, which owns every table. The API and the work
 `avisa_app` full data access to new tables. Each migration then narrows that to what each
 table needs:
 
-| Table                                                                  | `avisa_app` may        |
-| ---------------------------------------------------------------------- | ---------------------- |
-| `institutions`, `systems`, `sms_senders`, `email_senders`, `templates` | SELECT, INSERT, UPDATE |
-| `system_api_keys`, `system_webhook_secrets`                            | SELECT, INSERT, UPDATE |
-| `system_sms_senders`                                                   | SELECT, INSERT, DELETE |
-| `settings`                                                             | SELECT, UPDATE         |
-| `template_versions`, `notifications`, `delivery_events`                | SELECT, INSERT         |
-| `webhook_attempts`                                                     | SELECT, INSERT         |
-| `notification_contents`                                                | SELECT, INSERT, DELETE |
-| `deliveries`, `webhook_dispatches`, `usage_daily`, `sms_usage_daily`   | SELECT, INSERT, UPDATE |
-| `_prisma_migrations`                                                   | nothing                |
+| Table                                                                  | `avisa_app` may                |
+| ---------------------------------------------------------------------- | ------------------------------ |
+| `institutions`, `systems`, `sms_senders`, `email_senders`, `templates` | SELECT, INSERT, UPDATE         |
+| `system_api_keys`, `system_webhook_secrets`                            | SELECT, INSERT, UPDATE         |
+| `system_sms_senders`                                                   | SELECT, INSERT, DELETE         |
+| `settings`                                                             | SELECT, UPDATE                 |
+| `template_versions`, `notifications`, `delivery_events`                | SELECT, INSERT                 |
+| `webhook_attempts`                                                     | SELECT, INSERT                 |
+| `notification_contents`                                                | SELECT, INSERT, DELETE         |
+| `user_sessions`                                                        | SELECT, INSERT, UPDATE, DELETE |
+| `seen_logout_tokens`                                                   | SELECT, INSERT, DELETE         |
+| `deliveries`, `webhook_dispatches`, `usage_daily`, `sms_usage_daily`   | SELECT, INSERT, UPDATE         |
+| `_prisma_migrations`                                                   | nothing                        |
 
 The `pgboss` schema (the job queue, ADR 0002) is installed by a migration as well, from
 pg-boss's own SQL (`npm run pgboss:sql`). `avisa_app` has USAGE on it, data privileges on its
@@ -294,6 +298,9 @@ exactly.
   key or environment variable). Webhook secrets are stored encrypted with
   `WEBHOOK_SECRETS_KEY`, which lives outside the database (ADR 0005).
 - Webhooks carry ids, statuses and error codes only: no content and no recipient.
+- `user_sessions` holds a signed-in person's name, e-mail and roles for as long as the
+  session lives: it is deleted at logout, on back-channel logout, or after the idle or
+  absolute timeout (the API purges expired rows every 15 minutes).
 
 ## Indexes for the known lookups
 

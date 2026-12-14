@@ -6,6 +6,8 @@
  *   helmet, request id, request log      every request
  *   GET /health/*, GET /openapi.json     public: outside authentication
  *   GET /docs                            public, when apiDocs is on: Swagger UI for /openapi.json
+ *   /auth/*                              the Avisa-Frontend login (ADR 0006): these routes
+ *                                        create, read and end the session themselves
  *   each feature, at its basePath        authenticator for its access (ADR 0004), then
  *                                        express.json, then its routes
  *   404, error handler                   problem+json for everything that goes wrong
@@ -27,6 +29,7 @@ import type { Logger } from './logging/logger.js';
 import { errorHandler, notFound } from './middleware/error-handler.js';
 import { requestId } from './middleware/request-id.js';
 import { requestLogger } from './middleware/request-logger.js';
+import { authRouter, type AuthRouterDeps } from './modules/auth/routes.js';
 import { healthRouter } from './modules/health/routes.js';
 import type { ReadinessCheck } from './modules/health/service.js';
 
@@ -54,6 +57,8 @@ export interface AppDeps {
   /** One authenticator per access; createAuthenticators() in production. */
   authenticators: Authenticators;
   features?: readonly Feature[];
+  /** The /auth routes; without a service they answer 503. */
+  auth?: Omit<AuthRouterDeps, 'logger'>;
   /** Serve Swagger UI at /docs (apiDocsEnabled(env) in the server). Default: off. */
   apiDocs?: boolean;
 }
@@ -84,6 +89,8 @@ export function createApp(deps: AppDeps): express.Express {
       openapi,
     ),
   );
+
+  app.use('/auth', authRouter({ ...deps.auth, logger: deps.logger }, openapi));
 
   const api = Router();
   for (const feature of deps.features ?? []) {

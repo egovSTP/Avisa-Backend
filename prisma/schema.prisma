@@ -505,3 +505,38 @@ model Setting {
   @@index([defaultEmailSenderId])
   @@map("settings")
 }
+
+/// A person's session in Avisa-Frontend (T5.1, ADR 0006). Avisa is the OIDC client; the
+/// browser holds only an opaque cookie, whose SHA-256 is the id. Identity as read from
+/// the tokens at login, the Keycloak sid (back-channel logout) and the ID token (only as
+/// id_token_hint for logout). No access or refresh token. Ends on logout, on back-channel
+/// logout, or after the idle or absolute timeout.
+/// CHECK (hand-written): id is 64 lower-case hex; sub and id_token not blank;
+/// last_seen_at >= created_at.
+model UserSession {
+  id              String   @id
+  sub             String
+  name            String?
+  email           String?
+  roles           String[] @default([])
+  institutionId   String?  @map("institution_id")
+  institutionName String?  @map("institution_name")
+  sid             String?
+  idToken         String   @map("id_token")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  lastSeenAt      DateTime @default(now()) @map("last_seen_at") @db.Timestamptz(6)
+
+  @@index([sid])
+  @@index([sub])
+  @@index([lastSeenAt])
+  @@map("user_sessions")
+}
+
+/// jti of each accepted back-channel logout token, until it expires: a replay is refused.
+model SeenLogoutToken {
+  key       String   @id
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(6)
+
+  @@index([expiresAt])
+  @@map("seen_logout_tokens")
+}
