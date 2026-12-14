@@ -17,14 +17,26 @@
  * report success, so they are refused in production: there, a channel without a real
  * handler is not worked, and its jobs wait in the queue.
  *
+ * E-mail is sent at most EMAIL_RATE_LIMIT_PER_HOUR × EMAIL_RATE_SAFETY_MARGIN per hour,
+ * summed over every worker instance (T3.2, ADR 0006): the deliver-email queue has no
+ * pg-boss work() worker but its own fetch loops (src/queue/email-worker.ts), which take a
+ * job only when the rate gate (src/channels/email/rate-gate.ts) grants a send slot. Every
+ * 5 minutes a check warns (alert email-backlog) if the e-mails waiting have stayed above
+ * the hourly budget for a full hour.
+ *
  * Health: /health/live and /health/ready on WORKER_HEALTH_PORT (database, queue, and the
  * SMTP login when e-mail is real). The SMTP login is also checked once at start; a failure
- * is logged as an alert and makes the worker not ready, but does not stop SMS.
+ * is logged as an alert and makes the worker not ready, but does not stop SMS. With e-mail
+ * worked, /metrics/email-rate reports the hourly rate.
  *
- * On SIGTERM (or SIGINT): pg-boss stops taking jobs and waits for those running, then the
- * database pool closes and the process exits 0.
+ * On SIGTERM (or SIGINT): the e-mail loops stop taking jobs and wait for those running,
+ * then pg-boss does the same for its workers, then the database pool closes and the
+ * process exits 0. The e-mail loops go first: settling their jobs needs pg-boss and the pool.
  */
+import { startEmailBacklogCheck, type EmailBacklogCheck } from './channels/email/backlog-check.js';
 import { smtpCheck } from './channels/email/health.js';
+import { emailRateBudget } from './channels/email/rate-budget.js';
+import { emailRateGate, type EmailRateGate } from './channels/email/rate-gate.js';
 import { smtpEmailHandler } from './channels/email/smtp-handler.js';
 import { smtpTransports, type SmtpTransports } from './channels/email/transports.js';
 import { fakeChannelHandlers } from './channels/fake.js';
@@ -51,6 +63,7 @@ import { httpWebhookSender } from './modules/webhooks/sender.js';
 import { createQueueRuntime, queueCheck } from './queue/boss.js';
 import type { DeliveryChannel } from './queue/delivery-queue.js';
 import { startDeliveryWorkers, type DeliveryWorkerConfig } from './queue/delivery-workers.js';
+import { startEmailWorker, type EmailWorker } from './queue/email-worker.js';
 import { pgBossWebhookQueue } from './queue/webhook-queue.js';
 import { startWebhookWorkers } from './queue/webhook-workers.js';
 
@@ -77,6 +90,8 @@ function workerConfig(e: Env, channels: readonly DeliveryChannel[]): DeliveryWor
     retryDelaySeconds: e.DELIVERY_RETRY_DELAY_SECONDS,
     retryDelayMaxSeconds: e.DELIVERY_RETRY_DELAY_MAX_SECONDS,
     jobExpireSeconds: e.DELIVERY_JOB_EXPIRE_SECONDS,
+    // E-mail jobs are taken only through the hourly rate gate, by the e-mail fetch loops.
+    fetchLoopChannels: ['email'],
   };
 }
 
@@ -150,12 +165,30 @@ if (production) {
   });
 }
 const channels = Object.keys(handlers) as DeliveryChannel[];
+const emailWorked = channels.includes('email');
+// Validated with the environment: the configuration leaves room for one e-mail at least.
+const emailBudget = emailRateBudget({
+  limitPerHour: env.EMAIL_RATE_LIMIT_PER_HOUR,
+  safetyMargin: env.EMAIL_RATE_SAFETY_MARGIN,
+  priorityReserve: env.EMAIL_RATE_PRIORITY_RESERVE,
+});
+if (emailWorked) {
+  logger.info('hourly e-mail rate', {
+    limitPerHour: env.EMAIL_RATE_LIMIT_PER_HOUR,
+    effective: emailBudget.effective,
+    normalCap: emailBudget.normalCap,
+    cooldownMinutes: env.EMAIL_RATE_COOLDOWN_MINUTES,
+  });
+}
 
 // Every job holds one connection for its run (the delivery's row lock), plus a few spare.
+// Each e-mail loop also takes one for its reservations (and for a throttled job's
+// reschedule) while other loops' jobs run: the e-mail concurrency is counted twice.
 const config = workerConfig(env, channels);
 const webhooksEnabled = env.WEBHOOK_SECRETS_KEY !== undefined;
 const connections =
   Object.values(config.channels).reduce((sum, c) => sum + c.concurrency, 0) +
+  (emailWorked ? env.DELIVERY_EMAIL_CONCURRENCY : 0) +
   (webhooksEnabled ? env.WEBHOOK_CONCURRENCY : 0) +
   2;
 const pool = createPool({
@@ -214,11 +247,24 @@ if (smtpReadiness !== undefined) {
     },
   );
 }
+/** Set once pg-boss has started and the e-mail loops run. */
+let emailGate: EmailRateGate | undefined;
+let emailWorker: EmailWorker | undefined;
+let emailBacklog: EmailBacklogCheck | undefined;
+
 const health = workerHealthServer({
   logger,
   readiness,
   isShuttingDown: () => shuttingDown,
   timeoutMs: WORKER_CHECK_TIMEOUT_MS,
+  ...(emailWorked
+    ? {
+        emailRate: () =>
+          emailGate === undefined
+            ? Promise.reject(new Error('the e-mail rate gate has not started yet'))
+            : emailGate.status(),
+      }
+    : {}),
 });
 health.on('error', (error) => {
   logger.error('cannot serve the worker health endpoints', { port: env.WORKER_HEALTH_PORT, error });
@@ -269,9 +315,28 @@ queue
         logger,
       );
     }
+    if (emailWorked && !shuttingDown) {
+      const gate = emailRateGate({ pool, boss, budget: emailBudget });
+      emailGate = gate;
+      emailWorker = startEmailWorker({
+        boss,
+        pool,
+        gate,
+        processor,
+        config: {
+          concurrency: env.DELIVERY_EMAIL_CONCURRENCY,
+          jobExpireSeconds: env.DELIVERY_JOB_EXPIRE_SECONDS,
+          cooldownMinutes: env.EMAIL_RATE_COOLDOWN_MINUTES,
+        },
+        logger,
+      });
+      emailBacklog = startEmailBacklogCheck({ status: () => gate.status(), logger });
+    }
     return started;
   })
   .then((started) => {
+    if (shuttingDown) return;
+    // Logged once every worker, the e-mail loops included, has been started.
     logger.info('workers ready', { channels: started, webhooks: webhooks !== undefined });
   })
   .catch((error: unknown) => {
@@ -300,6 +365,9 @@ async function shutdown(reason: string, code = 0): Promise<void> {
   }, SHUTDOWN_TIMEOUT_MS + 2_000);
   deadline.unref();
   try {
+    emailBacklog?.stop();
+    // Before pg-boss and the pool: the e-mail loops settle their jobs with both.
+    await emailWorker?.stop();
     await queue.stop();
     health.close();
     unitelClient?.close();

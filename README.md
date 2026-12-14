@@ -9,8 +9,8 @@ Rules and conventions for anyone working here (people and Claude Code) are in
 
 > Status: scaffold (T0.1), local infrastructure (T0.2), the Express skeleton (T0.3),
 > the data model (T1.1), authentication (T1.2), sending a notification (T1.3), the
-> delivery pipeline with fake channel handlers (T1.4), message templates (T1.5) and
-> status webhooks (T1.6).
+> delivery pipeline with fake channel handlers (T1.4), message templates (T1.5),
+> status webhooks (T1.6) and the hourly e-mail rate limit (T3.2).
 
 ## Prerequisites
 
@@ -359,22 +359,74 @@ has no default sender at all.
 A refused login is retried rather than failed because it is Avisa's configuration, not
 the message: every e-mail would fail the same way until someone fixes it.
 
-**High-priority templates (T3.2).** Until the admin API (T4.1) can set it, flag a template
-with SQL:
+**Hourly e-mail rate (T3.2, [ADR 0006](docs/adr/0006-email-rate-limit.md)).** SiteGround,
+INIC's mail hosting, caps outgoing e-mail per hosted site and per hour (400 or 800, every
+recipient counted) and refuses mail above it. Avisa stays below that cap, summed over every
+worker instance:
+
+| Variable                      | Default | Meaning                                                               |
+| ----------------------------- | ------- | --------------------------------------------------------------------- |
+| `EMAIL_RATE_LIMIT_PER_HOUR`   | 400     | The provider's cap per hour (a whole number, 1 to 100000)             |
+| `EMAIL_RATE_SAFETY_MARGIN`    | 0.8     | Share of the cap Avisa uses, above 0 and at most 1                    |
+| `EMAIL_RATE_PRIORITY_RESERVE` | 0.2     | Share of that kept for high-priority e-mail, from 0 up to but below 1 |
+| `EMAIL_RATE_COOLDOWN_MINUTES` | 15      | Pause after the provider refuses for its cap (1 to 1440)              |
+
+Avisa sends at most `effective = floor(limit × margin)` e-mails in any 60 minutes (320 with
+the defaults), and normal e-mail stops at `normalCap = floor(effective × (1 − reserve))`
+(256): the rest is kept for high-priority e-mail. The worker checks the configuration at
+start and refuses one that leaves no room for an e-mail.
+
+- The e-mail queue has no pg-boss `work()` worker: `DELIVERY_EMAIL_CONCURRENCY` fetch loops
+  ([src/queue/email-worker.ts](src/queue/email-worker.ts)) each reserve a send slot and
+  fetch one job in the same transaction, under an advisory lock, in a sliding window of the
+  last hour (`email_send_slots`, [src/channels/email/rate-gate.ts](src/channels/email/rate-gate.ts)).
+  With no slot free, no job is fetched: the e-mail stays `queued`, its job waits in the
+  queue, and no attempt is counted. It goes out once a slot frees.
+- A run that never reaches the provider (the delivery is no longer queued, busy, or purged)
+  gives its slot back.
+- If the provider still refuses for its cap (`SMTP_RATE_LIMITED`), the delivery stays
+  `queued` with no attempt, every instance pauses for `EMAIL_RATE_COOLDOWN_MINUTES`
+  (`email_rate_buckets`), the job is replaced by one that starts when the pause ends, and an
+  `alert: 'smtp-rate-limit'` is logged: the configured limit is wrong.
+- Every 5 minutes the worker checks the e-mails waiting; if they have stayed above
+  `effective` for a full hour it logs `alert: 'email-backlog'`: the hourly cap is too small
+  for the load.
+
+**High-priority templates.** Until the admin API (T4.1) can set it, flag a template with SQL:
 
 ```sql
 UPDATE templates SET high_priority = true WHERE system_id = '<system id>' AND key = '<template key>';
 ```
 
 Only the e-mail job of a notification made from such a template jumps the queue (pg-boss
-priority 10); its SMS and in-app jobs, and free-text notifications, keep priority 0.
+priority 10) and may use the reserved share; its SMS and in-app jobs, and free-text
+notifications, keep priority 0. Flag access codes and password resets, not newsletters.
+
+`GET /metrics/email-rate` on the worker's health port answers the rate as JSON, the same on
+every instance (it reads the database); 404 when the worker does not work e-mail:
+
+```json
+{
+  "used": 120,
+  "effective": 320,
+  "normalCap": 256,
+  "secondsToNextSlot": 0,
+  "coolingDownUntil": null,
+  "waiting": 4
+}
+```
+
+`used` counts the slots of the last hour; `secondsToNextSlot` is 0 while one is free;
+`coolingDownUntil` is set during a pause; `waiting` is pg-boss's count of ready e-mail jobs
+(refreshed about once a minute).
 
 **Worker health.** The worker serves `/health/live` and `/health/ready` on
 `WORKER_HEALTH_PORT` (default 4001): database, queue and, with SMTP, the login (connect,
 STARTTLS, log in; a result is reused for 60 s, a failure for 15 s). The login is also
 checked once at start. An SMTP problem makes the worker not ready and raises an alert; the
 API stays ready and e-mails wait in their queue. Probe 4000 for the API and 4001 for the
-worker.
+worker. The same port serves `GET /metrics/email-rate` (above). On SIGTERM the worker stops
+its e-mail loops first and waits for their jobs, then pg-boss, then the pool.
 
 An answer that leaves it unknown whether the provider took the message (a timeout after
 the request was sent) is `retry` with `ambiguous: true`: the worker counts it in

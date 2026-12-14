@@ -6,12 +6,19 @@
  *                      works (when e-mail goes through SMTP). 503 problem+json otherwise,
  *                      and while shutting down.
  *
+ *   GET /metrics/email-rate
+ *                      the hourly e-mail rate (T3.2), as JSON: slots used in the last hour,
+ *                      the budget, the time to the next free slot, the cooldown and the
+ *                      e-mails waiting. The same for every instance (it reads the database).
+ *                      404 when this worker does not work e-mail; T4.4 folds it into /metrics.
+ *
  * The same answers as the API's /health (routes.ts), so the platform probes both alike.
  * An SMTP problem makes the worker not ready; the API stays ready and e-mails wait in
  * their queue.
  */
 import { createServer, type Server } from 'node:http';
 import { PROBLEM_CONTENT_TYPE } from '../../http/problem.js';
+import type { EmailRateStatus } from '../../channels/email/rate-gate.js';
 import type { Logger } from '../../logging/logger.js';
 import { checkReadiness, type ReadinessCheck } from './service.js';
 
@@ -21,6 +28,8 @@ export interface WorkerHealthDeps {
   isShuttingDown: () => boolean;
   /** Per-check timeout; default CHECK_TIMEOUT_MS. */
   timeoutMs?: number;
+  /** The e-mail rate status; absent when this worker does not work e-mail. */
+  emailRate?: () => Promise<EmailRateStatus>;
 }
 
 function unavailable(detail: string, checks?: Record<string, string>) {
@@ -31,6 +40,28 @@ function unavailable(detail: string, checks?: Record<string, string>) {
     detail,
     ...(checks === undefined ? {} : { checks }),
   };
+}
+
+type Send = (status: number, body: unknown, type?: string) => void;
+
+function serveEmailRate(deps: WorkerHealthDeps, send: Send): void {
+  if (deps.emailRate === undefined) {
+    send(404, { status: 404 });
+    return;
+  }
+  deps
+    .emailRate()
+    .then((status) => {
+      send(200, status);
+    })
+    .catch((error: unknown) => {
+      deps.logger.error('cannot read the e-mail rate status', { error });
+      send(
+        503,
+        unavailable('Não foi possível ler as métricas de envio de e-mail.'),
+        PROBLEM_CONTENT_TYPE,
+      );
+    });
 }
 
 export function workerHealthServer(deps: WorkerHealthDeps): Server {
@@ -46,6 +77,10 @@ export function workerHealthServer(deps: WorkerHealthDeps): Server {
     }
     if (path === '/health/live') {
       send(200, { status: 'ok' });
+      return;
+    }
+    if (path === '/metrics/email-rate') {
+      serveEmailRate(deps, send);
       return;
     }
     if (path !== '/health/ready') {
