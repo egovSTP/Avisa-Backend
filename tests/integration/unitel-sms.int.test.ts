@@ -32,6 +32,7 @@ import { deliveryStateMachine } from '../../src/modules/deliveries/state-machine
 import { pgNotificationRepository } from '../../src/modules/notifications/repository.js';
 import { notificationService } from '../../src/modules/notifications/service.js';
 import { pgSenderLookup } from '../../src/modules/senders/repository.js';
+import { pgSuppressionLookup } from '../../src/modules/suppressions/repository.js';
 import { pgTemplateLookup } from '../../src/modules/templates/repository.js';
 import { templateService } from '../../src/modules/templates/service.js';
 import { createQueueRuntime, type QueueRuntime } from '../../src/queue/boss.js';
@@ -140,6 +141,7 @@ function delivery(overrides: Partial<DeliveryToSend> = {}): DeliveryToSend {
     systemId: randomUUID(),
     systemDisplayName: 'GovPay',
     systemEmailReplyTo: null,
+    systemEmailLogoUrl: null,
     attempts: 0,
     providerReference: null,
     providerSerial: String(nextSerial),
@@ -466,6 +468,13 @@ describe('Unitel through the delivery worker (real PostgreSQL)', () => {
       senders: pgSenderLookup(pool),
       templates: pgTemplateLookup(pool),
       templateService: templateService(),
+      suppressions: pgSuppressionLookup(pool),
+      stateMachine: deliveryStateMachine({
+        pool,
+        events: deliveryEventBus(logger),
+        metrics: deliveryMetrics(),
+        logger,
+      }),
       queue: pgBossDeliveryQueue(apiQueue),
       logger,
       contentRetentionDays: 90,

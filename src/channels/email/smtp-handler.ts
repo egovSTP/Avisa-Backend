@@ -13,7 +13,8 @@
  * No STARTTLS offered, or a certificate not trusted, is SMTP_TLS: retried, alerted, and
  * nothing sent in plain text.
  *
- * "sent" means the server accepted it. Bounces that come later (T3.2) turn it failed.
+ * "sent" means the server accepted it. Bounces that come later turn it failed: they go
+ * to the Return-Path (SMTP_RETURN_PATH), which the bounce job reads (modules/bounces, T3.3).
  * The Message-ID is the same on every attempt (message.ts), so a resend after a
  * connection dropped mid-message carries the same id.
  */
@@ -122,7 +123,7 @@ export function mapSmtpError(error: SmtpErrorLike): MappedSmtpOutcome {
 }
 
 export interface SmtpHandlerDeps {
-  config: Pick<SmtpConfig, 'defaultFrom' | 'messageIdDomain' | 'host'>;
+  config: Pick<SmtpConfig, 'defaultFrom' | 'messageIdDomain' | 'host' | 'returnPath'>;
   transports: SmtpTransports;
   logger: Logger;
 }
@@ -159,7 +160,7 @@ export function smtpEmailHandler(deps: SmtpHandlerDeps): ChannelHandler {
           text: email.text,
           messageId: email.messageId,
           headers: email.headers,
-          envelope: { from: email.from.address, to: [email.to] },
+          envelope: { from: email.envelopeFrom, to: [email.to] },
         });
         const status = /^\d{3}/.exec(info.response)?.[0] ?? '250';
         return { outcome: 'sent', providerRef: email.messageId, providerStatus: status };
@@ -196,6 +197,6 @@ export function smtpEmailHandler(deps: SmtpHandlerDeps): ChannelHandler {
         };
       }
     },
-    // No poll(): SMTP has no status query. Bounces come back by mail (T3.2).
+    // No poll(): SMTP has no status query. Bounces come back by mail (modules/bounces).
   };
 }

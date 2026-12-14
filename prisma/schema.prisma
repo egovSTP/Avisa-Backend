@@ -58,6 +58,25 @@ enum DeliveryEventKind {
   @@map("delivery_event_kind")
 }
 
+/// What a DSN (RFC 3464) said the receiving server did with the message (T3.3).
+enum BounceAction {
+  failed // not delivered, and the server gave up: the delivery fails
+  delayed // not delivered yet, still trying: recorded, the status stays
+  delivered // proof of delivery (rare: Avisa does not ask for it)
+  relayed // passed on to a system that sends no DSN: recorded only
+  expanded // delivered to a list: recorded only
+
+  @@map("bounce_action")
+}
+
+/// Why an address is suppressed (T3.3).
+enum SuppressionReason {
+  invalid_address // a 5.1.x bounce: the mailbox or domain does not exist
+  repeated_hard_bounces // other 5.x.x bounces, BOUNCE_SUPPRESS_AFTER of them in the window
+
+  @@map("suppression_reason")
+}
+
 enum WebhookStatus {
   pending // not yet acknowledged; nextAttemptAt says when to try again
   succeeded // the system answered 2xx
@@ -115,6 +134,8 @@ model System {
   emailSenderOverride   EmailSender?     @relation("SystemEmailSenderOverride", fields: [emailSenderOverrideId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   /// Optional Reply-To of the system's e-mails. Lower case.
   emailReplyTo          String?          @map("email_reply_to")
+  /// Optional logo in the e-mail layout's header (T3.3). https only (CHECK).
+  emailLogoUrl          String?          @map("email_logo_url")
   /// SMS parts per day (UTC); null means no limit.
   smsDailyLimit         Int?             @map("sms_daily_limit")
   /// E-mails per day (UTC); null means no limit.
@@ -231,48 +252,68 @@ model EmailSender {
   @@map("email_senders")
 }
 
-/// A message template owned by one system, addressed by its key.
+/// A message template owned by one system, addressed by its key; or, without a system,
+/// a base template (T3.3): ready to use, read-only for avisa_app (row-level security),
+/// copied into a system to be used.
+/// Hand-written: (system_id, key) unique with NULLS NOT DISTINCT (one base template per
+/// key); a base template has no based_on; based_on is a base template; system_id never
+/// changes (trigger templates_check_owner).
 model Template {
-  id          String   @id @default(dbgenerated("uuidv7()")) @db.Uuid
-  systemId    String   @map("system_id") @db.Uuid
-  system      System   @relation(fields: [systemId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  /// e.g. payment-receipt. Unique per system.
-  key         String
-  description String?
+  id                String     @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  /// Null for a base template.
+  systemId          String?    @map("system_id") @db.Uuid
+  system            System?    @relation(fields: [systemId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  /// e.g. payment-receipt. Unique per system, and among base templates.
+  key               String
+  description       String?
   /// An inactive template is refused for new notifications.
-  active      Boolean  @default(true)
-  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  active            Boolean    @default(true)
+  /// The base template this one was copied from (T3.3, T4.1). Later changes to the base
+  /// do not reach the copy.
+  basedOnTemplateId String?    @map("based_on_template_id") @db.Uuid
+  basedOn           Template?  @relation("TemplateCopies", fields: [basedOnTemplateId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  copies            Template[] @relation("TemplateCopies")
+  createdAt         DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  versions TemplateVersion[]
+  versions      TemplateVersion[] @relation("TemplateVersionOwner")
+  versionsOfAny TemplateVersion[] @relation("TemplateVersions")
 
   @@unique([systemId, key])
   /// Target of template_versions' composite key, which keeps a version on its template's system.
   @@unique([id, systemId])
+  @@index([basedOnTemplateId])
   @@map("templates")
 }
 
 /// An immutable version of a template. The channels it supports are those with content.
+/// Hand-written: system_id is the template's, NULL included, and published_at is set
+/// once (trigger template_versions_check); avisa_app may update published_at only.
 model TemplateVersion {
-  id           String   @id @default(dbgenerated("uuidv7()")) @db.Uuid
-  templateId   String   @map("template_id") @db.Uuid
-  /// Always the template's system (composite foreign key): lets notifications check ownership.
-  systemId     String   @map("system_id") @db.Uuid
-  template     Template @relation(fields: [templateId, systemId], references: [id, systemId], onDelete: Restrict, onUpdate: Restrict)
+  id           String    @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  templateId   String    @map("template_id") @db.Uuid
+  /// Always the template's system (composite foreign key): lets notifications check
+  /// ownership. Null for a base template's version, which no notification can use.
+  systemId     String?   @map("system_id") @db.Uuid
+  template     Template? @relation("TemplateVersionOwner", fields: [templateId, systemId], references: [id, systemId], onDelete: Restrict, onUpdate: Restrict)
+  /// The same template, through a key that holds when system_id is null too.
+  anyTemplate  Template  @relation("TemplateVersions", fields: [templateId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   /// 1, 2, 3... per template. A new request uses the highest.
   version      Int
   /// Declared variables, e.g. [{"name": "valor", "type": "money", "required": true}];
   /// type: string (default), number, date or money; required: true by default.
-  variables    Json     @default("[]")
-  smsText      String?  @map("sms_text")
-  emailSubject String?  @map("email_subject")
-  emailText    String?  @map("email_text")
-  emailHtml    String?  @map("email_html")
-  inappTitle   String?  @map("inapp_title")
-  inappBody    String?  @map("inapp_body")
+  variables    Json      @default("[]")
+  smsText      String?   @map("sms_text")
+  emailSubject String?   @map("email_subject")
+  emailText    String?   @map("email_text")
+  emailHtml    String?   @map("email_html")
+  inappTitle   String?   @map("inapp_title")
+  inappBody    String?   @map("inapp_body")
   /// Optional link of the in-app message: https:// and a fixed host, then {{variables}}.
-  inappLink    String?  @map("inapp_link")
-  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  inappLink    String?   @map("inapp_link")
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  /// When it was published; null for a draft, which is never used for notifications.
+  publishedAt  DateTime? @default(now()) @map("published_at") @db.Timestamptz(6)
 
   notifications Notification[]
 
@@ -373,7 +414,8 @@ model Delivery {
   failedAt          DateTime?      @map("failed_at") @db.Timestamptz(6)
   updatedAt         DateTime       @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  events DeliveryEvent[]
+  events  DeliveryEvent[]
+  bounces EmailBounce[]
 
   @@unique([notificationId, channel])
   @@index([status, nextAttemptAt])
@@ -409,6 +451,60 @@ model DeliveryEvent {
 
   @@index([deliveryId, id])
   @@map("delivery_events")
+}
+
+/// One DSN (RFC 3464) report about one e-mail delivery, read from the bounces mailbox
+/// (T3.3). Append-only for avisa_app. Holds the recipient's address, to count hard
+/// bounces per address.
+/// CHECK (hand-written): address lower case; status n.n.n; diagnostic at most 500
+/// characters; source_key 64 hex.
+model EmailBounce {
+  id           BigInt       @id @default(autoincrement())
+  deliveryId   String       @map("delivery_id") @db.Uuid
+  delivery     Delivery     @relation(fields: [deliveryId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  /// The recipient the report is about (Final-Recipient), lower case.
+  address      String
+  action       BounceAction
+  /// The DSN status code, e.g. 5.1.1.
+  status       String
+  /// The remote server's reply (Diagnostic-Code), shortened, with addresses masked.
+  diagnostic   String?
+  reportingMta String?      @map("reporting_mta")
+  /// SHA-256 of the report as received: the same report read twice is recorded once.
+  sourceKey    String       @map("source_key")
+  /// When the report reached the mailbox.
+  arrivedAt    DateTime     @map("arrived_at") @db.Timestamptz(6)
+  createdAt    DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  suppressions EmailSuppression[]
+
+  @@unique([sourceKey, deliveryId])
+  @@index([deliveryId])
+  @@index([address, createdAt])
+  @@map("email_bounces")
+}
+
+/// An address Avisa does not send e-mail to (T3.3): a request to it fails that channel at
+/// once (EMAIL_SUPPRESSED). One row per address; an admin removes it (T4.1) by setting
+/// removed_at, and a later hard bounce suppresses it again.
+/// CHECK (hand-written): address lower case; status 5.n.n; removed_at and removed_by together.
+model EmailSuppression {
+  address      String            @id
+  reason       SuppressionReason
+  /// The DSN status that suppressed it, e.g. 5.1.1.
+  status       String
+  /// The bounce that suppressed it.
+  bounceId     BigInt?           @map("bounce_id")
+  bounce       EmailBounce?      @relation(fields: [bounceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  suppressedAt DateTime          @default(now()) @map("suppressed_at") @db.Timestamptz(6)
+  /// Set when an admin removes the address from the list; null while it is suppressed.
+  removedAt    DateTime?         @map("removed_at") @db.Timestamptz(6)
+  /// Who removed it (Autentica sub).
+  removedBy    String?           @map("removed_by")
+  updatedAt    DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([bounceId])
+  @@map("email_suppressions")
 }
 
 /// The webhook call that reports one delivery event to its system, with its retries.

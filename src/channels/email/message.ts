@@ -6,22 +6,29 @@
  *   the notification was accepted (the system's own, else its institution's, else Avisa's
  *   default from the settings table); SMTP_DEFAULT_FROM only if none was set at all. Reply-To: the system's, if it has one.
  * - Always an HTML and a text part: the text is made from the HTML when the template or
- *   request has none, and the HTML from the text the other way round. (The common
- *   layout comes in T3.3.)
+ *   request has none, and the HTML from the text the other way round. Both are then put
+ *   in the common layout (layout.ts, T3.3): the system's name and logo, Avisa's footer.
+ * - Return-Path (the SMTP envelope sender): the bounces mailbox (SMTP_RETURN_PATH,
+ *   bounces@avisa.gov.st), so that bounces reach the mailbox the bounce job reads (T3.3)
+ *   and not the sender's. Null means the sender's own address.
  * - Message-ID <delivery id>@<domain>: on Avisa's domain, and the same on every attempt
  *   of the delivery, so a resend after a dropped connection is recognisable as the same
  *   message (CLAUDE.md, rule 4). It is the delivery's provider reference once accepted.
  * - Auto-Submitted: auto-generated (RFC 3834) and X-Auto-Response-Suppress, so that
  *   out-of-office replies are not sent back; X-Avisa-Notification: <notification id>,
- *   for support and for matching bounces (T3.2).
+ *   for support and for matching bounces (T3.3).
  */
 import { convert } from 'html-to-text';
 import { DEFAULT_CREDENTIAL_REF } from '../../config/smtp.js';
 import type { DeliveryToSend } from '../handler.js';
+import { escapeHtml } from './html.js';
+import { renderEmailLayout } from './layout.js';
 
 export interface EmailOptions {
   defaultFrom: string;
   messageIdDomain: string;
+  /** The SMTP envelope sender (Return-Path); null or absent: the From address. */
+  returnPath?: string | null;
 }
 
 export interface OutgoingEmail {
@@ -30,6 +37,8 @@ export interface OutgoingEmail {
   from: { name: string; address: string };
   to: string;
   replyTo?: string;
+  /** The SMTP envelope sender (MAIL FROM), where bounces go. */
+  envelopeFrom: string;
   subject: string;
   html: string;
   text: string;
@@ -46,27 +55,15 @@ function displayName(name: string): string {
     .trim();
 }
 
-function escapeHtml(text: string): string {
+/** An HTML fragment: paragraphs at blank lines, <br> at single line breaks; all escaped. */
+export function textToHtml(text: string): string {
   return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-/** Paragraphs at blank lines, <br> at single line breaks; everything escaped. */
-export function textToHtml(text: string, title: string): string {
-  const paragraphs = text
     .replace(/\r\n?/g, '\n')
     .split(/\n{2,}/)
     .map((p) => p.trim())
     .filter((p) => p !== '')
-    .map((p) => `<p>${escapeHtml(p).replace(/\n/g, '<br>\n')}</p>`);
-  return (
-    '<!DOCTYPE html>\n<html lang="pt"><head><meta charset="utf-8">' +
-    `<title>${escapeHtml(title)}</title></head>\n<body>\n${paragraphs.join('\n')}\n</body></html>\n`
-  );
+    .map((p) => `<p style="margin:0 0 16px">${escapeHtml(p).replace(/\n/g, '<br>\n')}</p>`)
+    .join('\n');
 }
 
 /** Readable plain text of an HTML body: links as "text [url]", no images. */
@@ -93,16 +90,24 @@ export function buildEmail(delivery: DeliveryToSend, options: EmailOptions): Out
     return null;
   }
   const subject = displayName(emailSubject);
-  const html = emailHtml ?? textToHtml(emailText ?? '', subject);
-  const text = emailText ?? htmlToText(html);
+  const bodyHtml = emailHtml ?? textToHtml(emailText ?? '');
+  const bodyText = emailText ?? htmlToText(bodyHtml);
+  const fromName = displayName(delivery.systemDisplayName);
+  const fromAddress = delivery.emailSender?.address ?? options.defaultFrom;
+  const { html, text } = renderEmailLayout({
+    systemName: fromName,
+    logoUrl: delivery.systemEmailLogoUrl,
+    subject,
+    bodyHtml,
+    bodyText,
+    hasReplyTo: delivery.systemEmailReplyTo !== null,
+  });
   return {
     credentialRef: delivery.emailSender?.credentialRef ?? DEFAULT_CREDENTIAL_REF,
-    from: {
-      name: displayName(delivery.systemDisplayName),
-      address: delivery.emailSender?.address ?? options.defaultFrom,
-    },
+    from: { name: fromName, address: fromAddress },
     to,
     ...(delivery.systemEmailReplyTo === null ? {} : { replyTo: delivery.systemEmailReplyTo }),
+    envelopeFrom: options.returnPath ?? fromAddress,
     subject,
     html,
     text,

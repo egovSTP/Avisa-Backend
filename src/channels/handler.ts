@@ -34,6 +34,8 @@ export interface DeliveryToSend {
   systemDisplayName: string;
   /** The system's Reply-To for e-mail, if it has one. */
   systemEmailReplyTo: string | null;
+  /** https address of the system's logo, shown in the e-mail layout (T3.3). */
+  systemEmailLogoUrl: string | null;
   /** Provider attempts already made (before this one). */
   attempts: number;
   /** Set when an earlier attempt was accepted but not confirmed: poll, do not resend. */

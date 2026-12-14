@@ -6,6 +6,7 @@ const config = (host: string): SmtpConfig => ({
   port: 587,
   defaultFrom: 'noreply@avisa.gov.st',
   messageIdDomain: 'avisa.gov.st',
+  returnPath: 'bounces@avisa.gov.st',
   tlsAllowUntrusted: false,
   maxConnections: 2,
   connectTimeoutMs: 10_000,

@@ -36,6 +36,12 @@ export interface SmtpConfig {
   defaultFrom: string;
   /** Right-hand side of every Message-ID: <delivery id>@<domain>. */
   messageIdDomain: string;
+  /**
+   * The SMTP envelope sender (Return-Path) of every e-mail: the bounces mailbox the
+   * bounce job reads (T3.3). Null: each e-mail's own From address (SMTP_RETURN_PATH=sender),
+   * for a server that refuses an envelope sender other than the logged-in mailbox.
+   */
+  returnPath: string | null;
   /** Extra CA certificates (PEM) to trust, e.g. an internal CA in staging. */
   tlsCa?: string;
   /** Accept a certificate nobody vouches for (Mailpit's self-signed one). Never in production. */
@@ -74,6 +80,11 @@ const schema = z.object({
     .string()
     .regex(/^[a-z0-9-]+(\.[a-z0-9-]+)+$/, 'must be a domain name in lower case')
     .default('avisa.gov.st'),
+  SMTP_RETURN_PATH: z
+    .union([z.literal('sender'), address], {
+      error: "must be an e-mail address, or sender to use each e-mail's From address",
+    })
+    .default('bounces@avisa.gov.st'),
   SMTP_TLS_CA_FILE: z.string().optional(),
   SMTP_TLS_ALLOW_UNTRUSTED: z
     .enum(['true', 'false'], { error: 'must be true or false' })
@@ -129,6 +140,7 @@ export function parseSmtpConfig(
     port: env.SMTP_PORT,
     defaultFrom: env.SMTP_DEFAULT_FROM,
     messageIdDomain: env.SMTP_MESSAGE_ID_DOMAIN,
+    returnPath: env.SMTP_RETURN_PATH === 'sender' ? null : env.SMTP_RETURN_PATH,
     ...(tlsCa === undefined ? {} : { tlsCa }),
     tlsAllowUntrusted: env.SMTP_TLS_ALLOW_UNTRUSTED,
     maxConnections: env.SMTP_POOL_MAX_CONNECTIONS,

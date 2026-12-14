@@ -34,6 +34,7 @@ import { workerHealthServer } from '../../src/modules/health/worker-server.js';
 import { pgNotificationRepository } from '../../src/modules/notifications/repository.js';
 import { notificationService } from '../../src/modules/notifications/service.js';
 import { pgSenderLookup } from '../../src/modules/senders/repository.js';
+import { pgSuppressionLookup } from '../../src/modules/suppressions/repository.js';
 import { pgTemplateLookup } from '../../src/modules/templates/repository.js';
 import { templateService } from '../../src/modules/templates/service.js';
 import { createQueueRuntime, type QueueRuntime } from '../../src/queue/boss.js';
@@ -162,6 +163,7 @@ function smtpConfig(overrides: Partial<SmtpConfig> = {}): SmtpConfig {
     port: smtpPort,
     defaultFrom: 'noreply@avisa.gov.st',
     messageIdDomain: 'avisa.gov.st',
+    returnPath: 'bounces@avisa.gov.st',
     tlsAllowUntrusted: true,
     maxConnections: 2,
     connectTimeoutMs: 3_000,
@@ -186,6 +188,7 @@ function delivery(overrides: Partial<DeliveryToSend> = {}): DeliveryToSend {
     systemId: randomUUID(),
     systemDisplayName: 'GovPay',
     systemEmailReplyTo: null,
+    systemEmailLogoUrl: null,
     attempts: 0,
     providerReference: null,
     providerSerial: '1',
@@ -292,7 +295,19 @@ describe('SMTP handler: what goes out', () => {
     expect(message.ReplyTo.map((t) => t.Address)).toEqual(['apoio@govpay.gov.st']);
     expect(message.Subject).toBe('Pagamento recebido');
     expect(message.HTML).toContain('<b>1 500,00 STN</b>');
-    expect(message.Text.trim()).toBe('Recebemos 1 500,00 STN.'); // made from the HTML
+    // The text part is made from the HTML and framed by the shared layout.
+    expect(message.Text.replace(/[ \t]*\r?\n/g, '\n').trim()).toBe(
+      [
+        'GovPay',
+        '',
+        'Recebemos 1 500,00 STN.',
+        '',
+        '--',
+        'Enviado pelo Avisa, o serviço de notificações do Governo de São Tomé e Príncipe.',
+        'Pode responder a este email: a resposta chega a GovPay.',
+      ].join('\n'),
+    );
+    expect(message.HTML).toContain('Enviado pelo Avisa');
     const headers = await headersOf(message);
     expect(headers['Auto-Submitted']).toEqual(['auto-generated']);
     expect(headers['X-Avisa-Notification']).toEqual([d.notificationId]);
@@ -307,8 +322,10 @@ describe('SMTP handler: what goes out', () => {
 
     expect((await send(handler, d)).outcome).toBe('sent');
     const message = await storedMessage(idOf(d));
-    expect(message.Text.replace(/[ \t]*\r?\n/g, '\n').trim()).toBe('Olá <Joana>.\n\nObrigado.');
-    expect(message.HTML).toContain('<p>Olá &lt;Joana&gt;.</p>');
+    const text = message.Text.replace(/[ \t]*\r?\n/g, '\n').trim();
+    expect(text).toContain('Olá <Joana>.\n\nObrigado.');
+    expect(text).toContain('Não responda a este email.');
+    expect(message.HTML).toContain('<p style="margin:0 0 16px">Olá &lt;Joana&gt;.</p>');
   });
 
   it("sends from the delivery's sender with its own login, one pooled transport each", async () => {
@@ -525,6 +542,13 @@ describe('e-mail through the delivery worker (real PostgreSQL)', () => {
       senders: pgSenderLookup(pool),
       templates: pgTemplateLookup(pool),
       templateService: templateService(),
+      suppressions: pgSuppressionLookup(pool),
+      stateMachine: deliveryStateMachine({
+        pool,
+        events: deliveryEventBus(logs.logger),
+        metrics: deliveryMetrics(),
+        logger: logs.logger,
+      }),
       queue: pgBossDeliveryQueue(apiQueue),
       logger: logs.logger,
       contentRetentionDays: 90,

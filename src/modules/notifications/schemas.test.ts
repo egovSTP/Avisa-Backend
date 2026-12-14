@@ -45,6 +45,28 @@ describe('the notification request', () => {
     ).toEqual([]);
   });
 
+  it('accepts link and list variables, and refuses other shapes', () => {
+    const withVariables = (variables: unknown) => ({
+      channels: ['email'],
+      recipient: { email: 'a@example.org' },
+      template: { key: 'comprovativo' },
+      variables,
+    });
+    expect(
+      pointers(
+        withVariables({
+          acao: { text: 'Pagar', url: 'https://govpay.gov.st/p' },
+          detalhes: [{ label: 'Referência', value: 'GP-42' }],
+        }),
+      ),
+    ).toEqual([]);
+    expect(pointers(withVariables({ acao: { text: 'Pagar', href: 'x' } }))).not.toEqual([]);
+    expect(pointers(withVariables({ detalhes: [{ label: 'A', value: 'B', x: 1 }] }))).not.toEqual(
+      [],
+    );
+    expect(pointers(withVariables({ outro: { a: 1 } }))).not.toEqual([]);
+  });
+
   it('needs the recipient field of each requested channel', () => {
     expect(
       pointers({

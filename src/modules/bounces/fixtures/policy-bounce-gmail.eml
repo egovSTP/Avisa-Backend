@@ -1,0 +1,41 @@
+Return-Path: <>
+From: Mail Delivery Subsystem <mailer-daemon@googlemail.com>
+To: bounces@avisa.gov.st
+Auto-Submitted: auto-replied
+Subject: Delivery Status Notification (Failure)
+Message-ID: <6761a1b2.050a0220.abc123.0000.GMR@mx.google.com>
+Date: Mon, 14 Dec 2026 11:00:00 -0800
+MIME-Version: 1.0
+Content-Type: multipart/report; boundary="000000000000a1b2c3"; report-type=delivery-status
+
+--000000000000a1b2c3
+Content-Type: text/plain; charset="UTF-8"
+Content-Transfer-Encoding: quoted-printable
+
+A mensagem foi bloqueada.
+
+--000000000000a1b2c3
+Content-Type: message/delivery-status
+
+Reporting-MTA: dns; googlemail.com
+Received-From-MTA: dns; sgp1.siteground.asia
+Arrival-Date: Mon, 14 Dec 2026 11:00:00 -0800 (PST)
+
+Final-Recipient: rfc822; Ana.Costa@Gmail.com
+Action: failed
+Status: 5.7.1
+Remote-MTA: dns; gmail-smtp-in.l.google.com. (142.250.0.27, the server for the domain gmail.com.)
+Diagnostic-Code: smtp; 550-5.7.1 [203.0.113.9] Our system has detected that this message is
+ likely unsolicited mail. To reduce the amount of spam sent to Gmail, this message has been blocked.
+Last-Attempt-Date: Mon, 14 Dec 2026 11:00:01 -0800 (PST)
+
+--000000000000a1b2c3
+Content-Type: text/rfc822-headers
+
+From: Finanças <noreply@avisa.gov.st>
+To: Ana.Costa@Gmail.com
+Subject: Aviso
+Message-ID: <rewritten-by-relay-77@relay.example.net>
+X-Avisa-Notification: 0193A7C0-0000-7000-8000-0000000000CC
+
+--000000000000a1b2c3--

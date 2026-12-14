@@ -286,18 +286,37 @@ text and HTML; in-app title, body and an optional link).
   about sixty lines, instead of a Mustache library, whose extra features are exactly what
   we refuse.
 - Variables are declared with a type, `[{"name": "valor", "type": "money"}]`: `string`
-  (default), `number`, `date` (`2026-12-14`, or a date-time with its offset) or `money`
-  (dobras, at most two decimals). Values are shown as in São Tomé and Príncipe:
-  `14/12/2026`, `1 500,00 STN`. A missing, mistyped or undeclared variable gives one 400
-  with a pointer per variable; a required variable is required only by the channels that
-  use it.
-- Values are made safe per channel: HTML-escaped in e-mail HTML, percent-encoded in the
+  (default), `number`, `date` (`2026-12-14`, or a date-time with its offset), `money`
+  (dobras, at most two decimals), `link` (`{"text": "Pagar agora", "url": "https://…"}`)
+  or `list` (`[{"label": "Referência", "value": "GP-42"}]`, 1 to 30 rows). Values are shown
+  as in São Tomé and Príncipe: `14/12/2026`, `1 500,00 STN`. Avisa renders `link` and
+  `list` itself: a button and a table in e-mail HTML, `text: url` and `label: value` lines
+  elsewhere; they cannot go in a subject, an in-app title or link. A declaration may carry
+  an `example` of its type, for previews and test sends. A missing, mistyped or
+  undeclared variable gives one 400 with a pointer per variable; a required variable is
+  required only by the channels that use it.
+- Values are made safe per channel: HTML-escaped in e-mail HTML (line breaks become
+  `<br>`), percent-encoded in the
   in-app link (whose `https://` origin is fixed by the template), and stripped of control
   characters everywhere, with no line breaks in a subject, a title or an SMS.
 - Templates are created by the admin API (T4.1), which checks each version with
   `validateTemplateVersion()`. Until then, `npm run templates:seed -- <system>` adds two
   examples to a system outside production: `ordem-pagamento` (SMS) and
   `recibo-pagamento` (e-mail).
+- A version is a draft until published (`template_versions.published_at`): drafts are
+  never used for notifications, by number or as "the latest".
+- **Ready-to-use e-mail templates** (T3.3): `aviso-simples` (title and message),
+  `pedido-de-acao` (message, deadline, a button) and `comprovativo` (message, a table of
+  details, an optional button). They are base templates, without a system
+  (`templates.system_id IS NULL`), created by a migration from
+  [base-templates.ts](src/modules/templates/base-templates.ts) (`npm run templates:base-sql`
+  writes that SQL) and read-only for `avisa_app` (row-level security). They are never sent
+  as they are: `copyBaseTemplate()` ([copy.ts](src/modules/templates/copy.ts), exposed by
+  T4.1) copies one into a system as its own template, version 1 as a draft, with
+  `based_on_template_id`; later changes to the base do not reach the copy.
+- `npm run email:preview -- [--system GovPay] [--logo https://…/logo.png] [--reply-to]`
+  writes every base and example e-mail template, with its examples and in the common
+  layout, to `tmp/` (`tmp/index.html` lists them).
 
 **pg-boss and readiness.** The API starts pg-boss with `migrate: false` and
 `createSchema: false`: the runtime role `avisa_app` has data privileges only. The
@@ -364,10 +383,21 @@ stored on the delivery. `SMTP_DEFAULT_FROM` is a last resort, used only if the d
 has no default sender at all.
 
 - From: `"<System display name>" <sender address>`; Reply-To: `systems.email_reply_to`, if set.
+- Return-Path (the SMTP envelope sender): `SMTP_RETURN_PATH`, `bounces@avisa.gov.st` by
+  default, so that bounces reach the mailbox the bounce job reads. `sender` keeps each
+  e-mail's From address instead, for an SMTP server that refuses any other.
 - Always an HTML and a text part (the missing one is made from the other), a Message-ID
   `<delivery id>@avisa.gov.st` that is the same on every attempt and becomes the provider
   reference, and the headers `Auto-Submitted: auto-generated`,
   `X-Auto-Response-Suppress: All` and `X-Avisa-Notification: <notification id>`.
+- **The common layout** ([layout.ts](src/channels/email/layout.ts), T3.3) frames every
+  e-mail, from a template or raw text: the system's name (and `systems.email_logo_url`,
+  https, if set) at the top, Avisa's footer "Enviado pelo Avisa, o serviço de
+  notificações do Governo de São Tomé e Príncipe." and "Não responda a este email." (or,
+  with a Reply-To, that replies reach the system). Tables and inline CSS, at most 600 px,
+  readable without images; navy `#0B2559` for headings and buttons, text `#0F172A` on
+  white. Templates hold only the body; a raw `text.emailHtml` that is a whole document is
+  reduced to its `<body>`.
 
 | SMTP answer                              | Outcome  | Error code                         |
 | ---------------------------------------- | -------- | ---------------------------------- |
@@ -382,6 +412,32 @@ has no default sender at all.
 
 A refused login is retried rather than failed because it is Avisa's configuration, not
 the message: every e-mail would fail the same way until someone fixes it.
+
+**Bounces and the suppression list** (T3.3). SMTP never proves delivery, so an e-mail
+stays `sent` unless a bounce comes back. With `BOUNCE_IMAP_HOST` set, the worker reads the
+bounces mailbox over IMAPS every `BOUNCE_POLL_INTERVAL_SECONDS` (one worker at a time: a
+PostgreSQL advisory lock), with [imapflow](https://imapflow.com) and
+[mailparser](https://nodemailer.com/extras/mailparser/):
+
+- Each message is parsed as a DSN (RFC 3464, [dsn.ts](src/modules/bounces/dsn.ts)) and
+  matched to its delivery by the original Message-ID, else `X-Avisa-Notification`. The
+  DSN must name that delivery's recipient, or it is not believed.
+- `Action: failed` fails the delivery (`sent` -> `failed`) with `BOUNCE_<status>` (e.g.
+  `BOUNCE_5.1.1`) and the DSN status as provider status, with its webhook; a 4.x.x the
+  server gave up on too. `delayed` is recorded and the status stays. Every report is kept
+  in `email_bounces` (the remote server's words with addresses masked), once.
+- A hard bounce (5.x.x) suppresses the address: at once for 5.1.x (no such mailbox or
+  domain; not 5.1.7/5.1.8, which are about Avisa's sender), otherwise after
+  `BOUNCE_SUPPRESS_AFTER` (3) hard bounces in `BOUNCE_SUPPRESS_WINDOW_DAYS` (30).
+- A request to a suppressed address is still accepted (202), but its e-mail delivery
+  fails at once with `EMAIL_SUPPRESSED` (with its webhook) and is never queued; the other
+  channels go ahead. Admins remove an address from the list (T4.1); bounces before the
+  removal no longer count.
+- Processed bounces are moved to `BOUNCE_IMAP_PROCESSED_FOLDER`, anything else (auto
+  replies, read receipts, reports about nothing of ours) to `BOUNCE_IMAP_IGNORED_FOLDER`.
+  Nothing is deleted. A message whose handling fails stays for the next run.
+
+Without `BOUNCE_IMAP_HOST` no bounce is read, and e-mails stay `sent`.
 
 **Worker health.** The worker serves `/health/live` and `/health/ready` on
 `WORKER_HEALTH_PORT` (default 4001): database, queue and, with SMTP, the login (connect,

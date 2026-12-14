@@ -10,6 +10,13 @@
  */
 import type { z as zod } from 'zod';
 import { z } from '../../http/zod.js';
+import {
+  LINK_TEXT_MAX,
+  LIST_LABEL_MAX,
+  LIST_ROWS_MAX,
+  LIST_VALUE_MAX,
+  URL_MAX,
+} from '../templates/variables.js';
 import { normalizeStpPhone, PHONE_PROBLEM_MESSAGES } from './phone.js';
 
 export const CHANNELS = ['sms', 'email', 'inapp'] as const;
@@ -97,15 +104,45 @@ const templateRefSchema = z
   })
   .openapi('NotificationTemplateRef');
 
+// Shapes only; the limits and the https rule are checked against the declared type
+// (templates/variables.ts), so that every problem comes back with its variable.
+const linkValueSchema = z
+  .strictObject({ text: z.string().max(LINK_TEXT_MAX), url: z.string().max(URL_MAX) })
+  .openapi('TemplateLinkValue', {
+    description: 'Variável do tipo link: o texto do botão e um endereço https.',
+    example: { text: 'Pagar agora', url: 'https://govpay.gov.st/pagar/GP-2026-0042' },
+  });
+
+const listValueSchema = z
+  .array(
+    z.strictObject({
+      label: z.string().max(LIST_LABEL_MAX),
+      value: z.string().max(LIST_VALUE_MAX),
+    }),
+  )
+  .max(LIST_ROWS_MAX)
+  .openapi('TemplateListValue', {
+    description: 'Variável do tipo list: de 1 a 30 linhas, cada uma com rótulo e valor.',
+    example: [
+      { label: 'Referência', value: 'GP-2026-0042' },
+      { label: 'Valor', value: '1 500,00 STN' },
+    ],
+  });
+
 const variablesSchema = z
-  .record(z.string().min(1).max(64), z.union([z.string().max(10_000), z.number(), z.boolean()]))
+  .record(
+    z.string().min(1).max(64),
+    z.union([z.string().max(10_000), z.number(), z.boolean(), linkValueSchema, listValueSchema]),
+  )
   .openapi({
     description:
       'Os valores das variáveis que o modelo declara, cada uma com o seu tipo: string (texto), ' +
-      'number (número), date (AAAA-MM-DD, ou data e hora ISO 8601 com fuso) ou money (valor ' +
-      'em dobras com até duas casas decimais, como número ou texto: 1500 ou "1500.50"). ' +
-      'São mostradas como em São Tomé e Príncipe: 14/12/2026, 1 500,00 STN. Uma variável em ' +
-      'falta, de tipo errado ou que o modelo não declara dá 400.',
+      'number (número), date (AAAA-MM-DD, ou data e hora ISO 8601 com fuso), money (valor ' +
+      'em dobras com até duas casas decimais, como número ou texto: 1500 ou "1500.50"), ' +
+      'link ({"text", "url"}: um botão para um endereço https) ou list ([{"label", ' +
+      '"value"}]: uma tabela de detalhes). São mostradas como em São Tomé e Príncipe: ' +
+      '14/12/2026, 1 500,00 STN. Uma variável em falta, de tipo errado ou que o modelo não ' +
+      'declara dá 400.',
     example: { valor: 1500, referencia: 'GP-2026-0042', prazo: '2026-12-31' },
   });
 
