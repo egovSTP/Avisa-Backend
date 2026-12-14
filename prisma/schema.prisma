@@ -50,6 +50,14 @@ enum DeliveryStatus {
   @@map("delivery_status")
 }
 
+/// What a delivery event records (T2.3).
+enum DeliveryEventKind {
+  status_change // the status changed (or a late report was refused: applied = false)
+  unconfirmed // the confirmation window ended with no final status; the status stays
+
+  @@map("delivery_event_kind")
+}
+
 enum WebhookStatus {
   pending // not yet acknowledged; nextAttemptAt says when to try again
   succeeded // the system answered 2xx
@@ -351,7 +359,9 @@ model Delivery {
   attempts          Int            @default(0)
   /// Attempts whose outcome was unknown (timeout after the request was sent): the provider may have the message.
   ambiguousAttempts Int            @default(0) @map("ambiguous_attempts") @db.SmallInt
-  /// When a queued delivery is due, or a sent one stops waiting for its report.
+  /// End of the confirmation window (T2.3) of a delivery its provider accepted (sent, or
+  /// queued with AWAITING_DELIVERY_REPORT): with no report by then, an unconfirmed event is
+  /// recorded. Null otherwise; retries are scheduled by pg-boss, not here.
   nextAttemptAt     DateTime?      @map("next_attempt_at") @db.Timestamptz(6)
   /// Error code and short reason from the last attempt. Never the message body or recipient.
   lastError         String?        @map("last_error")
@@ -375,22 +385,25 @@ model Delivery {
 
 /// Append-only history: one row per status change. avisa_app may only INSERT and SELECT.
 model DeliveryEvent {
-  id             BigInt          @id @default(autoincrement())
-  deliveryId     String          @map("delivery_id") @db.Uuid
-  delivery       Delivery        @relation(fields: [deliveryId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  id             BigInt            @id @default(autoincrement())
+  deliveryId     String            @map("delivery_id") @db.Uuid
+  delivery       Delivery          @relation(fields: [deliveryId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   /// Null for the first event (queued).
-  fromStatus     DeliveryStatus? @map("from_status")
-  toStatus       DeliveryStatus  @map("to_status")
+  fromStatus     DeliveryStatus?   @map("from_status")
+  toStatus       DeliveryStatus    @map("to_status")
   /// The provider's raw status code, e.g. a Unitel delivery report status or an SMTP reply code.
-  providerStatus String?         @map("provider_status")
+  providerStatus String?           @map("provider_status")
   /// Short reason. Never the message body or recipient.
   detail         String?
-  /// False for a late provider update that would have moved the status backwards: kept
-  /// as history, but the delivery's status did not change and no webhook reports it.
-  applied        Boolean         @default(true)
+  /// False for a late provider update that would have moved the status backwards, and for
+  /// an unconfirmed event: kept as history, but the status did not change and no webhook
+  /// reports it.
+  applied        Boolean           @default(true)
+  /// status_change, or unconfirmed: the confirmation window ended with no final status.
+  kind           DeliveryEventKind @default(status_change)
   /// When it happened, by the provider's clock if it gave one.
-  occurredAt     DateTime        @default(now()) @map("occurred_at") @db.Timestamptz(6)
-  recordedAt     DateTime        @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  occurredAt     DateTime          @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  recordedAt     DateTime          @default(now()) @map("recorded_at") @db.Timestamptz(6)
 
   webhook WebhookDispatch?
 

@@ -62,6 +62,11 @@ export interface DeliveryRepository {
       countAttempt: boolean;
       /** The provider may have taken this attempt: counted in ambiguous_attempts. */
       ambiguous?: boolean;
+      /**
+       * Left waiting for a delivery report: the end of its confirmation window (T2.3).
+       * Set once; a later run does not move it.
+       */
+      confirmBy?: Date | null;
     },
   ): Promise<void>;
 }
@@ -137,7 +142,9 @@ export function pgDeliveryRepository(): DeliveryRepository {
         `UPDATE deliveries
             SET attempts = attempts + $2, last_error = $3,
                 provider_reference = COALESCE($4, provider_reference),
-                ambiguous_attempts = ambiguous_attempts + $5, updated_at = now()
+                ambiguous_attempts = ambiguous_attempts + $5,
+                next_attempt_at = COALESCE(next_attempt_at, $6::timestamptz),
+                updated_at = now()
           WHERE id = $1 AND status = 'queued'`,
         [
           deliveryId,
@@ -145,6 +152,7 @@ export function pgDeliveryRepository(): DeliveryRepository {
           retry.errorCode,
           retry.providerRef,
           retry.ambiguous === true ? 1 : 0,
+          retry.confirmBy ?? null,
         ],
       );
     },

@@ -76,8 +76,11 @@ so that an undocumented refusal can never be sent twice; question 6 asks for the
 ## Gaps and risks
 
 1. **No delivery status.** There is no status query and no delivery report (DLR). Without
-   one, an SMS never becomes `delivered` (CLAUDE.md rule 3) and T2.3 has nothing to build
-   on. An ambiguous timeout cannot be checked either: the handler has no `poll`, so such a
+   one, an SMS never becomes `delivered` (CLAUDE.md rule 3): T2.3 built only the
+   provider-independent part (a confirmation window that records `unconfirmed`, and
+   `settle()` for reports), and every SMS ends unconfirmed until Unitel offers one. The
+   live answer `70001 "Queued for later delivery"` (status-mapping.md) shows Unitel knows
+   more than `send_sms` tells us. An ambiguous timeout cannot be checked either: the handler has no `poll`, so such a
    delivery stays `queued` with `AWAITING_DELIVERY_REPORT` (see T1.4).
 2. **Plain HTTP on port 80** over the internet, with the password and token in every
    request body. Not acceptable for a government service in production: HTTPS, or a
@@ -95,7 +98,9 @@ so that an undocumented refusal can never be sent twice; question 6 asks for the
 ## Questions for Unitel
 
 1. Is there a delivery report (callback to us) or a status query by `SerialNo`? If a
-   callback, how is it authenticated?
+   callback, how is it authenticated, from which IPs, and with which status codes?
+   - What does `ResponseCode` 70001 "Queued for later delivery" mean exactly? How long
+     does Unitel keep trying, and is the outcome reported anywhere? Is it billed?
 2. Is `esb.uniteltmais.cv` the production endpoint for STP numbers? Is there HTTPS, or a
    private link? Is there a test environment?
 3. Format and limits of `SerialNo` (digits only? maximum length?). Must it be unique per

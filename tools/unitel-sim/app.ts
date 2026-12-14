@@ -170,7 +170,8 @@ export function createSimApp(options: SimOptions): express.Express {
         return;
       }
 
-      case 'ok': {
+      case 'ok':
+      case 'later': {
         const code = refusal(request);
         if (code !== undefined) {
           log({ event: 'sms.refused', serialNo, responseCode: code });
@@ -178,7 +179,14 @@ export function createSimApp(options: SimOptions): express.Express {
           return;
         }
         accept(request);
-        res.json(answer(request, RESPONSE_CODES.accepted));
+        res.json(
+          answer(
+            request,
+            behaviour.sendMode === 'later'
+              ? RESPONSE_CODES.queuedForLater
+              : RESPONSE_CODES.accepted,
+          ),
+        );
         return;
       }
     }

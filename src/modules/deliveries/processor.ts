@@ -93,6 +93,12 @@ export interface ProcessorDeps {
   logger: Logger;
   /** Provider attempts per delivery, per channel. */
   maxAttempts: Readonly<Record<DeliveryChannel, number>>;
+  /**
+   * How long a delivery its provider accepted waits for proof of delivery or failure,
+   * per channel, in milliseconds (T2.3). A channel left out has no window: nothing is
+   * recorded when its deliveries stay unconfirmed.
+   */
+  confirmationWindowMs?: Readonly<Partial<Record<DeliveryChannel, number>>>;
 }
 
 export interface DeliveryProcessor {
@@ -147,6 +153,8 @@ export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
       const handler = handlers[channel];
       if (handler === undefined) throw new Error(`no handler for the ${channel} channel`);
       const lastRun = job.retryCount >= job.retryLimit;
+      const windowMs = deps.confirmationWindowMs?.[channel];
+      const confirmBy = windowMs === undefined ? null : new Date(Date.now() + windowMs);
       const results: TransitionResult[] = [];
       let retryCode: string | undefined;
 
@@ -178,6 +186,7 @@ export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
               errorCode: WORKER_ERRORS.noPoll,
               providerRef: null,
               countAttempt: false,
+              confirmBy,
             });
             logger.warn('delivery accepted earlier and not confirmed; waiting for a report', {
               deliveryId,
@@ -216,6 +225,7 @@ export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
               errorCode,
               providerRef: null,
               countAttempt: false,
+              confirmBy,
             });
             return 'unconfirmed';
           }
@@ -227,6 +237,7 @@ export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
               providerRef: result.providerRef ?? null,
               countAttempt,
               ambiguous: result.ambiguous === true,
+              confirmBy,
             });
             logger.warn('delivery out of attempts with an unknown outcome; waiting for a report', {
               deliveryId,
@@ -249,6 +260,7 @@ export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
           errorCode,
           parts: result.parts ?? null,
           countAttempt,
+          confirmBy,
         });
         results.push(transition);
         return transition.kind === 'applied' ? to : 'skipped';
