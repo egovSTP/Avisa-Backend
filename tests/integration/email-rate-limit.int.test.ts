@@ -169,7 +169,7 @@ function startEmailWorkers(rate: EmailRateConfig): void {
   const budget = emailRateBudget(rate);
   for (const instance of instances) {
     const gate = observed(
-      emailRateGate({ pool: instance.pool, boss: instance.boss, budget }),
+      emailRateGate({ pool: instance.pool, boss: instance.boss, budget, logger }),
       instance.name,
     );
     gates.push(gate);

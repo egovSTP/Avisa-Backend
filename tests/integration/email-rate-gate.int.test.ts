@@ -41,7 +41,8 @@ import { PRISMA_TIMEOUT_MS, runPrisma } from './support/prisma.js';
 const BUDGET: EmailRateBudget = { effective: 3, normalCap: 2 };
 const NO_RESERVE: EmailRateBudget = { effective: 3, normalCap: 3 };
 
-const { logger } = captureLogs();
+const logs = captureLogs();
+const { logger } = logs;
 let database: TestDatabase;
 /** avisa_app, as the workers connect. */
 let pool: pg.Pool;
@@ -141,8 +142,8 @@ beforeEach(async () => {
 
 function gate(budget: EmailRateBudget = BUDGET, on: 'a' | 'b' = 'a'): EmailRateGate {
   return on === 'a'
-    ? emailRateGate({ pool, boss, budget })
-    : emailRateGate({ pool: otherPool, boss: otherBoss, budget });
+    ? emailRateGate({ pool, boss, budget, logger })
+    : emailRateGate({ pool: otherPool, boss: otherBoss, budget, logger });
 }
 
 /** A real e-mail delivery, without its job. */
@@ -301,6 +302,32 @@ describe('email rate gate: the sliding window', () => {
   });
 });
 
+describe('email rate gate: a job that cannot take a slot', () => {
+  it.each([
+    ['whose delivery does not exist', randomUUID()],
+    ['whose delivery id is not a UUID', 'not-a-uuid'],
+  ])('fails a job %s and goes on with the next one', async (_case, deliveryId) => {
+    // A retry waits, as the queue's back-off makes it in production.
+    const bad = await boss.send(
+      DELIVERY_QUEUES.email,
+      { deliveryId, notificationId: randomUUID(), channel: 'email' },
+      { retryDelay: 60 },
+    );
+    if (bad === null) throw new Error('pg-boss did not enqueue the job');
+    const good = await enqueueEmail();
+    const gateA = gate();
+
+    expect(await gateA.reserve()).toEqual({ kind: 'idle' });
+    expect(['retry', 'failed']).toContain(await jobState(bad));
+    expect(await slotRows()).toEqual([]);
+
+    expectJob(await gateA.reserve(), good);
+    expect((await slotRows()).map((slot) => slot.delivery_id)).toEqual([good]);
+    const alert = logs.lines().find((line) => line.alert === 'email-gate' && line.jobId === bad);
+    expect(alert).toMatchObject({ level: 'error', pgCode: expect.any(String) as unknown });
+  });
+});
+
 describe('email rate gate: cooldown', () => {
   it('never shortens a cooldown, and waits until it ends', async () => {
     const job = await enqueueEmail(HIGH_PRIORITY);
@@ -346,6 +373,21 @@ describe('email rate gate: status', () => {
     expect(status.used).toBe(3);
     expect(status.secondsToNextSlot).toBeGreaterThan(3590);
     expect(status.secondsToNextSlot).toBeLessThanOrEqual(3600);
+  });
+
+  it('reports the cooldown when it ends after the window frees a slot', async () => {
+    const gateA = gate();
+    await takeSlots(1);
+    await gateA.cooldown(15);
+    const cooling = await gateA.status();
+    expect(cooling.secondsToNextSlot).toBeGreaterThan(15 * 60 - 10);
+    expect(cooling.secondsToNextSlot).toBeLessThanOrEqual(15 * 60);
+
+    // A full window that frees a slot only in an hour outlasts the cooldown.
+    await takeSlots(2);
+    const full = await gateA.status();
+    expect(full.secondsToNextSlot).toBeGreaterThan(3590);
+    expect(full.secondsToNextSlot).toBeLessThanOrEqual(3600);
   });
 
   it('reports the ready jobs waiting in the queue', async () => {

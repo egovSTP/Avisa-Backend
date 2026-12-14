@@ -316,7 +316,7 @@ queue
       );
     }
     if (emailWorked && !shuttingDown) {
-      const gate = emailRateGate({ pool, boss, budget: emailBudget });
+      const gate = emailRateGate({ pool, boss, budget: emailBudget, logger });
       emailGate = gate;
       emailWorker = startEmailWorker({
         boss,

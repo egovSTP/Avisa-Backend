@@ -9,16 +9,34 @@
  * with the same client, so the job and its slot commit or roll back together, and a job is
  * never fetched while the window is full.
  *
+ * A job whose slot cannot be recorded (its delivery does not exist, its delivery id is not a
+ * UUID) would otherwise roll back to the top of the queue and be fetched again by every
+ * reservation, stopping all e-mail. Such a job is failed (INVALID_JOB) in the same
+ * transaction, so pg-boss retries it with the queue's back-off and then dead-letters it.
+ *
  * Every time decision uses the database clock (clock_timestamp()), never this process's.
  */
 import type pg from 'pg';
 import type { JobWithMetadata, PgBoss, QueueStats } from 'pg-boss';
 import { withTransaction } from '../../db/transaction.js';
+import type { Logger } from '../../logging/logger.js';
 import { DELIVERY_QUEUES, type DeliveryJob } from '../../queue/delivery-queue.js';
 import { EMAIL_RATE_BUCKET, HIGH_PRIORITY, type EmailRateBudget } from './rate-budget.js';
 
 /** First key of the two-key advisory lock: "e-mail rate bucket". Webhooks use 1163022406. */
 export const EMAIL_RATE_LOCK_NAMESPACE = 1_163_022_407;
+
+/** The error code a job gets when its slot cannot be recorded. */
+export const INVALID_JOB = 'INVALID_JOB';
+
+/**
+ * SQLSTATE classes that say the job's data is wrong (22 data exception, 23 integrity
+ * constraint violation), not that the database is unavailable: only these fail the job.
+ */
+function isBadJobData(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && (code.startsWith('22') || code.startsWith('23'));
+}
 
 export type Reservation =
   /** A job to process now; its slot is taken. */
@@ -33,7 +51,10 @@ export interface EmailRateStatus {
   used: number;
   effective: number;
   normalCap: number;
-  /** 0 while a slot is free; otherwise until the oldest slot leaves the window. */
+  /**
+   * 0 while a slot is free and no cooldown runs; otherwise the longer of the wait for the
+   * oldest slot to leave a full window and the rest of the cooldown.
+   */
   secondsToNextSlot: number;
   coolingDownUntil: Date | null;
   /** Ready deliver-email jobs, as pg-boss last counted them (refreshed about once a minute). */
@@ -53,11 +74,12 @@ export interface EmailRateGateDeps {
   pool: pg.Pool;
   boss: PgBoss;
   budget: EmailRateBudget;
+  logger: Logger;
   bucket?: string;
 }
 
 export function emailRateGate(deps: EmailRateGateDeps): EmailRateGate {
-  const { pool, boss, budget } = deps;
+  const { pool, boss, budget, logger } = deps;
   const bucket = deps.bucket ?? EMAIL_RATE_BUCKET;
   const queue = DELIVERY_QUEUES.email;
 
@@ -100,11 +122,34 @@ export function emailRateGate(deps: EmailRateGateDeps): EmailRateGate {
     });
     if (job === undefined) return { kind: 'idle' };
 
-    const slot = await client.query<{ id: string }>(
-      `INSERT INTO email_send_slots (bucket, delivery_id, job_id) VALUES ($1, $2, $3)
-       RETURNING id::text`,
-      [bucket, job.data.deliveryId, job.id],
-    );
+    // Read defensively: the payload is whatever was sent to the queue.
+    const deliveryId = (job.data as Partial<DeliveryJob> | null)?.deliveryId;
+    await client.query('SAVEPOINT email_send_slot');
+    let slot: pg.QueryResult<{ id: string }>;
+    try {
+      slot = await client.query<{ id: string }>(
+        `INSERT INTO email_send_slots (bucket, delivery_id, job_id) VALUES ($1, $2, $3)
+         RETURNING id::text`,
+        [bucket, deliveryId ?? null, job.id],
+      );
+    } catch (error) {
+      if (!isBadJobData(error)) throw error;
+      await client.query('ROLLBACK TO SAVEPOINT email_send_slot');
+      await boss.fail(
+        queue,
+        { id: job.id, retryCount: job.retryCount },
+        { errorCode: INVALID_JOB },
+        { db },
+      );
+      logger.error('an e-mail job cannot take a send slot; failed it', {
+        alert: 'email-gate',
+        queue,
+        jobId: job.id,
+        deliveryId: typeof deliveryId === 'string' ? deliveryId : null,
+        pgCode: (error as { code: string }).code,
+      });
+      return { kind: 'idle' };
+    }
     const slotId = slot.rows[0]?.id;
     if (slotId === undefined) throw new Error('the e-mail send slot was not recorded');
     return { kind: 'job', job, slotId };
@@ -143,12 +188,16 @@ export function emailRateGate(deps: EmailRateGateDeps): EmailRateGate {
           used: number;
           seconds_to_free: number | null;
           cooling_until: Date | null;
+          seconds_to_cooled: number | null;
         }>(
           `SELECT count(*)::int AS used,
                   extract(epoch FROM min(taken_at) + interval '1 hour' - clock_timestamp())::float8
                     AS seconds_to_free,
                   (SELECT cooldown_until FROM email_rate_buckets
-                    WHERE bucket = $1 AND cooldown_until > clock_timestamp()) AS cooling_until
+                    WHERE bucket = $1 AND cooldown_until > clock_timestamp()) AS cooling_until,
+                  (SELECT extract(epoch FROM cooldown_until - clock_timestamp())::float8
+                     FROM email_rate_buckets
+                    WHERE bucket = $1 AND cooldown_until > clock_timestamp()) AS seconds_to_cooled
              FROM email_send_slots
             WHERE bucket = $1 AND taken_at > clock_timestamp() - interval '1 hour'`,
           [bucket],
@@ -157,7 +206,8 @@ export function emailRateGate(deps: EmailRateGateDeps): EmailRateGate {
       ]);
       const row = rows[0];
       const used = row?.used ?? 0;
-      const secondsToFree = row?.seconds_to_free ?? 0;
+      const windowSeconds = used >= budget.effective ? (row?.seconds_to_free ?? 0) : 0;
+      const cooldownSeconds = row?.seconds_to_cooled ?? 0;
       // With persistQueueStats off there is one snapshot; otherwise the newest counts.
       const latest = stats.reduce<QueueStats | undefined>(
         (newest, snapshot) =>
@@ -168,7 +218,7 @@ export function emailRateGate(deps: EmailRateGateDeps): EmailRateGate {
         used,
         effective: budget.effective,
         normalCap: budget.normalCap,
-        secondsToNextSlot: used >= budget.effective ? Math.max(0, Math.ceil(secondsToFree)) : 0,
+        secondsToNextSlot: Math.max(0, Math.ceil(Math.max(windowSeconds, cooldownSeconds))),
         coolingDownUntil: row?.cooling_until ?? null,
         waiting: latest?.readyCount ?? 0,
       };
