@@ -20,6 +20,7 @@ const TABLES = [
   'notification_contents',
   'notifications',
   'sms_senders',
+  'sms_usage_daily',
   'system_api_keys',
   'system_sms_senders',
   'systems',
@@ -39,6 +40,7 @@ const APP_PRIVILEGES: Record<(typeof TABLES)[number] | '_prisma_migrations', Pri
   systems: ['SELECT', 'INSERT', 'UPDATE'],
   system_api_keys: ['SELECT', 'INSERT', 'UPDATE'],
   sms_senders: ['SELECT', 'INSERT', 'UPDATE'],
+  sms_usage_daily: ['SELECT', 'INSERT', 'UPDATE'],
   system_sms_senders: ['SELECT', 'INSERT', 'DELETE'],
   email_senders: ['SELECT', 'INSERT', 'UPDATE'],
   templates: ['SELECT', 'INSERT', 'UPDATE'],
@@ -117,12 +119,20 @@ async function insertNotification(systemId: string, idempotencyKey: string): Pro
   return firstRow(notification).id;
 }
 
+async function insertSmsSender(): Promise<string> {
+  const sender = await app.query<{ id: string }>(
+    `INSERT INTO sms_senders (name) VALUES ($1) RETURNING id`,
+    [`S${randomUUID().slice(0, 8)}`],
+  );
+  return firstRow(sender).id;
+}
+
 async function insertDeliveryWithEvent(): Promise<{ deliveryId: string; eventId: string }> {
   const { systemId } = await insertSystem();
   const notificationId = await insertNotification(systemId, randomUUID());
   const delivery = await app.query<{ id: string }>(
-    `INSERT INTO deliveries (notification_id, channel) VALUES ($1, 'sms') RETURNING id`,
-    [notificationId],
+    `INSERT INTO deliveries (notification_id, channel, sms_sender_id) VALUES ($1, 'sms', $2) RETURNING id`,
+    [notificationId, await insertSmsSender()],
   );
   const deliveryId = firstRow(delivery).id;
   const event = await app.query<{ id: string }>(
@@ -361,6 +371,17 @@ describe('integrity rules in the database', () => {
     });
   });
 
+  it('refuses an SMS delivery without its sender', async () => {
+    const { systemId } = await insertSystem();
+    const notificationId = await insertNotification(systemId, randomUUID());
+
+    await expect(
+      app.query(`INSERT INTO deliveries (notification_id, channel) VALUES ($1, 'sms')`, [
+        notificationId,
+      ]),
+    ).rejects.toMatchObject({ code: PG_CHECK_VIOLATION, constraint: 'deliveries_sms_has_sender' });
+  });
+
   it('refuses a delivery event that does not change the status', async () => {
     const { deliveryId } = await insertDeliveryWithEvent();
 
@@ -375,9 +396,10 @@ describe('integrity rules in the database', () => {
   it('lets the retention purge delete content without touching the delivery record', async () => {
     const { systemId } = await insertSystem();
     const notificationId = await insertNotification(systemId, randomUUID());
-    await app.query(`INSERT INTO deliveries (notification_id, channel) VALUES ($1, 'sms')`, [
-      notificationId,
-    ]);
+    await app.query(
+      `INSERT INTO deliveries (notification_id, channel, sms_sender_id) VALUES ($1, 'sms', $2)`,
+      [notificationId, await insertSmsSender()],
+    );
     await app.query(
       `INSERT INTO notification_contents (notification_id, sms_text, purge_after)
        VALUES ($1, 'O seu código é 123456.', now() - interval '1 day')`,

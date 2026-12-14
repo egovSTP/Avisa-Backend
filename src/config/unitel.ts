@@ -64,6 +64,17 @@ export function senderEnvKey(senderId: string): string {
     .replace(/^_+|_+$/g, '');
 }
 
+/**
+ * The Sender IDs listed in UNITEL_SENDERS (comma-separated, blanks dropped). Also read by
+ * the sender seed (src/cli/seed-sms-senders.ts), which needs no Unitel credentials.
+ */
+export function parseSenderIds(value: string | undefined): string[] {
+  return (value ?? '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item !== '');
+}
+
 const required = z.string({ error: 'is required' }).trim().min(1, 'is required');
 
 const milliseconds = (min: number, max: number, fallback: number) => {
@@ -91,12 +102,7 @@ const baseSchema = z
     }),
     UNITEL_SENDERS: z
       .string({ error: 'is required' })
-      .transform((value) =>
-        value
-          .split(',')
-          .map((item) => item.trim())
-          .filter((item) => item !== ''),
-      )
+      .transform(parseSenderIds)
       .refine((senders) => senders.length > 0, { error: 'must list at least one Sender ID' }),
     UNITEL_CONNECT_TIMEOUT_MS: milliseconds(100, 5_000, 2_000),
     UNITEL_TIMEOUT_MS: milliseconds(500, 8_000, 5_000),
@@ -137,10 +143,7 @@ export function parseUnitelConfig(raw: Record<string, string | undefined>): Unit
   const accounts = new Map<string, UnitelAccount>();
   const keys = new Map<string, string>();
   // From the raw value, so that their problems are listed even when others are found.
-  const senders = (input.UNITEL_SENDERS ?? '')
-    .split(',')
-    .map((item) => item.trim())
-    .filter((item) => item !== '');
+  const senders = parseSenderIds(input.UNITEL_SENDERS);
   for (const senderId of senders) {
     const key = senderEnvKey(senderId);
     if (key === '') {

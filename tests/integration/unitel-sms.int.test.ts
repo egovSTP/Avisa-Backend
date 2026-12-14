@@ -200,6 +200,15 @@ describe('Unitel handler: accepted', () => {
     const d = delivery({ content: { ...delivery().content, smsText: 'a'.repeat(161) } });
     expect(await send(d)).toMatchObject({ outcome: 'sent', parts: 2 });
   });
+
+  it('sends GSM-7 text and counts its parts, whatever text was stored', async () => {
+    // As UCS-2 this would be 102 code units, 2 parts; in GSM-7 it is 104 characters, 1 part.
+    const stored = `${'ã'.repeat(100)} €`;
+    const d = delivery({ content: { ...delivery().content, smsText: stored } });
+
+    expect(await send(d)).toMatchObject({ outcome: 'sent', parts: 1 });
+    expect((await simMessages()).map((m) => m.length)).toEqual([`${'a'.repeat(100)} EUR`.length]);
+  });
 });
 
 describe('Unitel handler: permanent refusals fail at once', () => {

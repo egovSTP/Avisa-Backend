@@ -130,6 +130,10 @@ const envSchema = z.object({
     .min(1, 'must be a whole number of days between 1 and 3650')
     .max(3650, 'must be a whole number of days between 1 and 3650')
     .default(90),
+  // Most parts an SMS may take (GSM-7: 160 characters in one part, 153 per part when
+  // longer). A longer text is refused with 400 when the notification is requested, never
+  // truncated. Unitel bills every part.
+  SMS_MAX_PARTS: wholeNumber(1, 10).default(3),
   // Swagger UI at /docs. Optional: on by default outside production, off in production
   // unless set to true (see apiDocsEnabled()).
   API_DOCS_ENABLED: z

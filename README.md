@@ -229,7 +229,8 @@ curl -X POST "$AVISA/notifications" -H "X-API-Key: $KEY" -H "Idempotency-Key: go
   `emailSubject` with `emailText` and/or `emailHtml`, `inapp`). Each requested channel
   needs its recipient field (`phone`, `email`, `userId`). Phone numbers must be São Tomé
   and Príncipe mobile numbers; they are stored in E.164 (`+2399912345`).
-- `senders.sms` must be a Sender ID assigned to the system (default: the system's);
+- `senders.sms` must be a Sender ID assigned to the system (default: the system's; a
+  system without one must name it, or gets a 400);
   `senders.email` must be the system's own address or its institution's. Templates must
   belong to the system. Every problem comes back in one 400 with a pointer per field.
 - The same key and the same request again: `202` with the original notification and
@@ -243,7 +244,13 @@ curl -X POST "$AVISA/notifications" -H "X-API-Key: $KEY" -H "Idempotency-Key: go
   no outbox. The job id is the delivery id; jobs carry ids only.
 - SMS text, from a template or ready-made, is sent in the GSM-7 basic set without
   accents (`ã` → `a`, `«»` → `"`), and its part count is stored on the delivery at once
-  ([src/channels/sms/gsm7.ts](src/channels/sms/gsm7.ts)).
+  ([src/channels/sms/gsm7.ts](src/channels/sms/gsm7.ts)). A text over `SMS_MAX_PARTS`
+  parts (default 3: 459 characters) is refused with a 400, never truncated. The Unitel
+  handler sends that GSM-7 text and its part count replaces the stored one when sent.
+- SMS usage is counted in `sms_usage_daily` per UTC day, system, institution and Sender
+  ID (one Unitel account each), in the transaction that moves the delivery to `sent`:
+  messages and parts. A failed or retried SMS is not counted; a delivered one is not
+  counted twice.
 
 **Templates** ([src/modules/templates](src/modules/templates)). A template version is
 immutable: its declared variables and its content per channel (SMS text; e-mail subject,
@@ -407,6 +414,7 @@ Integration tests need Docker: they start their own PostgreSQL 19 with Testconta
 | `openapi:export`            | Write the OpenAPI document to `dist/openapi.json` (no database needed)  |
 | `pgboss:sql`                | Print pg-boss's install or upgrade SQL, for a migration                 |
 | `templates:seed`            | Add the two example templates to a system (not in production)           |
+| `senders:seed`              | Add the `UNITEL_SENDERS` Sender IDs; `-- --system <name>` assigns them  |
 | `db:migrate`                | Apply pending migrations (`prisma migrate deploy`, as avisa_migrator)   |
 | `db:migrate:dev`            | Create and apply a migration from `prisma/schema.prisma` (development)  |
 | `db:status`                 | Show which migrations are applied                                       |

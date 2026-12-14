@@ -19,12 +19,18 @@
  *   - after that, any 'retry' carries the SerialNo as providerRef, so the worker sends no
  *     more: the delivery stays queued with AWAITING_DELIVERY_REPORT (T1.4, T2.3).
  * So a message is resent at most once after an ambiguous attempt.
+ *
+ * Text: the stored text is already GSM-7 (toGsm7() runs when the notification is accepted,
+ * for templates and ready text alike). It goes through toGsm7() once more here, which
+ * changes nothing in GSM-7 text, so that what reaches Unitel is GSM-7 whatever wrote the
+ * row; 'sent' carries the parts of exactly that text, which replace the count stored on
+ * acceptance and are what usage counts.
  */
 import type { UnitelConfig } from '../../config/unitel.js';
 import { serialNo } from '../../config/unitel.js';
 import type { Logger } from '../../logging/logger.js';
 import type { ChannelHandler, HandlerResult } from '../handler.js';
-import { smsParts } from './gsm7.js';
+import { smsParts, toGsm7 } from './gsm7.js';
 import { UNITEL_ACCEPTED, type UnitelCallResult, type UnitelClient } from './unitel-client.js';
 
 /** Documented ResponseCodes that refuse the message for good (a2p-api.md, "Erros"). */
@@ -150,9 +156,10 @@ export function unitelSmsHandler(deps: UnitelHandlerDeps): ChannelHandler {
     async send(delivery, { signal }) {
       const { deliveryId } = delivery;
       const phone = delivery.recipient.phone;
-      const text = delivery.content.smsText;
+      const stored = delivery.content.smsText;
       if (phone === null) return { outcome: 'failed', errorCode: SMS_ERRORS.noRecipient };
-      if (text === null) return { outcome: 'failed', errorCode: SMS_ERRORS.noContent };
+      if (stored === null) return { outcome: 'failed', errorCode: SMS_ERRORS.noContent };
+      const text = toGsm7(stored);
       // Stored as E.164 (+2399912345); Unitel wants the digits with the country code.
       const msisdn = phone.replace(/^\+/, '');
       if (!/^\d{8,15}$/.test(msisdn)) {
