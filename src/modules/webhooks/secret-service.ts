@@ -45,6 +45,9 @@ const summary = (row: SecretRow): WebhookSecretSummary => ({
 /** Grace periods the CLI accepts, in hours. */
 export const MAX_GRACE_HOURS = 720;
 
+/** Runs in the transaction of an issue or rotation, after the new secret is written. */
+export type AfterWrite = (client: pg.PoolClient, issued: IssuedWebhookSecret) => Promise<void>;
+
 export function webhookSecretService(pool: pg.Pool, masterKey: MasterKey | undefined) {
   function key(): MasterKey {
     if (masterKey === undefined) {
@@ -85,8 +88,11 @@ export function webhookSecretService(pool: pg.Pool, masterKey: MasterKey | undef
   }
 
   return {
-    /** The system's first secret; refused if it already has one (use rotate). */
-    async issue(systemName: string): Promise<IssuedWebhookSecret> {
+    /**
+     * The system's first secret; refused if it already has one (use rotate). afterWrite
+     * runs in the same transaction (the admin API's audit row).
+     */
+    async issue(systemName: string, afterWrite?: AfterWrite): Promise<IssuedWebhookSecret> {
       key();
       return withTransaction(pool, async (client) => {
         const system = await lockSystem(client, systemName);
@@ -100,7 +106,9 @@ export function webhookSecretService(pool: pg.Pool, masterKey: MasterKey | undef
             `O sistema "${system.name}" já tem um segredo ativo: para o substituir, use rotate.`,
           );
         }
-        return insert(client, system);
+        const issued = await insert(client, system);
+        await afterWrite?.(client, issued);
+        return issued;
       });
     },
 
@@ -108,7 +116,11 @@ export function webhookSecretService(pool: pg.Pool, masterKey: MasterKey | undef
      * A new secret. The current one keeps signing for graceHours (0: stops at once); one
      * already on its way out stops now, so at most two sign.
      */
-    async rotate(systemName: string, graceHours: number): Promise<IssuedWebhookSecret> {
+    async rotate(
+      systemName: string,
+      graceHours: number,
+      afterWrite?: AfterWrite,
+    ): Promise<IssuedWebhookSecret> {
       if (!Number.isInteger(graceHours) || graceHours < 0 || graceHours > MAX_GRACE_HOURS) {
         throw new ValidationError([
           {
@@ -131,7 +143,9 @@ export function webhookSecretService(pool: pg.Pool, masterKey: MasterKey | undef
             WHERE system_id = $1 AND expires_at IS NULL`,
           [system.id, graceHours],
         );
-        return insert(client, system);
+        const issued = await insert(client, system);
+        await afterWrite?.(client, issued);
+        return issued;
       });
     },
 

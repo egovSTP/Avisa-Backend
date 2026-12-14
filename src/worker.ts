@@ -22,6 +22,10 @@
  * the e-mails that bounced; hard bounces suppress the address. Without it e-mail stays
  * sent, as SMTP gives no proof either way.
  *
+ * Institutions (T4.1): when INSTITUTION_API_KEY, PDI_CONSUMER_KEY and PDI_CONSUMER_SECRET
+ * are set, a pg-boss schedule (INSTITUTION_SYNC_CRON, UTC) refreshes the institutions
+ * cache from the Institutions API.
+ *
  * Health: /health/live and /health/ready on WORKER_HEALTH_PORT (database, queue, and the
  * SMTP login when e-mail is real). The SMTP login is also checked once at start; a failure
  * is logged as an alert and makes the worker not ready, but does not stop SMS.
@@ -59,6 +63,12 @@ import { pgWebhookRepository } from './modules/webhooks/repository.js';
 import { parseMasterKey } from './modules/webhooks/secrets.js';
 import { httpWebhookSender } from './modules/webhooks/sender.js';
 import { createQueueRuntime, queueCheck } from './queue/boss.js';
+import { startInstitutionSync } from './queue/institution-sync-worker.js';
+import {
+  institutionApiClient,
+  institutionApiConfigFromEnv,
+} from './modules/institutions/client.js';
+import { institutionSync } from './modules/institutions/sync.js';
 import type { DeliveryChannel } from './queue/delivery-queue.js';
 import { startDeliveryWorkers, type DeliveryWorkerConfig } from './queue/delivery-workers.js';
 import { pgBossWebhookQueue } from './queue/webhook-queue.js';
@@ -175,6 +185,8 @@ const connections =
   (webhooksEnabled ? env.WEBHOOK_CONCURRENCY : 0) +
   // The bounce job: its advisory lock, and the transaction of the bounce it handles.
   (bounces === null ? 0 : 2) +
+  // The institutions sync (T4.1): one transaction at a time.
+  1 +
   2;
 const pool = createPool({
   databaseUrl: env.DATABASE_URL,
@@ -186,7 +198,8 @@ const queue = createQueueRuntime({
   databaseUrl: env.DATABASE_URL,
   applicationName: 'avisa-worker-queue',
   logger,
-  boss: { supervise: true },
+  // schedule: the cron of the institutions sync (T4.1).
+  boss: { supervise: true, schedule: true },
 });
 
 const events = deliveryEventBus(logger);
@@ -310,6 +323,13 @@ if (webhooks === undefined) {
   logger.warn('WEBHOOK_SECRETS_KEY is not set: status webhooks wait in their queue');
 }
 
+// The institutions cache (T4.1): refreshed on a schedule, when the API is configured.
+const institutionApi = institutionApiConfigFromEnv(env);
+const institutions =
+  institutionApi === null
+    ? null
+    : institutionSync({ pool, source: institutionApiClient(institutionApi), logger });
+
 queue.start();
 queue
   .started()
@@ -329,6 +349,7 @@ queue
         logger,
       );
     }
+    await startInstitutionSync(boss, institutions, env.INSTITUTION_SYNC_CRON, logger);
     return started;
   })
   .then((started) => {

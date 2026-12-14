@@ -17,6 +17,7 @@
     "dev:worker": "tsx watch src/worker.ts",
     "build": "tsc -p tsconfig.build.json",
     "openapi:export": "tsx scripts/export-openapi.ts",
+    "admin": "tsx src/cli/admin.ts",
     "api-keys": "tsx src/cli/api-keys.ts",
     "templates:seed": "tsx src/cli/seed-templates.ts",
     "templates:base-sql": "tsx scripts/base-templates-sql.ts",

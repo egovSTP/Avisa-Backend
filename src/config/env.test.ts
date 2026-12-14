@@ -68,7 +68,7 @@ describe('parseEnv', () => {
       AUTENTICA_JWT_ALGORITHMS: ['RS256'],
       AUTH_CLOCK_TOLERANCE_SECONDS: 30,
       AUTH_SERVICE_ACCOUNT_PREFIX: 'service-account-',
-      AUTH_CLAIM_INSTITUTION_ID: ['institutionId', 'institution_id'],
+      AUTH_CLAIM_INSTITUTION_ID: ['InstitutionId', 'institutionId', 'institution_id'],
       AUTH_CLAIM_INSTITUTION_NAME: ['institutionName', 'institution_name'],
       AUTH_ROLE_ADMIN: 'avisa-admin',
       AUTH_ROLE_INSTITUTION_MANAGER: 'avisa-institution-manager',
@@ -95,6 +95,11 @@ describe('parseEnv', () => {
       WEBHOOK_RETRY_DELAY_MAX_SECONDS: 3600,
       WEBHOOK_TIMEOUT_SECONDS: 10,
       WORKER_HEALTH_PORT: 4001,
+      INSTITUTION_API_URL: 'https://api-pdi.gov.st/search/1.0.0',
+      INSTITUTION_API_TIMEOUT_SECONDS: 15,
+      INSTITUTION_SYNC_CRON: '0 2 * * *',
+      EMAIL_SENDER_ALLOWED_DOMAINS: ['avisa.gov.st'],
+      ADMIN_TEST_SEND_DAILY_LIMIT: 10,
     });
   });
 

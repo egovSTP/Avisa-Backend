@@ -45,6 +45,7 @@ export function sessionAuth(options: SessionAuthOptions): RequestHandler {
       userId: session.sub,
       roles: session.roles,
       institutionId: session.institutionId ?? undefined,
+      email: session.email,
     };
     req.principal = principal;
     next();

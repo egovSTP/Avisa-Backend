@@ -19,6 +19,7 @@
  *
  * The system is always the authenticated one (principal), never one from the request.
  */
+import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { gsm7Capacity, smsParts, smsSize, toGsm7 } from '../../channels/sms/gsm7.js';
 import type { SystemPrincipal } from '../../auth/principal.js';
@@ -33,7 +34,7 @@ import type { Logger } from '../../logging/logger.js';
 import type { DeliveryQueue } from '../../queue/delivery-queue.js';
 import type { DeliveryMetrics } from '../deliveries/metrics.js';
 import type { DeliveryStateMachine, TransitionResult } from '../deliveries/state-machine.js';
-import type { SenderLookup } from '../senders/repository.js';
+import { effectiveEmailSender, type SenderLookup } from '../senders/repository.js';
 import { EMAIL_SUPPRESSED, type SuppressionLookup } from '../suppressions/repository.js';
 import type { TemplateLookup } from '../templates/repository.js';
 import {
@@ -83,6 +84,25 @@ export interface NotificationService {
     request: NotificationRequest,
   ): Promise<SubmitResult>;
   get(principal: SystemPrincipal, id: string): Promise<NotificationView>;
+  /**
+   * An admin test send (T4.1): one e-mail, already rendered, to the person's own address.
+   * Stored and enqueued like any notification (is_test, never a webhook to the system).
+   */
+  submitTest(test: TestSend): Promise<NotificationAccepted>;
+}
+
+export interface TestSend {
+  system: { id: string; name: string };
+  /** Autentica sub of the person asking. */
+  requestedBy: string;
+  /** Their own e-mail, from their session. */
+  email: string;
+  /** The stored version rendered, or null for an unsaved draft. */
+  templateVersionId: string | null;
+  variables: Readonly<Record<string, unknown>>;
+  content: { subject: string; text: string | null; html: string | null };
+  /** Runs first in the transaction: the per-person daily limit. */
+  beforeInsert?: (client: pg.PoolClient) => Promise<void>;
 }
 
 /** What the database rules settle: the sender per channel and the content to store. */
@@ -242,7 +262,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       }
       return match.id;
     }
-    return own.find((sender) => sender?.active === true)?.id ?? null;
+    return effectiveEmailSender({ override, institutionDefault, globalDefault })?.sender.id ?? null;
   }
 
   async function plan(principal: SystemPrincipal, request: NotificationRequest): Promise<Plan> {
@@ -337,6 +357,98 @@ export function notificationService(deps: NotificationServiceDeps): Notification
     };
   }
 
+  interface Acceptance {
+    systemId: string;
+    systemName: string;
+    idempotencyKey: string;
+    hash: string;
+    reference: string | null;
+    channels: Channel[];
+    recipient: { phone: string | null; email: string | null; userId: string | null };
+    callbackUrl: string | null;
+    accepted: Plan;
+    /** A test send from the admin panel: who asked for it. */
+    testRequestedBy: string | null;
+    /** Runs first in the transaction (the test-send limit). */
+    beforeInsert?: (client: pg.PoolClient) => Promise<void>;
+  }
+
+  /**
+   * Step 3 of submit(): the rows and the jobs, in one transaction. null when the same
+   * idempotency key committed meanwhile.
+   */
+  async function store(input: Acceptance) {
+    const { channels, recipient, accepted } = input;
+    const suppressed =
+      channels.includes('email') &&
+      recipient.email !== null &&
+      (await deps.suppressions.isSuppressed(recipient.email));
+    const failedAtOnce: TransitionResult[] = [];
+
+    const stored = await withTransaction(deps.pool, async (client) => {
+      await input.beforeInsert?.(client);
+      const notificationId = await notifications.insertNotification(client, {
+        systemId: input.systemId,
+        idempotencyKey: input.idempotencyKey,
+        requestHash: input.hash,
+        reference: input.reference,
+        // Only the recipients of the requested channels are kept.
+        recipientPhone: channels.includes('sms') ? recipient.phone : null,
+        recipientEmail: channels.includes('email') ? recipient.email : null,
+        recipientUserId: channels.includes('inapp') ? recipient.userId : null,
+        templateVersionId: accepted.templateVersionId,
+        callbackUrl: input.callbackUrl,
+        testRequestedBy: input.testRequestedBy,
+      });
+      if (notificationId === null) return null; // the same key committed meanwhile
+
+      await notifications.insertContent(client, notificationId, {
+        ...accepted.content,
+        retentionDays: deps.contentRetentionDays,
+      });
+      const deliveries = await notifications.insertQueuedDeliveries(
+        client,
+        notificationId,
+        channels.map((channel) => ({
+          channel,
+          smsSenderId: channel === 'sms' ? accepted.smsSenderId : null,
+          emailSenderId: channel === 'email' ? accepted.emailSenderId : null,
+          smsParts: channel === 'sms' ? accepted.smsParts : null,
+        })),
+      );
+      for (const delivery of deliveries) {
+        if (!suppressed || delivery.channel !== 'email') continue;
+        const result = await deps.stateMachine.transitionIn(client, {
+          deliveryId: delivery.id,
+          to: 'failed',
+          errorCode: EMAIL_SUPPRESSED,
+        });
+        if (result.kind !== 'applied') {
+          throw new Error(`could not fail the suppressed delivery ${delivery.id}: ${result.kind}`);
+        }
+        failedAtOnce.push(result);
+        delivery.status = 'failed';
+      }
+      // Called even with no job: it refuses (503) while the queue is down, as for any request.
+      await queue.enqueue(
+        client,
+        deliveries
+          .filter((delivery) => delivery.status === 'queued')
+          .map((delivery) => ({
+            deliveryId: delivery.id,
+            notificationId,
+            channel: delivery.channel,
+          })),
+      );
+      return { notificationId, deliveries };
+    });
+    if (stored === null) return null;
+
+    for (const delivery of stored.deliveries) deps.metrics?.increment(delivery.channel, 'queued');
+    deps.stateMachine.publish(failedAtOnce);
+    return { ...stored, suppressed };
+  }
+
   return {
     async submit(principal, idempotencyKey, request) {
       const { systemId } = principal;
@@ -347,69 +459,21 @@ export function notificationService(deps: NotificationServiceDeps): Notification
 
       const accepted = await plan(principal, request);
       const channels = [...new Set(request.channels)];
-      const { recipient } = request;
-      const suppressed =
-        channels.includes('email') &&
-        recipient.email !== undefined &&
-        (await deps.suppressions.isSuppressed(recipient.email));
-      const failedAtOnce: TransitionResult[] = [];
-
-      const stored = await withTransaction(deps.pool, async (client) => {
-        const notificationId = await notifications.insertNotification(client, {
-          systemId,
-          idempotencyKey,
-          requestHash: hash,
-          reference: request.reference ?? null,
-          // Only the recipients of the requested channels are kept.
-          recipientPhone: channels.includes('sms') ? (recipient.phone ?? null) : null,
-          recipientEmail: channels.includes('email') ? (recipient.email ?? null) : null,
-          recipientUserId: channels.includes('inapp') ? (recipient.userId ?? null) : null,
-          templateVersionId: accepted.templateVersionId,
-          callbackUrl: request.callbackUrl ?? null,
-        });
-        if (notificationId === null) return null; // the same key committed meanwhile
-
-        await notifications.insertContent(client, notificationId, {
-          ...accepted.content,
-          retentionDays: deps.contentRetentionDays,
-        });
-        const deliveries = await notifications.insertQueuedDeliveries(
-          client,
-          notificationId,
-          channels.map((channel) => ({
-            channel,
-            smsSenderId: channel === 'sms' ? accepted.smsSenderId : null,
-            emailSenderId: channel === 'email' ? accepted.emailSenderId : null,
-            smsParts: channel === 'sms' ? accepted.smsParts : null,
-          })),
-        );
-        for (const delivery of deliveries) {
-          if (!suppressed || delivery.channel !== 'email') continue;
-          const result = await deps.stateMachine.transitionIn(client, {
-            deliveryId: delivery.id,
-            to: 'failed',
-            errorCode: EMAIL_SUPPRESSED,
-          });
-          if (result.kind !== 'applied') {
-            throw new Error(
-              `could not fail the suppressed delivery ${delivery.id}: ${result.kind}`,
-            );
-          }
-          failedAtOnce.push(result);
-          delivery.status = 'failed';
-        }
-        // Called even with no job: it refuses (503) while the queue is down, as for any request.
-        await queue.enqueue(
-          client,
-          deliveries
-            .filter((delivery) => delivery.status === 'queued')
-            .map((delivery) => ({
-              deliveryId: delivery.id,
-              notificationId,
-              channel: delivery.channel,
-            })),
-        );
-        return { notificationId, deliveries };
+      const stored = await store({
+        systemId,
+        systemName: principal.systemName,
+        idempotencyKey,
+        hash,
+        reference: request.reference ?? null,
+        channels,
+        recipient: {
+          phone: request.recipient.phone ?? null,
+          email: request.recipient.email ?? null,
+          userId: request.recipient.userId ?? null,
+        },
+        callbackUrl: request.callbackUrl ?? null,
+        accepted,
+        testRequestedBy: null,
       });
 
       if (stored === null) {
@@ -418,14 +482,12 @@ export function notificationService(deps: NotificationServiceDeps): Notification
         return repeat(principal, idempotencyKey, winner, hash);
       }
 
-      for (const delivery of stored.deliveries) deps.metrics?.increment(delivery.channel, 'queued');
-      deps.stateMachine.publish(failedAtOnce);
       logger.info('notification accepted', {
         notificationId: stored.notificationId,
         system: principal.systemName,
         channels,
         template: request.template?.key ?? null,
-        ...(suppressed ? { suppressed: ['email'] } : {}),
+        ...(stored.suppressed ? { suppressed: ['email'] } : {}),
       });
       return {
         notification: {
@@ -434,6 +496,54 @@ export function notificationService(deps: NotificationServiceDeps): Notification
           deliveries: stored.deliveries.map(({ channel, status }) => ({ channel, status })),
         },
         replayed: false,
+      };
+    },
+
+    async submitTest(test) {
+      const errors: FieldError[] = [];
+      const emailSenderId = await resolveEmailSender(test.system.id, undefined, errors);
+      if (errors.length > 0) throw new ValidationError(errors);
+      const id = randomUUID();
+      const stored = await store({
+        systemId: test.system.id,
+        systemName: test.system.name,
+        idempotencyKey: `admin-test-${id}`,
+        hash: createHash('sha256').update(id).digest('hex'),
+        reference: null,
+        channels: ['email'],
+        recipient: { phone: null, email: test.email, userId: null },
+        callbackUrl: null,
+        accepted: {
+          templateVersionId: test.templateVersionId,
+          smsSenderId: null,
+          emailSenderId,
+          smsParts: null,
+          content: {
+            variables: { ...test.variables },
+            smsText: null,
+            emailSubject: test.content.subject,
+            emailText: test.content.text,
+            emailHtml: test.content.html,
+            inappTitle: null,
+            inappBody: null,
+            inappLink: null,
+          },
+        },
+        testRequestedBy: test.requestedBy,
+        beforeInsert: test.beforeInsert,
+      });
+      if (stored === null) throw new Error('a fresh idempotency key was already used');
+      logger.info('notification accepted', {
+        notificationId: stored.notificationId,
+        system: test.system.name,
+        channels: ['email'],
+        test: true,
+        ...(stored.suppressed ? { suppressed: ['email'] } : {}),
+      });
+      return {
+        id: stored.notificationId,
+        reference: null,
+        deliveries: stored.deliveries.map(({ channel, status }) => ({ channel, status })),
       };
     },
 

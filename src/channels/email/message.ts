@@ -83,24 +83,47 @@ export function messageIdFor(deliveryId: string, domain: string): string {
 }
 
 /** Null when the delivery has no recipient or no subject (nothing that can be sent). */
+/**
+ * A rendered e-mail in the common layout, as it goes out: the HTML part made from the text
+ * when there is none, and the text part from the HTML. Also the admin preview (T4.1).
+ */
+export function layOutEmail(input: {
+  systemName: string;
+  logoUrl: string | null;
+  hasReplyTo: boolean;
+  subject: string;
+  html: string | null;
+  text: string | null;
+}): { subject: string; html: string; text: string } {
+  const subject = displayName(input.subject);
+  const bodyHtml = input.html ?? textToHtml(input.text ?? '');
+  const bodyText = input.text ?? htmlToText(bodyHtml);
+  const { html, text } = renderEmailLayout({
+    systemName: displayName(input.systemName),
+    logoUrl: input.logoUrl,
+    subject,
+    bodyHtml,
+    bodyText,
+    hasReplyTo: input.hasReplyTo,
+  });
+  return { subject, html, text };
+}
+
 export function buildEmail(delivery: DeliveryToSend, options: EmailOptions): OutgoingEmail | null {
   const to = delivery.recipient.email;
   const { emailSubject, emailHtml, emailText } = delivery.content;
   if (to === null || emailSubject === null || (emailHtml === null && emailText === null)) {
     return null;
   }
-  const subject = displayName(emailSubject);
-  const bodyHtml = emailHtml ?? textToHtml(emailText ?? '');
-  const bodyText = emailText ?? htmlToText(bodyHtml);
   const fromName = displayName(delivery.systemDisplayName);
   const fromAddress = delivery.emailSender?.address ?? options.defaultFrom;
-  const { html, text } = renderEmailLayout({
-    systemName: fromName,
+  const { subject, html, text } = layOutEmail({
+    systemName: delivery.systemDisplayName,
     logoUrl: delivery.systemEmailLogoUrl,
-    subject,
-    bodyHtml,
-    bodyText,
     hasReplyTo: delivery.systemEmailReplyTo !== null,
+    subject: emailSubject,
+    html: emailHtml,
+    text: emailText,
   });
   return {
     credentialRef: delivery.emailSender?.credentialRef ?? DEFAULT_CREDENTIAL_REF,

@@ -41,8 +41,10 @@ erDiagram
     institutions {
         text id PK "Institutions API id"
         text name
-        text acronym
-        text status
+        text acronym "not in the API yet"
+        text status "active, or inactive once unlisted"
+        text code_ug
+        text ministry_name
         timestamptz synced_at
         uuid default_email_sender_id FK
     }
@@ -128,6 +130,8 @@ erDiagram
         text recipient_user_id
         uuid template_version_id FK
         text callback_url
+        boolean is_test "admin test send"
+        text test_requested_by "Autentica sub"
         timestamptz created_at
     }
     notification_contents {
@@ -221,13 +225,25 @@ erDiagram
         int messages
         int parts
     }
+    admin_audit_log {
+        bigint id PK
+        timestamptz occurred_at
+        text actor_sub "Autentica sub or cli:user"
+        text actor_profile
+        text action "e.g. system.update"
+        text target_type
+        text target_id
+        text institution_id
+        jsonb diff "changed fields, never secrets"
+        text request_id
+    }
 ```
 
 ## Tables
 
 | Table                    | One line                                                                                                                                                                                                                                                                                                         |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `institutions`           | Read-only cache of the Institutions API (id, name, acronym, status, `synced_at`), plus the institution's default e-mail sender.                                                                                                                                                                                  |
+| `institutions`           | Read-only cache of the Institutions API (id, name, code UG, ministry, status, `synced_at`), refreshed daily and on demand (T4.1); an institution no longer listed becomes `inactive`. Plus the institution's default e-mail sender.                                                                              |
 | `systems`                | A State system allowed to send: institution, status, webhook, default senders, e-mail Reply-To and logo, daily limits, and its PDI application (reference).                                                                                                                                                      |
 | `system_api_keys`        | The keys a system sends on the exposed API (ADR 0004): the SHA-256 hash only, a public prefix, label, expiry, last use, revocation.                                                                                                                                                                              |
 | `sms_senders`            | A Sender ID registered at Unitel, and whether it is active.                                                                                                                                                                                                                                                      |
@@ -236,7 +252,7 @@ erDiagram
 | `email_senders`          | A mailbox Avisa sends from, with the name of its SMTP credential. Used as an institution's default or a system's override.                                                                                                                                                                                       |
 | `templates`              | A message template owned by one system, addressed by a key unique within that system; or, without a system, a ready-to-use base template (T3.3), read-only, copied into a system to be used (`based_on_template_id`).                                                                                            |
 | `template_versions`      | An immutable version of a template: declared variables (with examples) and content per channel. Its channels are those with content. A draft until `published_at` is set; drafts are never sent.                                                                                                                 |
-| `notifications`          | One accepted request: system, idempotency key and request hash, the caller's reference, recipient, template version, callback.                                                                                                                                                                                   |
+| `notifications`          | One accepted request: system, idempotency key and request hash, the caller's reference, recipient, template version, callback. `is_test`: a test send from the admin API, to the person who asked (`test_requested_by`), with no webhook.                                                                        |
 | `notification_contents`  | The personal content of a notification (variables, rendered text per channel), deleted whole by the retention purge.                                                                                                                                                                                             |
 | `deliveries`             | One channel of one notification: status, sender used, provider reference, the serial Avisa gives the provider (Unitel's SerialNo), attempts and ambiguous attempts, last error, SMS parts, timestamps.                                                                                                           |
 | `delivery_events`        | Append-only history of every status change of a delivery, with the provider's raw status code; `applied = false` marks a late update that did not change the status. `kind = unconfirmed` records that the confirmation window ended with no proof (T2.3): the status stays, no webhook. Never the message body. |
@@ -248,6 +264,7 @@ erDiagram
 | `usage_daily`            | E-mails accepted per system and institution per day (UTC), for limits and billing.                                                                                                                                                                                                                               |
 | `sms_usage_daily`        | SMS (messages and parts) accepted by Unitel per day (UTC), system, institution and Sender ID (one Unitel account each), counted in the transaction that moves the delivery to `sent`.                                                                                                                            |
 | `user_sessions`          | A person's Avisa-Frontend session (ADR 0006): SHA-256 of the cookie, identity and roles read at login, Keycloak `sid`, the ID token (logout hint only). No access or refresh token.                                                                                                                              |
+| `admin_audit_log`        | Append-only: one row per admin write (T4.1), in the write's transaction: who (Autentica `sub` or `cli:<user>`, profile), what (`action`, target, institution), the changed fields (`diff`; never a secret or message body) and the request id.                                                                   |
 | `seen_logout_tokens`     | The `jti` of each accepted back-channel logout token, until it expires, so a replay is refused (ADR 0006).                                                                                                                                                                                                       |
 
 ## Rules the database enforces
@@ -280,6 +297,9 @@ migration, because Prisma cannot express them.
   never changes system (trigger `templates_check_owner`). Row-level security lets
   `avisa_app` read every template but write only those of a system: base templates change
   only through migrations. They cannot be sent: no system's id matches their `NULL`.
+- **Admin audit:** a profile of `admin`, `institution-manager` or `cli`; an action like
+  `system.update` (lower case, dotted); `diff` a JSON object. A test send has its
+  requester, and only a test send has one.
 - **Bounces and suppressions:** addresses in lower case; DSN status `n.n.n` (`5.n.n` for a
   suppression); a diagnostic of at most 500 characters; a report recorded once per delivery
   (`source_key`, `delivery_id`); `removed_at` and `removed_by` together.
@@ -304,7 +324,7 @@ table needs:
 | `settings`                                                             | SELECT, UPDATE                 |
 | `template_versions`, `notifications`, `delivery_events`                | SELECT, INSERT                 |
 | `template_versions` (column `published_at` only)                       | UPDATE                         |
-| `webhook_attempts`, `email_bounces`                                    | SELECT, INSERT                 |
+| `webhook_attempts`, `email_bounces`, `admin_audit_log`                 | SELECT, INSERT                 |
 | `email_suppressions`                                                   | SELECT, INSERT, UPDATE         |
 | `notification_contents`                                                | SELECT, INSERT, DELETE         |
 | `user_sessions`                                                        | SELECT, INSERT, UPDATE, DELETE |
@@ -318,7 +338,8 @@ tables and EXECUTE on its functions, from the default privileges.
 Its queues, also created by migrations, are `deliver-sms`, `deliver-email` and
 `deliver-inapp` (one job per delivery, the job id is the delivery id) and their dead
 letter queue `deliver-dead`, and `webhook` (one job per webhook dispatch, the job id is the
-dispatch id) with its dead letter queue `webhook-dead`. Their retry and expiry settings are
+dispatch id) with its dead letter queue `webhook-dead`, and `institutions-sync` (the daily
+Institutions API refresh, scheduled by the worker with `INSTITUTION_SYNC_CRON`). Their retry and expiry settings are
 set by the worker at start-up from its configuration.
 
 `avisa_app` cannot create, alter or drop anything. The integration test
