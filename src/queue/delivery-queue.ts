@@ -29,9 +29,17 @@ export interface DeliveryJob {
   channel: DeliveryChannel;
 }
 
+/**
+ * A job to enqueue. The priority is a pg-boss send option, never part of the stored
+ * payload; left out, the queue default (0) applies.
+ */
+export interface QueuedDeliveryJob extends DeliveryJob {
+  priority?: number;
+}
+
 export interface DeliveryQueue {
   /** Writes one job per delivery with this client; nothing is visible until it commits. */
-  enqueue(client: pg.PoolClient, jobs: readonly DeliveryJob[]): Promise<void>;
+  enqueue(client: pg.PoolClient, jobs: readonly QueuedDeliveryJob[]): Promise<void>;
 }
 
 export function pgBossDeliveryQueue(runtime: QueueRuntime): DeliveryQueue {
@@ -47,8 +55,12 @@ export function pgBossDeliveryQueue(runtime: QueueRuntime): DeliveryQueue {
       const db = {
         executeSql: (text: string, values?: unknown[]) => client.query(text, values),
       };
-      for (const job of jobs) {
-        const id = await boss.send(DELIVERY_QUEUES[job.channel], job, { id: job.deliveryId, db });
+      for (const { priority, ...job } of jobs) {
+        const id = await boss.send(DELIVERY_QUEUES[job.channel], job, {
+          id: job.deliveryId,
+          db,
+          ...(priority === undefined ? {} : { priority }),
+        });
         if (id === null) {
           throw new Error(`pg-boss did not enqueue delivery ${job.deliveryId}`);
         }

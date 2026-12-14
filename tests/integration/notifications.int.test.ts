@@ -459,6 +459,50 @@ describe('POST /notifications', () => {
     );
   });
 
+  describe('queue priority', () => {
+    async function priorities(res: request.Response): Promise<Record<string, number>> {
+      expect(res.status).toBe(202);
+      const { rows } = await pool.query<{ name: string; priority: number }>(
+        `SELECT name, priority FROM pgboss.job WHERE data->>'notificationId' = $1`,
+        [(res.body as NotificationAccepted).id],
+      );
+      return Object.fromEntries(rows.map((row) => [row.name, row.priority]));
+    }
+
+    const fromTemplate = {
+      channels: ['sms', 'email'],
+      recipient: { phone: '9912345', email: 'joana@example.org' },
+      template: { key: 'recibo', version: 2 },
+      variables: { valor: 1500, ref: 'R-1' },
+    };
+
+    async function flag(value: boolean): Promise<void> {
+      await pool.query(
+        `UPDATE templates SET high_priority = $1 WHERE system_id = $2 AND key = $3`,
+        [value, govpayId, 'recibo'],
+      );
+    }
+
+    afterEach(() => flag(false));
+
+    it('puts the e-mail job of a high-priority template at priority 10, and only that job', async () => {
+      await flag(true);
+      const jobs = await priorities(await post(fromTemplate));
+      expect(jobs).toEqual({ 'deliver-email': 10, 'deliver-sms': 0 });
+    });
+
+    it('keeps both jobs at priority 0 for an ordinary template', async () => {
+      const jobs = await priorities(await post(fromTemplate));
+      expect(jobs).toEqual({ 'deliver-email': 0, 'deliver-sms': 0 });
+    });
+
+    it('keeps a free-text notification at priority 0', async () => {
+      await flag(true);
+      const jobs = await priorities(await post(smsAndEmail));
+      expect(jobs).toEqual({ 'deliver-email': 0, 'deliver-sms': 0 });
+    });
+  });
+
   it('returns the original notification on a repeat, and enqueues nothing new', async () => {
     const key = `retry-${randomUUID()}`;
     const first = await post(smsAndEmail, key);

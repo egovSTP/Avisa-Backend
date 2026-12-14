@@ -359,6 +359,16 @@ has no default sender at all.
 A refused login is retried rather than failed because it is Avisa's configuration, not
 the message: every e-mail would fail the same way until someone fixes it.
 
+**High-priority templates (T3.2).** Until the admin API (T4.1) can set it, flag a template
+with SQL:
+
+```sql
+UPDATE templates SET high_priority = true WHERE system_id = '<system id>' AND key = '<template key>';
+```
+
+Only the e-mail job of a notification made from such a template jumps the queue (pg-boss
+priority 10); its SMS and in-app jobs, and free-text notifications, keep priority 0.
+
 **Worker health.** The worker serves `/health/live` and `/health/ready` on
 `WORKER_HEALTH_PORT` (default 4001): database, queue and, with SMTP, the login (connect,
 STARTTLS, log in; a result is reused for 60 s, a failure for 15 s). The login is also

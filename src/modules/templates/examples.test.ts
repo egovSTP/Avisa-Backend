@@ -5,7 +5,15 @@ import { templateService, validateTemplateVersion } from './service.js';
 function example(key: string): TemplateVersionRecord {
   const found = EXAMPLE_TEMPLATES.find((t) => t.key === key);
   if (found === undefined) throw new Error(`no example ${key}`);
-  return { id: key, templateId: key, key, active: true, version: 1, ...found.definition };
+  return {
+    id: key,
+    templateId: key,
+    key,
+    active: true,
+    highPriority: false,
+    version: 1,
+    ...found.definition,
+  };
 }
 
 describe('example templates', () => {
