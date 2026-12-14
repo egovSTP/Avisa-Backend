@@ -4,8 +4,10 @@
  * so a job is never taken while the window is full.
  *
  * What work() gave, done here:
- *   - the run's AbortSignal fires on stop() and after jobExpireSeconds, so a hung SMTP
- *     call does not keep the delivery's row lock while the expired job runs again;
+ *   - the run's AbortSignal fires on stop() and after jobExpireSeconds. The SMTP handler
+ *     does not listen to it: an SMTP run is bounded by nodemailer's connection, greeting
+ *     and socket timeouts (SMTP_CONNECT_TIMEOUT_MS, SMTP_TIMEOUT_MS), and a run that
+ *     outlives its expiry settles late against an attempt pg-boss has already moved on;
  *   - a run that returns completes its job; one that throws fails it, so pg-boss applies
  *     the queue's retry back-off and dead letter. Both pass the attempt ({ id, retryCount }),
  *     never a bare id: a late settle leaves a re-fetched attempt alone;
@@ -19,6 +21,7 @@
  * its job is completed and replaced by a successor that starts when the cooldown ends, in
  * one transaction, so it never reaches the dead letter queue for a cap it did not cause.
  */
+import { setMaxListeners } from 'node:events';
 import type pg from 'pg';
 import type { JobAttempt, JobWithMetadata, PgBoss } from 'pg-boss';
 import type { EmailRateGate, Reservation } from '../channels/email/rate-gate.js';
@@ -88,6 +91,9 @@ export function startEmailWorker(deps: {
   const pollingMs = (config.pollingIntervalSeconds ?? DEFAULT_POLLING_INTERVAL_SECONDS) * 1000;
   const maxWaitMs = (config.maxWaitSeconds ?? DEFAULT_MAX_WAIT_SECONDS) * 1000;
   const stopping = new AbortController();
+  // Each loop listens on it at most once at a time (its sleep or its running job): more
+  // than 10 loops must not print MaxListenersExceededWarning.
+  setMaxListeners(config.concurrency + 1, stopping.signal);
 
   /** Resolves after `ms`, or at once when stop() is called. */
   function sleep(ms: number): Promise<void> {

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { getEventListeners, getMaxListeners, setMaxListeners } from 'node:events';
 import type pg from 'pg';
 import type { JobWithMetadata } from 'pg-boss';
 import type { EmailRateGate, Reservation } from '../channels/email/rate-gate.js';
@@ -391,6 +392,45 @@ describe('startEmailWorker: waiting', () => {
     const t = start({ script: [], config: { concurrency: 3 } });
     await settle();
     expect(t.reserveTimes).toHaveLength(3);
+  });
+
+  it('leaves room on its stop signal for more than 10 loops running jobs', async () => {
+    // Node warns (MaxListenersExceededWarning) once a signal has more listeners than its
+    // maximum, and every running job listens on the worker's stop signal. Node 26 leaves an
+    // AbortSignal unlimited (0); earlier releases capped it at 10, as this stand-in does.
+    const created: AbortController[] = [];
+    const RealAbortController = globalThis.AbortController;
+    globalThis.AbortController = class extends RealAbortController {
+      constructor() {
+        super();
+        setMaxListeners(10, this.signal);
+        created.push(this);
+      }
+    };
+    const finish = deferred<RunOutcome>();
+    let t: ReturnType<typeof start>;
+    try {
+      t = start({
+        script: Array.from({ length: 12 }, (_, i) => job({ id: `job-${String(i)}` })),
+        process: () => finish.promise,
+        config: { concurrency: 12 },
+      });
+    } finally {
+      globalThis.AbortController = RealAbortController;
+    }
+    const stopSignal = created[0]?.signal;
+    try {
+      await settle();
+      expect(t.processor.process).toHaveBeenCalledTimes(12);
+      if (stopSignal === undefined) throw new Error('the worker made no AbortController');
+      const max = getMaxListeners(stopSignal);
+      expect(getEventListeners(stopSignal, 'abort')).toHaveLength(12);
+      // 0 is unlimited; otherwise the running jobs must fit.
+      expect(max === 0 || max >= 12).toBe(true);
+    } finally {
+      finish.resolve('sent');
+      await t.worker.stop();
+    }
   });
 });
 
