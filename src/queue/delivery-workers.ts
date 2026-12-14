@@ -1,0 +1,87 @@
+/**
+ * The delivery workers on pg-boss: one worker per channel queue that has a handler, and
+ * one on the dead letter queue.
+ *
+ * At start-up each queue gets its retry and expiry settings with updateQueue (a row in
+ * pgboss.queue: data, not schema):
+ *   retryLimit      maxAttempts + 1: one run per provider attempt, plus two spare runs for
+ *                   runs that end without an attempt (a crash, a busy delivery). The
+ *                   processor fails a delivery after maxAttempts attempts or on the last run.
+ *   retryBackoff    exponential: about retryDelay * 2^n, with jitter, up to retryDelayMax.
+ *   expireInSeconds a run still active after this is given up (its worker died or hung):
+ *                   pg-boss retries it, or dead-letters it after the last run.
+ *   deadLetter      deliver-dead.
+ */
+import type { JobWithMetadata, PgBoss, WorkOptions } from 'pg-boss';
+import type { Logger } from '../logging/logger.js';
+import type { DeliveryProcessor } from '../modules/deliveries/processor.js';
+import { DELIVERY_QUEUES, type DeliveryChannel, type DeliveryJob } from './delivery-queue.js';
+
+export const DEAD_LETTER_QUEUE = 'deliver-dead';
+
+export interface DeliveryWorkerConfig {
+  channels: Readonly<
+    Partial<Record<DeliveryChannel, { concurrency: number; maxAttempts: number }>>
+  >;
+  retryDelaySeconds: number;
+  retryDelayMaxSeconds: number;
+  jobExpireSeconds: number;
+  /** How often an idle worker looks for jobs. Default: pg-boss's (2 s). */
+  pollingIntervalSeconds?: number;
+}
+
+/** Runs with job metadata (retryCount, retryLimit), so the last run is known. */
+type WorkWithMetadata = WorkOptions & { includeMetadata: true };
+
+/** Spare runs beyond one per attempt; see the file comment. */
+export const SPARE_RUNS = 2;
+
+export async function startDeliveryWorkers(
+  boss: PgBoss,
+  processor: DeliveryProcessor,
+  config: DeliveryWorkerConfig,
+  logger: Logger,
+): Promise<DeliveryChannel[]> {
+  const polling =
+    config.pollingIntervalSeconds === undefined
+      ? {}
+      : { pollingIntervalSeconds: config.pollingIntervalSeconds };
+  const started: DeliveryChannel[] = [];
+
+  for (const [channel, settings] of Object.entries(config.channels) as [
+    DeliveryChannel,
+    { concurrency: number; maxAttempts: number },
+  ][]) {
+    const queue = DELIVERY_QUEUES[channel];
+    await boss.updateQueue(queue, {
+      retryLimit: settings.maxAttempts - 1 + SPARE_RUNS,
+      retryDelay: config.retryDelaySeconds,
+      retryBackoff: true,
+      retryDelayMax: config.retryDelayMaxSeconds,
+      expireInSeconds: config.jobExpireSeconds,
+      deadLetter: DEAD_LETTER_QUEUE,
+    });
+    await boss.work<DeliveryJob, undefined, WorkWithMetadata>(
+      queue,
+      { includeMetadata: true, batchSize: 1, localConcurrency: settings.concurrency, ...polling },
+      async (jobs: JobWithMetadata<DeliveryJob>[]) => {
+        for (const job of jobs) {
+          await processor.process(job);
+        }
+      },
+    );
+    started.push(channel);
+    logger.info('delivery worker started', {
+      queue,
+      concurrency: settings.concurrency,
+      maxAttempts: settings.maxAttempts,
+    });
+  }
+
+  await boss.work<DeliveryJob>(DEAD_LETTER_QUEUE, { batchSize: 1, ...polling }, async (jobs) => {
+    for (const job of jobs) {
+      await processor.processDeadLetter(job);
+    }
+  });
+  return started;
+}

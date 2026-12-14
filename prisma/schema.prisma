@@ -351,6 +351,9 @@ model DeliveryEvent {
   providerStatus String?         @map("provider_status")
   /// Short reason. Never the message body or recipient.
   detail         String?
+  /// False for a late provider update that would have moved the status backwards: kept
+  /// as history, but the delivery's status did not change and no webhook reports it.
+  applied        Boolean         @default(true)
   /// When it happened, by the provider's clock if it gave one.
   occurredAt     DateTime        @default(now()) @map("occurred_at") @db.Timestamptz(6)
   recordedAt     DateTime        @default(now()) @map("recorded_at") @db.Timestamptz(6)

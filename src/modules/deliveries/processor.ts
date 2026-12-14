@@ -1,0 +1,267 @@
+/**
+ * One run of a delivery job: one provider attempt for one delivery (ADR 0001).
+ *
+ *   1. Lock the delivery row (FOR UPDATE NOWAIT) in a transaction held for the whole
+ *      run. A second worker on the same delivery (a job that expired and was retried
+ *      while the first worker was still busy) is refused at once and retried later: a
+ *      delivery is never handed to its provider by two workers at the same time. A
+ *      worker that dies releases the lock with its connection.
+ *   2. Nothing to do unless it is still queued: a repeated job is harmless.
+ *   3. An earlier attempt already got a provider reference: poll instead of sending
+ *      again (T2.3). Otherwise send.
+ *   4. The outcome goes through the state machine in the same transaction. 'retry'
+ *      keeps it queued and throws after the commit, so pg-boss runs the job again after
+ *      its back-off (exponential, with jitter). On the last attempt 'retry' becomes
+ *      'failed' with the last error code.
+ *
+ * The attempt counter only counts attempts that finished: a run cut short by a crash
+ * rolls back. pg-boss counts every run (job.retryCount), so a delivery whose worker keeps
+ * dying still ends: its job reaches the dead letter queue and processDeadLetter() fails it.
+ */
+import type pg from 'pg';
+import type {
+  ChannelHandler,
+  ChannelHandlers,
+  DeliveryToSend,
+  HandlerResult,
+} from '../../channels/handler.js';
+import { withTransaction } from '../../db/transaction.js';
+import type { Logger } from '../../logging/logger.js';
+import type { DeliveryChannel, DeliveryJob } from '../../queue/delivery-queue.js';
+import type { DeliveryMetrics } from './metrics.js';
+import {
+  PG_LOCK_NOT_AVAILABLE,
+  type DeliveryRepository,
+  type LockedDelivery,
+} from './repository.js';
+import type { DeliveryStateMachine, TransitionResult } from './state-machine.js';
+
+/** The parts of a pg-boss job a run needs. */
+export interface DeliveryJobRun {
+  id: string;
+  data: DeliveryJob;
+  /** Runs of this job before this one (pg-boss). */
+  retryCount: number;
+  /** Runs allowed after the first (pg-boss). */
+  retryLimit: number;
+  signal: AbortSignal;
+}
+
+/** Thrown after the commit so pg-boss runs the job again after its back-off. */
+export class DeliveryRetryError extends Error {
+  override readonly name = 'DeliveryRetryError';
+  constructor(readonly errorCode: string) {
+    super(`delivery attempt to be retried: ${errorCode}`);
+  }
+}
+
+/** Another worker holds the delivery: pg-boss runs the job again later. */
+export class DeliveryBusyError extends Error {
+  override readonly name = 'DeliveryBusyError';
+  constructor(deliveryId: string) {
+    super(`delivery ${deliveryId} is being handled by another worker`);
+  }
+}
+
+export type RunOutcome =
+  | 'sent'
+  | 'delivered'
+  | 'failed'
+  /** Not queued (already handled) or not found: nothing done. */
+  | 'skipped'
+  /** Accepted by the provider earlier, no way to poll: left for a delivery report. */
+  | 'unconfirmed';
+
+/** Error codes the worker itself sets. */
+export const WORKER_ERRORS = {
+  handlerError: 'HANDLER_ERROR',
+  contentPurged: 'CONTENT_PURGED',
+  workerLost: 'WORKER_LOST',
+  providerError: 'PROVIDER_ERROR',
+  noPoll: 'AWAITING_DELIVERY_REPORT',
+} as const;
+
+export interface ProcessorDeps {
+  pool: pg.Pool;
+  repository: DeliveryRepository;
+  stateMachine: DeliveryStateMachine;
+  handlers: ChannelHandlers;
+  metrics: DeliveryMetrics;
+  logger: Logger;
+  /** Provider attempts per delivery, per channel. */
+  maxAttempts: Readonly<Record<DeliveryChannel, number>>;
+}
+
+export interface DeliveryProcessor {
+  /** Resolves when the job is done; throws when pg-boss should run it again. */
+  process(job: DeliveryJobRun): Promise<RunOutcome>;
+  /** A job that reached the dead letter queue: fails its delivery if still queued. */
+  processDeadLetter(job: { id: string; data: DeliveryJob }): Promise<void>;
+}
+
+function hasContentFor(delivery: LockedDelivery): boolean {
+  const { content } = delivery;
+  switch (delivery.channel) {
+    case 'sms':
+      return content.smsText !== null;
+    case 'email':
+      return content.emailSubject !== null;
+    case 'inapp':
+      return content.inappBody !== null;
+  }
+}
+
+export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
+  const { repository, stateMachine, handlers, metrics, logger } = deps;
+
+  /** A handler that throws is an attempt to retry; its error is logged, redacted. */
+  async function call(
+    handler: ChannelHandler,
+    kind: 'send' | 'poll',
+    delivery: DeliveryToSend,
+    signal: AbortSignal,
+  ): Promise<HandlerResult> {
+    try {
+      if (kind === 'send') return await handler.send(delivery, { signal });
+      if (handler.poll === undefined) {
+        throw new Error(`the ${delivery.channel} handler cannot poll`);
+      }
+      return await handler.poll(delivery, { signal });
+    } catch (error) {
+      logger.warn('channel handler failed', {
+        deliveryId: delivery.deliveryId,
+        channel: delivery.channel,
+        call: kind,
+        error,
+      });
+      return { outcome: 'retry', errorCode: WORKER_ERRORS.handlerError };
+    }
+  }
+
+  return {
+    async process(job) {
+      const { deliveryId, channel } = job.data;
+      const handler = handlers[channel];
+      if (handler === undefined) throw new Error(`no handler for the ${channel} channel`);
+      const lastRun = job.retryCount >= job.retryLimit;
+      const results: TransitionResult[] = [];
+      let retryCode: string | undefined;
+
+      const outcome = await withTransaction(deps.pool, async (client): Promise<RunOutcome> => {
+        let delivery: LockedDelivery | null;
+        try {
+          delivery = await repository.lockForSend(client, deliveryId);
+        } catch (error) {
+          if ((error as { code?: unknown }).code === PG_LOCK_NOT_AVAILABLE) {
+            throw new DeliveryBusyError(deliveryId);
+          }
+          throw error;
+        }
+        if (delivery === null) {
+          logger.error('delivery job for a delivery that does not exist', {
+            deliveryId,
+            jobId: job.id,
+          });
+          return 'skipped';
+        }
+        if (delivery.status !== 'queued') return 'skipped';
+
+        let result: HandlerResult;
+        let countAttempt: boolean;
+        if (delivery.providerReference !== null) {
+          // The provider accepted an earlier attempt: sending again could send twice.
+          if (handler.poll === undefined) {
+            await repository.recordRetry(client, deliveryId, {
+              errorCode: WORKER_ERRORS.noPoll,
+              providerRef: null,
+              countAttempt: false,
+            });
+            logger.warn('delivery accepted earlier and not confirmed; waiting for a report', {
+              deliveryId,
+              channel,
+            });
+            return 'unconfirmed';
+          }
+          countAttempt = false;
+          result = await call(handler, 'poll', delivery, job.signal);
+        } else if (!delivery.hasContent || !hasContentFor(delivery)) {
+          countAttempt = false;
+          result = { outcome: 'failed', errorCode: WORKER_ERRORS.contentPurged };
+        } else {
+          countAttempt = true;
+          result = await call(handler, 'send', delivery, job.signal);
+        }
+
+        if (result.outcome === 'retry') {
+          const errorCode = result.errorCode ?? WORKER_ERRORS.providerError;
+          const attempts = delivery.attempts + (countAttempt ? 1 : 0);
+          const exhausted = attempts >= deps.maxAttempts[channel] || lastRun;
+          if (!exhausted) {
+            await repository.recordRetry(client, deliveryId, {
+              errorCode,
+              providerRef: result.providerRef ?? null,
+              countAttempt,
+            });
+            retryCode = errorCode;
+            return 'skipped';
+          }
+          if (!countAttempt) {
+            // Polling ran out of runs: it was accepted, so it is not failed. A delivery
+            // report (T2.3) settles it.
+            await repository.recordRetry(client, deliveryId, {
+              errorCode,
+              providerRef: null,
+              countAttempt: false,
+            });
+            return 'unconfirmed';
+          }
+        }
+        // Out of attempts, 'retry' ends as 'failed' with the last error code.
+        const to = result.outcome === 'retry' ? 'failed' : result.outcome;
+        const errorCode =
+          to === 'failed' ? (result.errorCode ?? WORKER_ERRORS.providerError) : null;
+
+        const transition = await stateMachine.transitionIn(client, {
+          deliveryId,
+          to,
+          providerRef: result.providerRef ?? null,
+          providerStatus: result.providerStatus ?? null,
+          errorCode,
+          parts: result.parts ?? null,
+          countAttempt,
+        });
+        results.push(transition);
+        return transition.kind === 'applied' ? to : 'skipped';
+      });
+
+      stateMachine.publish(results);
+      if (retryCode !== undefined) {
+        metrics.increment(channel, 'retries');
+        logger.info('delivery attempt will be retried', {
+          deliveryId,
+          channel,
+          errorCode: retryCode,
+          run: job.retryCount + 1,
+        });
+        throw new DeliveryRetryError(retryCode);
+      }
+      return outcome;
+    },
+
+    async processDeadLetter(job) {
+      const result = await stateMachine.transition({
+        deliveryId: job.data.deliveryId,
+        to: 'failed',
+        errorCode: WORKER_ERRORS.workerLost,
+        onlyFrom: 'queued',
+      });
+      if (result.kind === 'applied') {
+        logger.warn('delivery failed: its job ran out of runs without an outcome', {
+          deliveryId: job.data.deliveryId,
+          channel: job.data.channel,
+          jobId: job.id,
+        });
+      }
+    },
+  };
+}

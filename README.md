@@ -8,7 +8,8 @@ Rules and conventions for anyone working here (people and Claude Code) are in
 [CLAUDE.md](CLAUDE.md). Architecture decisions are in [docs/adr](docs/adr).
 
 > Status: scaffold (T0.1), local infrastructure (T0.2), the Express skeleton (T0.3),
-> the data model (T1.1) and authentication (T1.2). No business routes or workers yet.
+> the data model (T1.1), authentication (T1.2), sending a notification (T1.3) and the
+> delivery pipeline with fake channel handlers (T1.4).
 
 ## Prerequisites
 
@@ -240,6 +241,42 @@ installed by the migration `20261211130000_pgboss_queue`, run as `avisa_migrator
 `"queue": "down"`. A pg-boss upgrade that changes its schema version needs a new
 migration: `npm run pgboss:sql -- migrate <current version>` prints its SQL, and the
 migrations test fails until it exists.
+
+**Delivering** ([src/worker.ts](src/worker.ts), [src/modules/deliveries](src/modules/deliveries),
+[src/queue/delivery-workers.ts](src/queue/delivery-workers.ts)). The worker process runs
+one pg-boss worker per channel queue (`DELIVERY_*_CONCURRENCY` jobs at once each) and
+one on the dead letter queue `deliver-dead`. At start-up it sets each queue's retry
+limit, exponential back-off with jitter (`DELIVERY_RETRY_DELAY_SECONDS`, capped at
+`DELIVERY_RETRY_DELAY_MAX_SECONDS`) and expiry (`DELIVERY_JOB_EXPIRE_SECONDS`) with
+`updateQueue`; the schema is never changed at run time. For each job it:
+
+- locks the delivery row (`FOR UPDATE NOWAIT`) for the whole provider call, so two
+  workers can never send the same delivery; a second one gets the job back for later;
+- skips it unless it is still `queued`;
+- if an earlier attempt already got a provider reference, asks the handler to poll it
+  instead of sending again (without `poll`, the delivery waits for a delivery report);
+- otherwise calls its channel's `ChannelHandler.send` ([src/channels/handler.ts](src/channels/handler.ts)),
+  which answers `sent`, `delivered`, `retry` or `failed`;
+- writes the result through the `DeliveryStateMachine` ([state-machine.ts](src/modules/deliveries/state-machine.ts)).
+
+The state machine allows `queued → sent | delivered | failed` and `sent → delivered | failed`
+only. Each change and its `delivery_events` row are written in one transaction, with the
+current status in the `UPDATE`'s `WHERE` clause. An update that would go backwards (a late
+provider report) is stored as an event with `applied = false` and changes nothing. After
+the commit, each change is published on an in-process bus (`DeliveryStatusChanged`, for
+the webhooks of T1.6) and counted in the per-channel metrics (`queued`, `sent`,
+`delivered`, `failed`, `retries`, for T4.4).
+
+A `retry` answer, or a handler that throws, retries the job with back-off; after
+`DELIVERY_*_MAX_ATTEMPTS` attempts the delivery is `failed` with the last error code. A
+worker that crashes mid-job leaves its job active: pg-boss expires it and another worker
+runs it again (the crashed attempt was rolled back and does not count). A job that runs
+out of pg-boss retries goes to `deliver-dead`, which fails its delivery with `WORKER_LOST`
+if it is still `queued`.
+
+Only fake handlers exist so far (SMS and email `sent`, in-app `delivered`); the real
+ones come with T2.1 (Unitel), T3.1 (SMTP) and T3.3 (in-app). The worker refuses the
+fakes in production: there, jobs wait in their queues until the real handlers exist.
 
 **Errors** are RFC 9457 `application/problem+json`, with titles and details in pt-PT:
 

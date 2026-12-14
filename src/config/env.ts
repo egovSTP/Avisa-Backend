@@ -78,8 +78,31 @@ const authSchema = {
   AUTH_ROLE_INSTITUTION_MANAGER: z.string().default('avisa-institution-manager'),
 };
 
+const wholeNumber = (min: number, max: number) => {
+  const message = `must be a whole number between ${String(min)} and ${String(max)}`;
+  return z.coerce.number({ error: message }).int(message).min(min, message).max(max, message);
+};
+
+/**
+ * The delivery workers (T1.4): how many jobs each worker process runs at once per
+ * channel, how many provider attempts a delivery gets, and the retry and expiry timing
+ * set on the pg-boss queues at start-up.
+ */
+const deliverySchema = {
+  DELIVERY_SMS_CONCURRENCY: wholeNumber(1, 100).default(5),
+  DELIVERY_EMAIL_CONCURRENCY: wholeNumber(1, 100).default(5),
+  DELIVERY_INAPP_CONCURRENCY: wholeNumber(1, 100).default(10),
+  DELIVERY_SMS_MAX_ATTEMPTS: wholeNumber(1, 20).default(5),
+  DELIVERY_EMAIL_MAX_ATTEMPTS: wholeNumber(1, 20).default(5),
+  DELIVERY_INAPP_MAX_ATTEMPTS: wholeNumber(1, 20).default(3),
+  DELIVERY_RETRY_DELAY_SECONDS: wholeNumber(1, 3600).default(30),
+  DELIVERY_RETRY_DELAY_MAX_SECONDS: wholeNumber(1, 86_400).default(3600),
+  DELIVERY_JOB_EXPIRE_SECONDS: wholeNumber(10, 3600).default(300),
+};
+
 const envSchema = z.object({
   ...authSchema,
+  ...deliverySchema,
   NODE_ENV: z
     .enum(['development', 'test', 'production'], {
       error: 'must be one of: development, test, production',

@@ -1,14 +1,151 @@
 /**
- * Worker process entry point: the delivery workers that take jobs from the queue.
+ * Worker process entry point: the delivery workers (T1.4).
  *
- * Scaffold only: it validates the configuration and stops. The pg-boss queue and
- * the channel workers arrive in T1.4.
+ * Takes delivery jobs from pg-boss, one queue per channel, and runs each through its
+ * channel handler and the delivery state machine (src/modules/deliveries). This process
+ * also supervises pg-boss (supervise: true): it gives up on jobs whose worker died
+ * (expiry) and retries or dead-letters them. Run at least one worker process.
+ *
+ * Handlers: fakes until T2.1 (SMS), T2.4 (e-mail) and T3.1 (in-app). The fakes send
+ * nothing and report success, so they are refused in production: there, a channel
+ * without a real handler is not worked, and its jobs wait in the queue.
+ *
+ * On SIGTERM (or SIGINT): pg-boss stops taking jobs and waits for those running, then the
+ * database pool closes and the process exits 0.
  */
-import { loadEnvOrExit } from './config/env.js';
+import { fakeChannelHandlers } from './channels/fake.js';
+import type { ChannelHandlers } from './channels/handler.js';
+import { loadEnvOrExit, type Env } from './config/env.js';
+import { createPool } from './db/pool.js';
+import { createLogger, type Logger } from './logging/logger.js';
+import { deliveryEventBus } from './modules/deliveries/events.js';
+import { deliveryMetrics } from './modules/deliveries/metrics.js';
+import { deliveryProcessor } from './modules/deliveries/processor.js';
+import { pgDeliveryRepository } from './modules/deliveries/repository.js';
+import { deliveryStateMachine } from './modules/deliveries/state-machine.js';
+import { createQueueRuntime } from './queue/boss.js';
+import type { DeliveryChannel } from './queue/delivery-queue.js';
+import { startDeliveryWorkers, type DeliveryWorkerConfig } from './queue/delivery-workers.js';
+
+/** pg-boss waits this long for running jobs on shutdown; below the usual 30 s grace. */
+const SHUTDOWN_TIMEOUT_MS = 25_000;
 
 const env = loadEnvOrExit();
+const logger = createLogger({ level: env.LOG_LEVEL, service: 'avisa-worker' });
 
-process.stdout.write(
-  `avisa-worker: configuration valid (NODE_ENV=${env.NODE_ENV}). ` +
-    'No workers yet: they arrive in T1.4.\n',
-);
+function workerConfig(e: Env, channels: readonly DeliveryChannel[]): DeliveryWorkerConfig {
+  const settings = {
+    sms: { concurrency: e.DELIVERY_SMS_CONCURRENCY, maxAttempts: e.DELIVERY_SMS_MAX_ATTEMPTS },
+    email: {
+      concurrency: e.DELIVERY_EMAIL_CONCURRENCY,
+      maxAttempts: e.DELIVERY_EMAIL_MAX_ATTEMPTS,
+    },
+    inapp: {
+      concurrency: e.DELIVERY_INAPP_CONCURRENCY,
+      maxAttempts: e.DELIVERY_INAPP_MAX_ATTEMPTS,
+    },
+  };
+  return {
+    channels: Object.fromEntries(channels.map((channel) => [channel, settings[channel]])),
+    retryDelaySeconds: e.DELIVERY_RETRY_DELAY_SECONDS,
+    retryDelayMaxSeconds: e.DELIVERY_RETRY_DELAY_MAX_SECONDS,
+    jobExpireSeconds: e.DELIVERY_JOB_EXPIRE_SECONDS,
+  };
+}
+
+const handlers: ChannelHandlers = env.NODE_ENV === 'production' ? {} : fakeChannelHandlers();
+if (env.NODE_ENV === 'production') {
+  logger.warn('no real channel handlers yet: delivery jobs wait in their queues');
+} else {
+  logger.warn('fake channel handlers: nothing is really sent', { nodeEnv: env.NODE_ENV });
+}
+const channels = Object.keys(handlers) as DeliveryChannel[];
+
+// Every job holds one connection for its run (the delivery's row lock), plus a few spare.
+const config = workerConfig(env, channels);
+const connections = Object.values(config.channels).reduce((sum, c) => sum + c.concurrency, 0) + 2;
+const pool = createPool({
+  databaseUrl: env.DATABASE_URL,
+  applicationName: 'avisa-worker',
+  logger,
+  max: connections,
+});
+const queue = createQueueRuntime({
+  databaseUrl: env.DATABASE_URL,
+  applicationName: 'avisa-worker-queue',
+  logger,
+  boss: { supervise: true },
+});
+
+const events = deliveryEventBus(logger);
+const metrics = deliveryMetrics();
+const maxAttempts = {
+  sms: env.DELIVERY_SMS_MAX_ATTEMPTS,
+  email: env.DELIVERY_EMAIL_MAX_ATTEMPTS,
+  inapp: env.DELIVERY_INAPP_MAX_ATTEMPTS,
+};
+const processor = deliveryProcessor({
+  pool,
+  repository: pgDeliveryRepository(),
+  stateMachine: deliveryStateMachine({ pool, events, metrics, logger }),
+  handlers,
+  metrics,
+  logger,
+  maxAttempts,
+});
+
+queue.start();
+queue
+  .started()
+  .then((boss) => startDeliveryWorkers(boss, processor, config, logger))
+  .then((started) => {
+    logger.info('workers ready', { channels: started });
+  })
+  .catch((error: unknown) => {
+    logger.error('could not start the delivery workers', { error });
+    void shutdown('start-up failed', 1);
+  });
+
+function exit(log: Logger, code: number): Promise<void> {
+  return new Promise((resolve) => {
+    log.on('finish', () => {
+      process.exit(code);
+    });
+    log.end();
+    resolve();
+  });
+}
+
+let shuttingDown = false;
+async function shutdown(reason: string, code = 0): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info('shutting down', { reason });
+  const deadline = setTimeout(() => {
+    logger.error('shutdown took too long', { timeoutMs: SHUTDOWN_TIMEOUT_MS });
+    void exit(logger, 1);
+  }, SHUTDOWN_TIMEOUT_MS + 2_000);
+  deadline.unref();
+  try {
+    await queue.stop();
+    await pool.end();
+    clearTimeout(deadline);
+    logger.info('stopped');
+    await exit(logger, code);
+  } catch (error) {
+    clearTimeout(deadline);
+    logger.error('shutdown failed', { error });
+    await exit(logger, 1);
+  }
+}
+
+process.once('SIGTERM', () => void shutdown('SIGTERM'));
+process.once('SIGINT', () => void shutdown('SIGINT'));
+process.on('unhandledRejection', (error) => {
+  logger.error('unhandled promise rejection', { error });
+  void shutdown('unhandled promise rejection', 1);
+});
+process.on('uncaughtException', (error) => {
+  logger.error('uncaught exception', { error });
+  void shutdown('uncaught exception', 1);
+});

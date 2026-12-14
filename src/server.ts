@@ -12,6 +12,7 @@ import { apiDocsEnabled, loadEnvOrExit } from './config/env.js';
 import { createPool, databaseCheck } from './db/pool.js';
 import { createFeatures } from './features.js';
 import { pgApiKeyRepository } from './modules/api-keys/repository.js';
+import { deliveryMetrics } from './modules/deliveries/metrics.js';
 import { pgNotificationRepository } from './modules/notifications/repository.js';
 import { notificationService } from './modules/notifications/service.js';
 import { pgSenderLookup } from './modules/senders/repository.js';
@@ -60,6 +61,8 @@ const features = createFeatures({
     queue: pgBossDeliveryQueue(queue),
     logger,
     contentRetentionDays: env.CONTENT_RETENTION_DAYS,
+    // Exposed by T4.4 (/metrics).
+    metrics: deliveryMetrics(),
   }),
 });
 

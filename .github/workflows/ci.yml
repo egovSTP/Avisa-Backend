@@ -164,8 +164,22 @@ jobs:
             DATABASE_URL=postgresql://check@localhost/check \
             AUTENTICA_ISSUER=https://autentica.invalid/realms/gov \
             AUTENTICA_CLIENT_ID=avisa > check.env
-          # The worker validates its configuration and reports.
-          docker run --rm --env-file check.env "${IMAGE}" node dist/worker.js
+          # The worker validates its configuration, then keeps running (it waits for the
+          # database): it must log past the configuration and still be up, then stop
+          # cleanly on SIGTERM.
+          docker run -d --name worker-check --env-file check.env "${IMAGE}" node dist/worker.js
+          for attempt in $(seq 1 20); do
+            if docker logs worker-check 2>&1 | grep -q 'channel handlers'; then break; fi
+            if [ "${attempt}" = 20 ]; then docker logs worker-check; exit 1; fi
+            sleep 1
+          done
+          if [ "$(docker inspect -f '{{.State.Running}}' worker-check)" != true ]; then
+            docker logs worker-check; exit 1
+          fi
+          docker stop worker-check
+          test "$(docker inspect -f '{{.State.ExitCode}}' worker-check)" = 0 \
+            || { docker logs worker-check; exit 1; }
+          docker rm worker-check
           # The API answers /health/live without any dependency.
           docker run -d --name api-check -p 4000:4000 --env-file check.env "${IMAGE}"
           for attempt in $(seq 1 20); do

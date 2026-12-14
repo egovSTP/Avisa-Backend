@@ -278,12 +278,17 @@ describe('pg-boss schema', () => {
     expect(rows.map((row) => Number(row.version))).toEqual([needed]);
   });
 
-  it('has one delivery queue per channel', async () => {
+  it('has one delivery queue per channel, and their dead letter queue', async () => {
     const { rows } = await app.query<{ name: string }>(
       'SELECT name FROM pgboss.queue ORDER BY name',
     );
 
-    expect(rows.map((row) => row.name)).toEqual(['deliver-email', 'deliver-inapp', 'deliver-sms']);
+    expect(rows.map((row) => row.name)).toEqual([
+      'deliver-dead',
+      'deliver-email',
+      'deliver-inapp',
+      'deliver-sms',
+    ]);
   });
 
   it('is not changeable by avisa_app', async () => {

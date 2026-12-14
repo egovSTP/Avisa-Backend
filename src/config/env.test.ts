@@ -72,7 +72,26 @@ describe('parseEnv', () => {
       AUTH_ROLE_ADMIN: 'avisa-admin',
       AUTH_ROLE_INSTITUTION_MANAGER: 'avisa-institution-manager',
       CONTENT_RETENTION_DAYS: 90,
+      DELIVERY_SMS_CONCURRENCY: 5,
+      DELIVERY_EMAIL_CONCURRENCY: 5,
+      DELIVERY_INAPP_CONCURRENCY: 10,
+      DELIVERY_SMS_MAX_ATTEMPTS: 5,
+      DELIVERY_EMAIL_MAX_ATTEMPTS: 5,
+      DELIVERY_INAPP_MAX_ATTEMPTS: 3,
+      DELIVERY_RETRY_DELAY_SECONDS: 30,
+      DELIVERY_RETRY_DELAY_MAX_SECONDS: 3600,
+      DELIVERY_JOB_EXPIRE_SECONDS: 300,
     });
+  });
+
+  it('keeps the delivery settings within their ranges', () => {
+    expect(() => parseEnv({ ...valid, DELIVERY_SMS_CONCURRENCY: '0' })).toThrow();
+    expect(() => parseEnv({ ...valid, DELIVERY_EMAIL_MAX_ATTEMPTS: '21' })).toThrow();
+    expect(() => parseEnv({ ...valid, DELIVERY_JOB_EXPIRE_SECONDS: '5' })).toThrow();
+    expect(() => parseEnv({ ...valid, DELIVERY_RETRY_DELAY_SECONDS: '1.5' })).toThrow();
+    expect(
+      parseEnv({ ...valid, DELIVERY_INAPP_MAX_ATTEMPTS: '1' }).DELIVERY_INAPP_MAX_ATTEMPTS,
+    ).toBe(1);
   });
 
   it('serves the API docs outside production unless told otherwise', () => {

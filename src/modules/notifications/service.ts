@@ -25,6 +25,7 @@ import {
 } from '../../http/errors.js';
 import type { Logger } from '../../logging/logger.js';
 import type { DeliveryQueue } from '../../queue/delivery-queue.js';
+import type { DeliveryMetrics } from '../deliveries/metrics.js';
 import type { SenderLookup } from '../senders/repository.js';
 import type { TemplateLookup } from '../templates/repository.js';
 import {
@@ -51,6 +52,8 @@ export interface NotificationServiceDeps {
   logger: Logger;
   /** Days the content is kept before the retention purge (T4.3). */
   contentRetentionDays: number;
+  /** Counts `queued` per channel (T4.4). */
+  metrics?: DeliveryMetrics;
 }
 
 export interface SubmitResult {
@@ -337,6 +340,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
         return repeat(principal, idempotencyKey, winner, hash);
       }
 
+      for (const delivery of stored.deliveries) deps.metrics?.increment(delivery.channel, 'queued');
       logger.info('notification accepted', {
         notificationId: stored.notificationId,
         system: principal.systemName,
