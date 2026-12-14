@@ -25,6 +25,7 @@ import {
   type NotificationServiceDeps,
 } from '../../src/modules/notifications/service.js';
 import { pgSenderLookup } from '../../src/modules/senders/repository.js';
+import { seedSmsSenders } from '../../src/modules/senders/seed.js';
 import { seedExampleTemplates } from '../../src/modules/templates/examples.js';
 import { pgTemplateLookup } from '../../src/modules/templates/repository.js';
 import { templateService } from '../../src/modules/templates/service.js';
@@ -51,7 +52,14 @@ let sigefKey: string;
 let govpayId: string;
 
 /** Seed ids. */
-const ids = { avisa: '', outro: '', govpayMail: '', templateV1: '', templateV2: '' };
+const ids = {
+  avisa: '',
+  impostos: '',
+  outro: '',
+  govpayMail: '',
+  templateV1: '',
+  templateV2: '',
+};
 
 async function one<T extends pg.QueryResultRow>(sql: string, values: unknown[] = []): Promise<T> {
   const row = (await pool.query<T>(sql, values)).rows[0];
@@ -125,11 +133,15 @@ beforeAll(async () => {
   const smsSender = (name: string) =>
     one<{ id: string }>('INSERT INTO sms_senders (name) VALUES ($1) RETURNING id', [name]);
   ids.avisa = (await smsSender('AVISA')).id;
+  ids.impostos = (await smsSender('IMPOSTOS')).id;
   ids.outro = (await smsSender('OUTRO')).id;
-  await pool.query('INSERT INTO system_sms_senders (system_id, sms_sender_id) VALUES ($1, $2)', [
-    govpayId,
-    ids.avisa,
-  ]);
+  // GovPay: AVISA (its default) and IMPOSTOS. SIGEF: OUTRO, and no default.
+  for (const sender of [ids.avisa, ids.impostos]) {
+    await pool.query('INSERT INTO system_sms_senders (system_id, sms_sender_id) VALUES ($1, $2)', [
+      govpayId,
+      sender,
+    ]);
+  }
   await pool.query('INSERT INTO system_sms_senders (system_id, sms_sender_id) VALUES ($1, $2)', [
     sigefId,
     ids.outro,
@@ -207,6 +219,14 @@ function post(body: unknown, key: string = randomUUID(), apiKey = govpayKey, tar
     .set('X-API-Key', apiKey)
     .set('Idempotency-Key', key)
     .send(body as object);
+}
+
+async function smsSenderOf(notificationId: string): Promise<string | null> {
+  const row = await one<{ sms_sender_id: string | null }>(
+    `SELECT sms_sender_id FROM deliveries WHERE notification_id = $1 AND channel = 'sms'`,
+    [notificationId],
+  );
+  return row.sms_sender_id;
 }
 
 async function countRows(table: string, where = 'TRUE', values: unknown[] = []): Promise<number> {
@@ -528,13 +548,128 @@ describe('POST /notifications', () => {
     expect(await countRows('notifications', 'idempotency_key = $1', [key])).toBe(0);
   });
 
+  it("uses the system's default SMS sender when none is given", async () => {
+    const res = await post(smsAndEmail);
+
+    expect(res.status).toBe(202);
+    expect(await smsSenderOf((res.body as NotificationAccepted).id)).toBe(ids.avisa);
+  });
+
   it('uses an SMS sender that is assigned, and refuses an e-mail sender that is not', async () => {
-    const ok = await post({ ...smsAndEmail, senders: { sms: 'AVISA' } });
+    const ok = await post({ ...smsAndEmail, senders: { sms: 'IMPOSTOS' } });
     expect(ok.status).toBe(202);
+    expect(await smsSenderOf((ok.body as NotificationAccepted).id)).toBe(ids.impostos);
 
     const res = await post({ ...smsAndEmail, senders: { email: 'no-reply@avisa.gov.st' } });
     expect(res.status).toBe(400);
     expect(pointersOf(res)).toEqual(['/senders/email']);
+  });
+
+  it('refuses an SMS without a sender when the system has no default', async () => {
+    const key = `no-default-${randomUUID()}`;
+    const res = await post(
+      { channels: ['sms'], recipient: { phone: '9912345' }, text: { sms: 'Olá' } },
+      key,
+      sigefKey,
+    );
+
+    expect(res.status).toBe(400);
+    expect(pointersOf(res)).toEqual(['/senders/sms']);
+    expect(problemOf(res).errors?.[0]?.detail).toContain('não tem um remetente SMS predefinido');
+    expect(await countRows('notifications', 'idempotency_key = $1', [key])).toBe(0);
+  });
+
+  it('accepts an SMS of up to 3 parts (459 characters once in GSM-7)', async () => {
+    // 459 ç: 7 parts in UCS-2, 3 in GSM-7 once they become c.
+    const res = await post({
+      channels: ['sms'],
+      recipient: { phone: '9912345' },
+      text: { sms: 'ç'.repeat(459) },
+    });
+
+    expect(res.status).toBe(202);
+    const { id } = res.body as NotificationAccepted;
+    const row = await one<{ sms_parts: number }>(
+      'SELECT sms_parts FROM deliveries WHERE notification_id = $1',
+      [id],
+    );
+    expect(row.sms_parts).toBe(3);
+  });
+
+  it('refuses ready SMS text over the part limit with a 400, and stores nothing', async () => {
+    const key = `too-long-${randomUUID()}`;
+    const res = await post(
+      { channels: ['sms'], recipient: { phone: '9912345' }, text: { sms: 'a'.repeat(460) } },
+      key,
+    );
+
+    expect(res.status).toBe(400);
+    expect(problemOf(res)).toMatchObject({ type: 'urn:avisa:problem:validation-error' });
+    expect(pointersOf(res)).toEqual(['/text/sms']);
+    const detail = problemOf(res).errors?.[0]?.detail;
+    expect(detail).toContain('460 caracteres');
+    expect(detail).toContain('ocuparia 4 SMS');
+    expect(detail).toContain('o máximo é 3 SMS concatenadas (459 caracteres');
+    expect(await countRows('notifications', 'idempotency_key = $1', [key])).toBe(0);
+  });
+
+  it('refuses a template whose SMS text, once filled in, is over the part limit', async () => {
+    const key = `too-long-template-${randomUUID()}`;
+    const res = await post(
+      {
+        channels: ['sms'],
+        recipient: { phone: '9912345' },
+        template: { key: 'recibo' },
+        variables: { valor: 1500, ref: 'R'.repeat(450) },
+      },
+      key,
+    );
+
+    expect(res.status).toBe(400);
+    expect(pointersOf(res)).toEqual(['/template']);
+    expect(problemOf(res).errors?.[0]?.detail).toContain('O texto SMS do modelo «recibo»');
+    expect(await countRows('notifications', 'idempotency_key = $1', [key])).toBe(0);
+  });
+
+  it('takes the part limit from the configuration', async () => {
+    const oneSms = buildApp(serviceDeps({ smsMaxParts: 1 }));
+    const body = (sms: string) => ({
+      channels: ['sms'],
+      recipient: { phone: '9912345' },
+      text: { sms },
+    });
+
+    expect((await post(body('a'.repeat(160)), randomUUID(), govpayKey, oneSms)).status).toBe(202);
+    const res = await post(body('a'.repeat(161)), randomUUID(), govpayKey, oneSms);
+    expect(res.status).toBe(400);
+    expect(problemOf(res).errors?.[0]?.detail).toContain('o máximo é 1 SMS (160 caracteres');
+  });
+
+  it('seeds the Unitel Sender IDs once, and assigns them to a system that can then send', async () => {
+    const system = await one<{ id: string }>(
+      `INSERT INTO systems (name, display_name, institution_id) VALUES ('seeded', 'Seeded', $1)
+       RETURNING id`,
+      [INSTITUTION],
+    );
+
+    expect(await seedSmsSenders(pool, ['GOV.ST', 'IMPOSTOS', 'AVISA'])).toEqual({
+      senders: { 'GOV.ST': 'created', IMPOSTOS: 'exists', AVISA: 'exists' },
+    });
+    expect(await seedSmsSenders(pool, ['GOV.ST', 'IMPOSTOS'], system.id)).toEqual({
+      senders: { 'GOV.ST': 'exists', IMPOSTOS: 'exists' },
+      assigned: ['GOV.ST', 'IMPOSTOS'],
+      defaultSender: 'GOV.ST',
+    });
+    // Again: nothing new, and an existing default is kept.
+    expect(await seedSmsSenders(pool, ['IMPOSTOS', 'GOV.ST'], system.id)).toEqual({
+      senders: { IMPOSTOS: 'exists', 'GOV.ST': 'exists' },
+      assigned: [],
+      defaultSender: 'GOV.ST',
+    });
+    expect(await pgSenderLookup(pool).findAssignedSmsSender(system.id, 'IMPOSTOS')).toMatchObject({
+      name: 'IMPOSTOS',
+      active: true,
+    });
   });
 
   it("refuses another system's template as if it did not exist", async () => {

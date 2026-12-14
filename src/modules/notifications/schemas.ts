@@ -119,7 +119,9 @@ const textSchema = z
       .openapi({
         description:
           'Enviado no alfabeto GSM-7 sem acentos (ã → a, ç → c, « » → "): 160 caracteres numa ' +
-          'SMS, 153 por parte numa SMS longa.',
+          'SMS, 153 por parte numa SMS longa. Um texto com mais partes do que o máximo ' +
+          'configurado (por omissão 3 partes, 459 caracteres) é recusado com 400, nunca cortado. ' +
+          'O mesmo limite vale para o texto de um modelo depois de preenchido.',
       }),
     emailSubject: singleLine(255).optional(),
     emailHtml: z.string().min(1).max(200_000).optional(),

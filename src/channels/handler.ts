@@ -8,7 +8,19 @@
  * delivery, 'failed' for a refusal that will not change on a retry, 'retry' for anything
  * that might (throttling, 5xx, timeouts). An exception counts as 'retry'.
  *
- * Fakes in src/channels/fake.ts until T2.1 (Unitel), T2.4 (SMTP) and T3.1 (inbox).
+ * Ambiguous answers (the provider may have taken the message, e.g. a timeout after the
+ * request was sent) are 'retry' with `ambiguous: true`, so the worker never resends
+ * blindly:
+ * - With a providerRef, the worker stores it and the next run calls poll() instead of
+ *   send(). Without poll(), the delivery stays queued with its reference and the last
+ *   error AWAITING_DELIVERY_REPORT until a delivery report (T2.3) settles it.
+ * - Without a providerRef, the worker counts it in ambiguousAttempts and runs the job
+ *   again; the handler decides from that count whether it may send again.
+ * - On the last attempt, an ambiguous answer or one with a providerRef is not turned into
+ *   'failed' (the message may have gone): it is left for a delivery report.
+ *
+ * Unitel: src/channels/sms/unitel-handler.ts. Fakes in src/channels/fake.ts until T2.4
+ * (SMTP) and T3.1 (inbox).
  */
 import type { DeliveryChannel } from '../queue/delivery-queue.js';
 
@@ -22,8 +34,17 @@ export interface DeliveryToSend {
   attempts: number;
   /** Set when an earlier attempt was accepted but not confirmed: poll, do not resend. */
   providerReference: string | null;
+  /**
+   * A number Avisa gives the provider for this delivery (decimal digits): unique, and the
+   * same on every attempt. Unitel's SerialNo.
+   */
+  providerSerial: string;
+  /** Earlier attempts whose outcome was ambiguous (the provider may have the message). */
+  ambiguousAttempts: number;
   recipient: { phone: string | null; email: string | null; userId: string | null };
   smsSenderId: string | null;
+  /** The SMS Sender ID itself (sms_senders.name), e.g. GOV.ST. */
+  smsSenderName: string | null;
   emailSenderId: string | null;
   content: {
     smsText: string | null;
@@ -48,6 +69,8 @@ export interface HandlerResult {
   providerStatus?: string;
   /** SMS parts billed (sms only). */
   parts?: number;
+  /** With 'retry' only: the provider may have taken this attempt (see the top of the file). */
+  ambiguous?: boolean;
 }
 
 export interface SendOptions {

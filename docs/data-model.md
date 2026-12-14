@@ -30,6 +30,9 @@ erDiagram
     webhook_dispatches ||--o{ webhook_attempts : "calls"
     systems ||--o{ usage_daily : "counted in"
     institutions ||--o{ usage_daily : "billed in"
+    systems ||--o{ sms_usage_daily : "counted in"
+    institutions ||--o{ sms_usage_daily : "billed in"
+    sms_senders ||--o{ sms_usage_daily : "billed per account"
 
     institutions {
         text id PK "Institutions API id"
@@ -139,7 +142,9 @@ erDiagram
         uuid sms_sender_id FK
         uuid email_sender_id FK
         text provider_reference
+        bigint provider_serial "unique"
         int attempts
+        smallint ambiguous_attempts
         timestamptz next_attempt_at
         text last_error
         smallint sms_parts
@@ -178,14 +183,21 @@ erDiagram
         date day PK
         uuid system_id PK, FK
         text institution_id PK, FK
-        int sms_messages
-        int sms_parts
         int emails
+    }
+    sms_usage_daily {
+        date day PK
+        uuid system_id PK, FK
+        text institution_id PK, FK
+        uuid sms_sender_id PK, FK
+        int messages
+        int parts
     }
 ```
 
 ## Tables
 
+<<<<<<< HEAD
 | Table                    | One line                                                                                                                                                                                     |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `institutions`           | Read-only cache of the Institutions API (id, name, acronym, status, `synced_at`), plus the institution's default e-mail sender.                                                              |
@@ -204,6 +216,25 @@ erDiagram
 | `webhook_dispatches`     | The webhook that reports one applied delivery event to its system, written with the event: status, attempts, last response code. Sent in order per notification.                             |
 | `webhook_attempts`       | Append-only: one row per HTTP call of a webhook, with its response status or error code. Never the response body.                                                                            |
 | `usage_daily`            | SMS (messages and parts) and e-mails accepted per system and institution per day (UTC), for limits and billing.                                                                              |
+=======
+| Table                   | One line                                                                                                                                                                                               |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `institutions`          | Read-only cache of the Institutions API (id, name, acronym, status, `synced_at`), plus the institution's default e-mail sender.                                                                        |
+| `systems`               | A State system allowed to send: institution, status, webhook, default senders, daily limits, and its PDI application (reference).                                                                      |
+| `system_api_keys`       | The keys a system sends on the exposed API (ADR 0004): the SHA-256 hash only, a public prefix, label, expiry, last use, revocation.                                                                    |
+| `sms_senders`           | A Sender ID registered at Unitel, and whether it is active.                                                                                                                                            |
+| `system_sms_senders`    | Which SMS senders each system may use (many-to-many). A system's default SMS sender must be one of them.                                                                                               |
+| `email_senders`         | A mailbox Avisa sends from, with the name of its SMTP credential. Used as an institution's default or a system's override.                                                                             |
+| `templates`             | A message template owned by one system, addressed by a key unique within that system.                                                                                                                  |
+| `template_versions`     | An immutable version of a template: declared variables and content per channel. Its channels are those with content.                                                                                   |
+| `notifications`         | One accepted request: system, idempotency key and request hash, the caller's reference, recipient, template version, callback.                                                                         |
+| `notification_contents` | The personal content of a notification (variables, rendered text per channel), deleted whole by the retention purge.                                                                                   |
+| `deliveries`            | One channel of one notification: status, sender used, provider reference, the serial Avisa gives the provider (Unitel's SerialNo), attempts and ambiguous attempts, last error, SMS parts, timestamps. |
+| `delivery_events`       | Append-only history of every status change of a delivery, with the provider's raw status code; `applied = false` marks a late update that did not change the status. Never the message body.           |
+| `webhook_dispatches`    | The webhook call that reports one delivery event to its system: status, attempts, last response code, next retry.                                                                                      |
+| `usage_daily`           | E-mails accepted per system and institution per day (UTC), for limits and billing.                                                                                                                     |
+| `sms_usage_daily`       | SMS (messages and parts) accepted by Unitel per day (UTC), system, institution and Sender ID (one Unitel account each), counted in the transaction that moves the delivery to `sent`.                  |
+>>>>>>> origin/main
 
 ## Rules the database enforces
 
@@ -218,7 +249,8 @@ migration, because Prisma cannot express them.
   A system's default SMS sender must be assigned to it: a foreign key to `system_sms_senders`.
 - **One delivery per channel:** `deliveries (notification_id, channel)` is unique.
 - **Delivery status:** each status has its timestamp (`sent` has `sent_at`, and so on). Sender and
-  SMS-part columns are only filled on their own channel. A delivery event must change the status,
+  SMS-part columns are only filled on their own channel, and an SMS delivery has its sender
+  (`NOT VALID`: checked on new and updated rows). A delivery event must change the status,
   and a delivery's first event is `queued`.
 - **Formats:** recipient phone in E.164 (`+2399912345`); e-mail addresses in lower case; at
   least one recipient; an idempotency key of 1 to 255 characters (the API accepts 8 to 128); a
@@ -249,7 +281,7 @@ table needs:
 | `template_versions`, `notifications`, `delivery_events`                | SELECT, INSERT         |
 | `webhook_attempts`                                                     | SELECT, INSERT         |
 | `notification_contents`                                                | SELECT, INSERT, DELETE |
-| `deliveries`, `webhook_dispatches`, `usage_daily`                      | SELECT, INSERT, UPDATE |
+| `deliveries`, `webhook_dispatches`, `usage_daily`, `sms_usage_daily`   | SELECT, INSERT, UPDATE |
 | `_prisma_migrations`                                                   | nothing                |
 
 The `pgboss` schema (the job queue, ADR 0002) is installed by a migration as well, from
@@ -280,6 +312,7 @@ exactly.
 
 ## Indexes for the known lookups
 
+<<<<<<< HEAD
 | Lookup                                                    | Index                                                     |
 | --------------------------------------------------------- | --------------------------------------------------------- |
 | A system's notifications, newest first                    | `notifications (system_id, created_at DESC)`              |
@@ -291,6 +324,19 @@ exactly.
 | A notification's next webhook, in order                   | `webhook_dispatches (notification_id, delivery_event_id)` |
 | Content due for the purge                                 | `notification_contents (purge_after)`                     |
 | Usage of an institution or a system over a period         | `usage_daily (institution_id, day)`, `(system_id, day)`   |
+=======
+| Lookup                                                    | Index                                                                               |
+| --------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| A system's notifications, newest first                    | `notifications (system_id, created_at DESC)`                                        |
+| Repeated request (idempotency)                            | unique `notifications (system_id, idempotency_key)`                                 |
+| Deliveries due for a retry, or waiting too long for proof | `deliveries (status, next_attempt_at)`                                              |
+| A delivery report from a provider                         | `deliveries (channel, provider_reference)`                                          |
+| A delivery's history                                      | `delivery_events (delivery_id, id)`                                                 |
+| Webhooks due for a retry                                  | `webhook_dispatches (status, next_attempt_at)`                                      |
+| Content due for the purge                                 | `notification_contents (purge_after)`                                               |
+| Usage of an institution or a system over a period         | `usage_daily (institution_id, day)`, `(system_id, day)`                             |
+| SMS usage of an institution, system or Sender ID          | `sms_usage_daily (institution_id, day)`, `(system_id, day)`, `(sms_sender_id, day)` |
+>>>>>>> origin/main
 
 ## Phase 2 and later
 

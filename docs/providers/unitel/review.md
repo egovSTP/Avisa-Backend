@@ -25,16 +25,26 @@ Consequence for Avisa: an `sms_senders` row maps to one Unitel account. The SMS 
 picks the account (ClientID + TokenID) from the delivery's sender, so the credentials are
 configured per sender, for example `UNITEL_ACCOUNTS` = a JSON map from Sender ID to the
 env var names holding its ClientID and TokenID. T2.2's "three sender ids" are now two
-known ones (GOV.ST, IMPOSTOS); is there a third?
+known ones (GOV.ST, IMPOSTOS). The third is **INIC**: INIC's own A2P account, already used
+by INIC's earlier SMS gateway (the `sms-gateway` project), with its own ClientID and TokenID.
+T2.2 seeds whatever `UNITEL_SENDERS` lists (`npm run senders:seed`).
+
+Open point: that gateway's request uses its own `UserID`, `UserName`, `CanalCode`,
+`RolesName` and password, not necessarily the ones shared by GOV.ST and IMPOSTOS. Avisa's
+configuration assumes those are shared by every account. If INIC's differ, the credentials
+must become per account (`UNITEL_SENDER_<KEY>_*`), or Unitel must move INIC onto Avisa's
+SMSGW credentials.
 
 ## What the documentation tells us
 
 - One endpoint, `POST {base}/send_sms`, JSON. Credentials travel in the body
   (`RequestHeader`), not in headers. The field names must be spelled as Unitel does
   (`Autorization`).
-- **We choose `SerialNo`** and Unitel echoes it back. It becomes the delivery's
-  `providerReference`, set before the first attempt and reused on every retry (CLAUDE.md
-  rule 4), if Unitel de-duplicates on it (question 4).
+- **We choose `SerialNo`** and Unitel echoes it back. It comes from the delivery's
+  `provider_serial` (unique, assigned when the delivery is stored), so every retry reuses it
+  (CLAUDE.md rule 4). It becomes the delivery's `provider_reference` once Unitel accepts.
+  It is not stored as the reference before the first attempt, because a reference tells the
+  worker to stop sending (T1.4). Whether Unitel de-duplicates on it is question 3.
 - The answer is a JSON **array** of one object. `ResponseCode` 1 = accepted. Documented
   failures: `-2` (token does not match the ClientID), `-100` (calling IP rejected), and
   HTTP 400, 401, 404 and 500.
@@ -42,6 +52,9 @@ known ones (GOV.ST, IMPOSTOS); is there a third?
   a JSON number). Avisa stores E.164 (`+2399912345`), so the handler sends `2399912345`.
 
 ## Proposed outcome mapping (to confirm)
+
+Implemented in T2.1. The complete table, with the cases below and the ones the
+documentation does not cover, is in [status-mapping.md](status-mapping.md).
 
 | Unitel answer                         | Handler outcome | Error code        |
 | ------------------------------------- | --------------- | ----------------- |
@@ -94,5 +107,9 @@ so that an undocumented refusal can never be sent twice; question 6 asks for the
 6. Which IP must go in `RemoteHost.RemoteIP`? Which IPs must we register?
 7. Maximum message length; GSM-7 and Unicode support; how multi-part messages are counted
    and billed; is `Msisdn` sent as a string or a number?
+   - **When is a message billed?** Avisa counts usage when Unitel accepts it
+     (`ResponseCode` 1, status `sent`), per Sender ID account (T2.2). Is that when Unitel
+     bills, or only on delivery? Is a message that is accepted but never delivered billed?
+     Is each part billed as one SMS?
 8. Rate limit per account. Timeout we should use.
 9. Rotate the password that came in the e-mail, and send the new one privately.

@@ -56,11 +56,11 @@ const features = createFeatures({
     notifications: pgNotificationRepository(pool),
     senders: pgSenderLookup(pool),
     templates: pgTemplateLookup(pool),
-    // Until T1.5: {{variable}} substitution only.
     templateService: templateService(),
     queue: pgBossDeliveryQueue(queue),
     logger,
     contentRetentionDays: env.CONTENT_RETENTION_DAYS,
+    smsMaxParts: env.SMS_MAX_PARTS,
     // Exposed by T4.4 (/metrics).
     metrics: deliveryMetrics(),
   }),

@@ -9,7 +9,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { DeliveryChannel } from '../queue/delivery-queue.js';
-import { smsParts } from './sms/gsm7.js';
+import { smsParts, toGsm7 } from './sms/gsm7.js';
 import type {
   ChannelHandler,
   ChannelHandlers,
@@ -24,7 +24,7 @@ export function defaultFakeResult(delivery: DeliveryToSend): HandlerResult {
   const base = { providerRef: `fake-${randomUUID()}`, providerStatus: FAKE_PROVIDER_STATUS };
   switch (delivery.channel) {
     case 'sms':
-      return { outcome: 'sent', ...base, parts: smsParts(delivery.content.smsText ?? '') };
+      return { outcome: 'sent', ...base, parts: smsParts(toGsm7(delivery.content.smsText ?? '')) };
     case 'email':
       return { outcome: 'sent', ...base };
     case 'inapp':

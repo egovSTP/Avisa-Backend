@@ -3,7 +3,7 @@
  *
  * 1. Connects to PostgreSQL as avisa_app and checks the role is the restricted one.
  * 2. Sends one email through Mailpit's SMTP port and finds it through Mailpit's API.
- * 3. Sends one SMS to the Unitel simulator and follows its delivery status.
+ * 3. Sends one SMS to the Unitel simulator and finds it among the accepted messages.
  *
  * Prints one line per service and exits with code 1 if any check fails.
  * Development only: reads infra/.env and talks to 127.0.0.1.
@@ -13,13 +13,7 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import nodemailer from 'nodemailer';
 import pg from 'pg';
-import {
-  SEND_PATH,
-  sendResponseSchema,
-  statusPath,
-  statusResponseSchema,
-  type StatusResponse,
-} from '../tools/unitel-sim/contract.js';
+import { SEND_PATH, sendResponseSchema, type SendRequest } from '../tools/unitel-sim/contract.js';
 
 const HOST = '127.0.0.1';
 const ENV_FILE = fileURLToPath(new URL('../infra/.env', import.meta.url));
@@ -157,12 +151,35 @@ async function checkMailpit(runId: string): Promise<CheckResult> {
 
 async function checkUnitelSim(runId: string): Promise<CheckResult> {
   const baseUrl = `http://${HOST}:${String(port('UNITEL_SIM_PORT', 4010))}`;
-  const delayMs = port('SIM_DELIVERY_DELAY_MS', 2000);
+  const serialNo = String(Date.now());
+  const request: SendRequest = {
+    OperationRequest: {
+      RequestHeader: {
+        User: { UserID: 'smoke' },
+        RemoteHost: { RemoteIP: '127.0.0.1' },
+        Autorization: {
+          UserName: 'smoke',
+          CanalCode: 'smoke',
+          RolesName: 'smoke',
+          Password: 'smoke',
+        },
+        Token: { TokenID: 'smoke' },
+      },
+      RequestBody: {
+        SMSA2P: {
+          SerialNo: serialNo,
+          Msisdn: '2399900000',
+          Txt: `Avisa smoke test ${runId}`,
+          ClientID: 'smoke',
+        },
+      },
+    },
+  };
 
   const res = await fetch(`${baseUrl}${SEND_PATH}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ from: 'AVISA', to: '+2399900000', text: `Avisa smoke test ${runId}` }),
+    body: JSON.stringify(request),
     signal: AbortSignal.timeout(5_000),
   });
   if (!res.ok) {
@@ -171,23 +188,22 @@ async function checkUnitelSim(runId: string): Promise<CheckResult> {
       detail: `send answered HTTP ${String(res.status)}: ${await res.text()} (is SIM_SEND_MODE=ok?)`,
     };
   }
-  const { messageId } = sendResponseSchema.parse(await res.json());
+  const [reply] = sendResponseSchema.parse(await res.json());
+  const code = reply?.ResponseHeader.ResponseCode;
+  if (code !== 1) {
+    return {
+      ok: false,
+      detail: `send answered ResponseCode ${String(code)} (are SIM_ACCOUNTS or SIM_ALLOWED_IPS set?)`,
+    };
+  }
 
-  const started = Date.now();
-  let status: StatusResponse;
-  do {
-    await sleep(250);
-    const statusRes = await fetch(`${baseUrl}${statusPath(messageId)}`);
-    status = statusResponseSchema.parse(await statusRes.json());
-  } while (status.status === 'accepted' && Date.now() - started < delayMs + 3_000);
-
-  const seconds = ((Date.now() - started) / 1000).toFixed(1);
-  return {
-    ok: true,
-    detail:
-      `SMS ${messageId} accepted; status after ${seconds} s: ${status.status}` +
-      (status.reason === undefined ? '' : ` (${status.reason})`),
-  };
+  const messages = (await (await fetch(`${baseUrl}/admin/messages`)).json()) as {
+    serialNo: string;
+  }[];
+  if (!messages.some((message) => message.serialNo === serialNo)) {
+    return { ok: false, detail: `SMS ${serialNo} accepted but not listed in /admin/messages` };
+  }
+  return { ok: true, detail: `SMS ${serialNo} accepted (ResponseCode 1) and listed` };
 }
 
 async function main(): Promise<void> {

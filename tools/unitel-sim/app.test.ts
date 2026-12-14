@@ -1,16 +1,44 @@
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
-import { createSimApp, maskPhone } from './app.js';
+import { createSimApp, maskPhone, type StoredMessage } from './app.js';
 import { behaviourFromEnv, DEFAULT_BEHAVIOUR, type Behaviour } from './behaviour.js';
 import {
+  RESPONSE_CODES,
   SEND_PATH,
   errorResponseSchema,
   sendResponseSchema,
-  statusPath,
-  statusResponseSchema,
+  type SendRequest,
 } from './contract.js';
 
-const SMS = { from: 'AVISA', to: '+239 991 2345', text: 'O seu codigo e 482913' };
+const TEXT = 'O seu codigo e 482913';
+
+function request(
+  overrides: { serialNo?: string; clientId?: string; token?: string; remoteIp?: string } = {},
+): SendRequest {
+  return {
+    OperationRequest: {
+      RequestHeader: {
+        User: { UserID: 'avisa' },
+        RemoteHost: { RemoteIP: overrides.remoteIp ?? '10.0.0.5' },
+        Autorization: {
+          UserName: 'avisa-app',
+          CanalCode: 'SMSGW',
+          RolesName: 'SMSGW',
+          Password: 'sim-password',
+        },
+        Token: { TokenID: overrides.token ?? 'token-gov' },
+      },
+      RequestBody: {
+        SMSA2P: {
+          SerialNo: overrides.serialNo ?? '1000000000001',
+          Msisdn: '2399912345',
+          Txt: TEXT,
+          ClientID: overrides.clientId ?? 'client-gov',
+        },
+      },
+    },
+  };
+}
 
 let server: Server;
 let baseUrl: string;
@@ -18,7 +46,7 @@ let clock: number;
 let logLines: Record<string, unknown>[];
 
 async function start(overrides: Partial<Behaviour> = {}): Promise<void> {
-  clock = Date.UTC(2026, 11, 10, 12, 0, 0);
+  clock = Date.UTC(2026, 11, 14, 12, 0, 0);
   logLines = [];
   const app = createSimApp({
     behaviour: { ...DEFAULT_BEHAVIOUR, ...overrides },
@@ -46,60 +74,79 @@ function call(method: string, path: string, body?: unknown): Promise<Response> {
   });
 }
 
-async function send(): Promise<string> {
-  const res = await call('POST', SEND_PATH, SMS);
+async function send(body: SendRequest = request()) {
+  const res = await call('POST', SEND_PATH, body);
   expect(res.status).toBe(200);
-  return sendResponseSchema.parse(await res.json()).messageId;
+  const [reply] = sendResponseSchema.parse(await res.json());
+  if (reply === undefined) throw new Error('empty answer');
+  return reply;
 }
 
-async function status(messageId: string) {
-  const res = await call('GET', statusPath(messageId));
-  expect(res.status).toBe(200);
-  return statusResponseSchema.parse(await res.json());
+async function messages(): Promise<StoredMessage[]> {
+  return (await (await call('GET', '/admin/messages')).json()) as StoredMessage[];
 }
 
 describe('Unitel simulator: sending', () => {
-  it('accepts an SMS and reports delivered after the delay', async () => {
-    await start({ outcome: 'delivered', deliveryDelayMs: 2_000 });
-    const messageId = await send();
+  it('accepts an SMS and echoes the number and SerialNo as numbers', async () => {
+    await start();
 
-    expect((await status(messageId)).status).toBe('accepted');
-    clock += 1_999;
-    expect((await status(messageId)).status).toBe('accepted');
-    clock += 1;
-    expect(await status(messageId)).toEqual({
-      messageId,
-      status: 'delivered',
-      updatedAt: new Date(clock).toISOString(),
+    expect(await send()).toEqual({
+      ResponseHeader: { ResponseCode: 1, ResponseDesc: 'Operation successfull' },
+      ResponseBody: { Msisdn: 2399912345, SerialNo: 1000000000001 },
     });
+    expect(await messages()).toEqual([
+      {
+        serialNo: '1000000000001',
+        clientId: 'client-gov',
+        msisdn: '23***45',
+        length: TEXT.length,
+        acceptedAt: new Date(clock).toISOString(),
+      },
+    ]);
   });
 
-  it('reports failed with a reason when set to fail', async () => {
-    await start({ outcome: 'failed', deliveryDelayMs: 0 });
-    const messageId = await send();
+  it('keeps every send, even with a SerialNo already seen', async () => {
+    await start();
+    await send();
+    await send();
 
-    expect(await status(messageId)).toMatchObject({
-      status: 'failed',
-      reason: 'SIMULATED_FAILURE',
-    });
+    expect((await messages()).map((m) => m.serialNo)).toEqual(['1000000000001', '1000000000001']);
   });
 
-  it('keeps the status at accepted when the outcome is none', async () => {
-    await start({ outcome: 'none', deliveryDelayMs: 0 });
-    const messageId = await send();
-    clock += 3_600_000;
+  it('refuses a token that does not match its ClientID with -2', async () => {
+    await start({ accounts: { 'client-gov': 'token-gov' } });
 
-    expect((await status(messageId)).status).toBe('accepted');
+    expect((await send(request({ token: 'token-other' }))).ResponseHeader.ResponseCode).toBe(
+      RESPONSE_CODES.tokenMismatch,
+    );
+    expect((await send()).ResponseHeader.ResponseCode).toBe(RESPONSE_CODES.accepted);
+    expect(await messages()).toHaveLength(1);
+  });
+
+  it('refuses an IP that is not allowed with -100', async () => {
+    await start({ allowedIps: ['10.0.0.5'] });
+
+    expect((await send(request({ remoteIp: '10.0.0.9' }))).ResponseHeader.ResponseCode).toBe(
+      RESPONSE_CODES.ipRejected,
+    );
+    expect(await messages()).toEqual([]);
   });
 
   it('rejects a request without the required fields', async () => {
     await start();
-    const res = await call('POST', SEND_PATH, { from: 'AVISA', text: '' });
+    const body = request();
+    const withoutText: Partial<SendRequest['OperationRequest']['RequestBody']['SMSA2P']> = {
+      ...body.OperationRequest.RequestBody.SMSA2P,
+    };
+    delete withoutText.Txt;
+    const res = await call('POST', SEND_PATH, {
+      OperationRequest: { ...body.OperationRequest, RequestBody: { SMSA2P: withoutText } },
+    });
 
     expect(res.status).toBe(400);
-    const body = errorResponseSchema.parse(await res.json());
-    expect(body.error.code).toBe('INVALID_REQUEST');
-    expect(body.error.message).toContain('to');
+    const error = errorResponseSchema.parse(await res.json());
+    expect(error.error.code).toBe('INVALID_REQUEST');
+    expect(error.error.message).toContain('Txt');
   });
 
   it('answers malformed JSON in the error shape', async () => {
@@ -107,66 +154,62 @@ describe('Unitel simulator: sending', () => {
     const res = await fetch(`${baseUrl}${SEND_PATH}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: '{"from":',
+      body: '{"OperationRequest":',
     });
 
     expect(res.status).toBe(400);
     expect(errorResponseSchema.parse(await res.json()).error.code).toBe('INVALID_REQUEST');
   });
 
-  it('answers 404 for an unknown messageId', async () => {
+  it('answers 404 outside the base path', async () => {
     await start();
-    const res = await call('GET', statusPath('sim-unknown'));
-
-    expect(res.status).toBe(404);
-    expect(errorResponseSchema.parse(await res.json()).error.code).toBe('NOT_FOUND');
+    expect((await call('POST', '/send_sms', request())).status).toBe(404);
   });
 });
 
 describe('Unitel simulator: failure switches', () => {
+  it('answers any ResponseCode in code mode and stores nothing', async () => {
+    await start({ sendMode: 'code', responseCode: -999 });
+
+    expect((await send()).ResponseHeader).toEqual({
+      ResponseCode: -999,
+      ResponseDesc: 'Simulated response code',
+    });
+    expect(await messages()).toEqual([]);
+  });
+
   it('answers with the configured error status in error mode and stores nothing', async () => {
     await start({ sendMode: 'error', errorStatus: 502 });
-    const res = await call('POST', SEND_PATH, SMS);
+    const res = await call('POST', SEND_PATH, request());
 
     expect(res.status).toBe(502);
     expect(errorResponseSchema.parse(await res.json()).error.code).toBe('SIMULATED_ERROR');
-    expect(await (await call('GET', '/admin/messages')).json()).toEqual([]);
+    expect(await messages()).toEqual([]);
   });
 
   it('never answers in timeout mode, then drops the connection', async () => {
     await start({ sendMode: 'timeout', timeoutMs: 50 });
 
-    await expect(call('POST', SEND_PATH, SMS)).rejects.toThrow();
-    expect(await (await call('GET', '/admin/messages')).json()).toEqual([]);
+    await expect(call('POST', SEND_PATH, request())).rejects.toThrow();
+    expect(await messages()).toEqual([]);
   });
 
   it('can accept the message even though the answer is lost', async () => {
     await start({ sendMode: 'timeout', timeoutMs: 50, acceptOnTimeout: true });
 
-    await expect(call('POST', SEND_PATH, SMS)).rejects.toThrow();
-    const stored = (await (await call('GET', '/admin/messages')).json()) as unknown[];
-    expect(stored).toHaveLength(1);
+    await expect(call('POST', SEND_PATH, request())).rejects.toThrow();
+    expect(await messages()).toHaveLength(1);
   });
 
   it('switches mode through the admin endpoint and resets to the start-up behaviour', async () => {
     await start();
     const patched = await call('PATCH', '/admin/behaviour', { sendMode: 'error' });
     expect(patched.status).toBe(200);
-    expect((await call('POST', SEND_PATH, SMS)).status).toBe(503);
+    expect((await call('POST', SEND_PATH, request())).status).toBe(503);
 
     const reset = await call('POST', '/admin/reset');
     expect(await reset.json()).toEqual(DEFAULT_BEHAVIOUR);
-    expect((await call('POST', SEND_PATH, SMS)).status).toBe(200);
-  });
-
-  it('applies a behaviour change only to messages accepted after it', async () => {
-    await start({ outcome: 'delivered', deliveryDelayMs: 0 });
-    const before = await send();
-    await call('PATCH', '/admin/behaviour', { outcome: 'failed' });
-    const after = await send();
-
-    expect((await status(before)).status).toBe('delivered');
-    expect((await status(after)).status).toBe('failed');
+    expect((await call('POST', SEND_PATH, request())).status).toBe(200);
   });
 
   it('rejects unknown or invalid behaviour fields', async () => {
@@ -178,14 +221,17 @@ describe('Unitel simulator: failure switches', () => {
   });
 });
 
-describe('Unitel simulator: personal data', () => {
-  it('never logs the message text or the full phone number', async () => {
-    await start();
+describe('Unitel simulator: personal data and secrets', () => {
+  it('never logs the text, the full number, the password or the token', async () => {
+    await start({ accounts: { 'client-gov': 'token-gov' } });
     await send();
+    await call('PATCH', '/admin/behaviour', { sendMode: 'ok' });
 
     const logged = JSON.stringify(logLines);
-    expect(logged).not.toContain(SMS.text);
+    expect(logged).not.toContain(TEXT);
     expect(logged).not.toContain('9912345');
+    expect(logged).not.toContain('sim-password');
+    expect(logged).not.toContain('token-gov');
     expect(logged).toContain('23***45');
   });
 
@@ -206,27 +252,29 @@ describe('Unitel simulator: configuration from the environment', () => {
   it('reads every SIM_* variable', () => {
     expect(
       behaviourFromEnv({
-        SIM_SEND_MODE: 'timeout',
+        SIM_SEND_MODE: 'code',
+        SIM_RESPONSE_CODE: '-100',
         SIM_ERROR_STATUS: '500',
         SIM_TIMEOUT_MS: '1000',
         SIM_ACCEPT_ON_TIMEOUT: 'true',
-        SIM_DELIVERY_OUTCOME: 'failed',
-        SIM_DELIVERY_DELAY_MS: '0',
+        SIM_ACCOUNTS: 'client-gov:token-gov, client-imp:token-imp',
+        SIM_ALLOWED_IPS: '10.0.0.5, 10.0.0.6',
         SIM_PORT: '4010',
       }),
     ).toEqual({
-      sendMode: 'timeout',
+      sendMode: 'code',
+      responseCode: -100,
       errorStatus: 500,
       timeoutMs: 1000,
       acceptOnTimeout: true,
-      outcome: 'failed',
-      deliveryDelayMs: 0,
+      accounts: { 'client-gov': 'token-gov', 'client-imp': 'token-imp' },
+      allowedIps: ['10.0.0.5', '10.0.0.6'],
     });
   });
 
   it('lists every invalid variable', () => {
     expect(() =>
-      behaviourFromEnv({ SIM_SEND_MODE: 'sometimes', SIM_DELIVERY_DELAY_MS: 'soon' }),
-    ).toThrow(/SIM_SEND_MODE[\s\S]*SIM_DELIVERY_DELAY_MS/);
+      behaviourFromEnv({ SIM_SEND_MODE: 'sometimes', SIM_ACCOUNTS: 'client-without-token' }),
+    ).toThrow(/SIM_SEND_MODE[\s\S]*SIM_ACCOUNTS/);
   });
 });

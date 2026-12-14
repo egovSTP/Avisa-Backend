@@ -12,7 +12,10 @@
  *   4. The outcome goes through the state machine in the same transaction. 'retry'
  *      keeps it queued and throws after the commit, so pg-boss runs the job again after
  *      its back-off (exponential, with jitter). On the last attempt 'retry' becomes
- *      'failed' with the last error code.
+ *      'failed' with the last error code, unless the provider may have taken the
+ *      message (an ambiguous answer, or one with a reference): that one is left queued
+ *      with AWAITING_DELIVERY_REPORT. An ambiguous answer is counted in
+ *      ambiguous_attempts, which the handler reads before sending again.
  *
  * The attempt counter only counts attempts that finished: a run cut short by a crash
  * rolls back. pg-boss counts every run (job.retryCount), so a delivery whose worker keeps
@@ -201,6 +204,7 @@ export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
               errorCode,
               providerRef: result.providerRef ?? null,
               countAttempt,
+              ambiguous: result.ambiguous === true,
             });
             retryCode = errorCode;
             return 'skipped';
@@ -212,6 +216,22 @@ export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
               errorCode,
               providerRef: null,
               countAttempt: false,
+            });
+            return 'unconfirmed';
+          }
+          if (result.ambiguous === true || result.providerRef !== undefined) {
+            // The provider may have taken it: 'failed' would report a failure we did not
+            // get (rule 3). Left queued for a delivery report (T2.3) or an operator.
+            await repository.recordRetry(client, deliveryId, {
+              errorCode: WORKER_ERRORS.noPoll,
+              providerRef: result.providerRef ?? null,
+              countAttempt,
+              ambiguous: result.ambiguous === true,
+            });
+            logger.warn('delivery out of attempts with an unknown outcome; waiting for a report', {
+              deliveryId,
+              channel,
+              errorCode,
             });
             return 'unconfirmed';
           }

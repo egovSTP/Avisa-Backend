@@ -88,10 +88,16 @@ type Step = HandlerResult | 'throw' | { waitMs: number; then: HandlerResult };
 const scripts = new Map<string, Step[]>();
 /** Per delivery id: the calls made, in order. */
 const calls = new Map<string, ('send' | 'poll')[]>();
+/** Per delivery id: ambiguousAttempts as each call saw it. */
+const ambiguousSeen = new Map<string, number[]>();
 
 const handlers = fakeChannelHandlers({
   decide: async (delivery, { call }) => {
     calls.set(delivery.deliveryId, [...(calls.get(delivery.deliveryId) ?? []), call]);
+    ambiguousSeen.set(delivery.deliveryId, [
+      ...(ambiguousSeen.get(delivery.deliveryId) ?? []),
+      delivery.ambiguousAttempts,
+    ]);
     const script = scripts.get(delivery.recipient.phone ?? '');
     const step = script?.shift();
     if (step === undefined) return defaultFakeResult(delivery);
@@ -441,6 +447,43 @@ describe('delivery workers', () => {
 
     expect(callsTo(sms?.id ?? '')).toEqual(['send', 'poll']);
     expect(sms).toMatchObject({ status: 'sent', attempts: 1, provider_reference: 'unitel-88' });
+  });
+
+  it('counts an ambiguous attempt and tells the handler on the next run', async () => {
+    const phone = newPhone();
+    scripts.set(phone, [
+      { outcome: 'retry', errorCode: 'UNITEL_TIMEOUT', ambiguous: true },
+      { outcome: 'sent', providerRef: 'unitel-111' },
+    ]);
+
+    const { notificationId } = await submit(['sms'], phone);
+    const [sms] = await settled(notificationId);
+
+    expect(callsTo(sms?.id ?? '')).toEqual(['send', 'send']);
+    expect(ambiguousSeen.get(sms?.id ?? '')).toEqual([0, 1]);
+    expect(sms).toMatchObject({ status: 'sent', attempts: 2, provider_reference: 'unitel-111' });
+  });
+
+  it('does not fail a delivery whose last attempt may have reached the provider', async () => {
+    const phone = newPhone();
+    scripts.set(phone, [
+      { outcome: 'retry', errorCode: 'UNITEL_HTTP_503' },
+      { outcome: 'retry', errorCode: 'UNITEL_HTTP_503' },
+      { outcome: 'retry', errorCode: 'UNITEL_TIMEOUT', ambiguous: true },
+    ]);
+
+    const { notificationId } = await submit(['sms'], phone);
+    const row = await only(notificationId);
+    await waitFor('the job to complete', async () =>
+      (await jobOf(row.id))?.state === 'completed' ? true : undefined,
+    );
+
+    expect(await only(notificationId)).toMatchObject({
+      status: 'queued',
+      attempts: MAX_ATTEMPTS,
+      last_error: 'AWAITING_DELIVERY_REPORT',
+    });
+    expect((await eventsOf(row.id)).map((e) => e.to_status)).toEqual(['queued']);
   });
 
   it('lets two workers share the queues without handling a delivery twice', async () => {
