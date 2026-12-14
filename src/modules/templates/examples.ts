@@ -19,9 +19,19 @@ export const EXAMPLE_TEMPLATES: readonly ExampleTemplate[] = [
     description: 'Exemplo: ordem de pagamento por SMS.',
     definition: {
       variables: [
-        { name: 'referencia', type: 'string', description: 'Referência do pagamento.' },
-        { name: 'valor', type: 'money', description: 'Valor a pagar, em dobras.' },
-        { name: 'prazo', type: 'date', description: 'Data limite de pagamento.' },
+        {
+          name: 'referencia',
+          type: 'string',
+          description: 'Referência do pagamento.',
+          example: 'GP-2026-0042',
+        },
+        { name: 'valor', type: 'money', description: 'Valor a pagar, em dobras.', example: 1500 },
+        {
+          name: 'prazo',
+          type: 'date',
+          description: 'Data limite de pagamento.',
+          example: '2026-12-31',
+        },
       ],
       smsText:
         'Ordem de pagamento {{referencia}}: {{valor}} a pagar até {{prazo}}. ' +
@@ -39,25 +49,37 @@ export const EXAMPLE_TEMPLATES: readonly ExampleTemplate[] = [
     description: 'Exemplo: recibo de pagamento por email.',
     definition: {
       variables: [
-        { name: 'nome', type: 'string', description: 'Nome de quem pagou.' },
-        { name: 'referencia', type: 'string', description: 'Referência do pagamento.' },
-        { name: 'valor', type: 'money', description: 'Valor pago, em dobras.' },
-        { name: 'data_pagamento', type: 'date', description: 'Data do pagamento.' },
+        {
+          name: 'nome',
+          type: 'string',
+          description: 'Nome de quem pagou.',
+          example: 'Joana Silva',
+        },
+        {
+          name: 'referencia',
+          type: 'string',
+          description: 'Referência do pagamento.',
+          example: 'GP-2026-0042',
+        },
+        { name: 'valor', type: 'money', description: 'Valor pago, em dobras.', example: 1500 },
+        {
+          name: 'data_pagamento',
+          type: 'date',
+          description: 'Data do pagamento.',
+          example: '2026-12-14',
+        },
       ],
       smsText: null,
       emailSubject: 'Recibo de pagamento {{referencia}}',
       emailText:
         'Caro(a) {{nome}},\n\n' +
         'Confirmamos o pagamento de {{valor}} em {{data_pagamento}}, referente a {{referencia}}.\n\n' +
-        'Guarde este email como comprovativo.\n\n' +
-        'Esta mensagem foi enviada automaticamente pelo Avisa. Não responda a este email.',
+        'Guarde este email como comprovativo.',
       emailHtml:
         '<p>Caro(a) {{nome}},</p>' +
         '<p>Confirmamos o pagamento de <strong>{{valor}}</strong> em {{data_pagamento}}, ' +
         'referente a <strong>{{referencia}}</strong>.</p>' +
-        '<p>Guarde este email como comprovativo.</p>' +
-        '<p><small>Esta mensagem foi enviada automaticamente pelo Avisa. ' +
-        'Não responda a este email.</small></p>',
+        '<p>Guarde este email como comprovativo.</p>',
       inappTitle: null,
       inappBody: null,
       inappLink: null,

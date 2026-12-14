@@ -17,6 +17,11 @@
  * report success, so they are refused in production: there, a channel without a real
  * handler is not worked, and its jobs wait in the queue.
  *
+ * Bounces (T3.3): when BOUNCE_IMAP_HOST is set, the bounce job reads the bounces mailbox
+ * every BOUNCE_POLL_INTERVAL_SECONDS (one worker at a time: an advisory lock) and fails
+ * the e-mails that bounced; hard bounces suppress the address. Without it e-mail stays
+ * sent, as SMTP gives no proof either way.
+ *
  * Health: /health/live and /health/ready on WORKER_HEALTH_PORT (database, queue, and the
  * SMTP login when e-mail is real). The SMTP login is also checked once at start; a failure
  * is logged as an alert and makes the worker not ready, but does not stop SMS.
@@ -24,6 +29,7 @@
  * On SIGTERM (or SIGINT): pg-boss stops taking jobs and waits for those running, then the
  * database pool closes and the process exits 0.
  */
+import { imapBounceMailbox } from './channels/email/bounce-mailbox.js';
 import { smtpCheck } from './channels/email/health.js';
 import { smtpEmailHandler } from './channels/email/smtp-handler.js';
 import { smtpTransports, type SmtpTransports } from './channels/email/transports.js';
@@ -31,11 +37,14 @@ import { fakeChannelHandlers } from './channels/fake.js';
 import type { ChannelHandlers } from './channels/handler.js';
 import { createUnitelClient, type UnitelClient } from './channels/sms/unitel-client.js';
 import { unitelSmsHandler } from './channels/sms/unitel-handler.js';
+import { parseBounceConfig, type BounceConfig } from './config/bounces.js';
 import { EnvValidationError, loadEnvOrExit, type Env } from './config/env.js';
 import { parseSmtpConfig, type SmtpConfig } from './config/smtp.js';
 import { parseUnitelConfig, type UnitelConfig } from './config/unitel.js';
 import { createPool, databaseCheck } from './db/pool.js';
 import { createLogger, type Logger } from './logging/logger.js';
+import { bounceJob, type BounceJob } from './modules/bounces/job.js';
+import { bounceProcessor } from './modules/bounces/processor.js';
 import { deliveryConfirmation } from './modules/deliveries/confirmation.js';
 import { deliveryEventBus } from './modules/deliveries/events.js';
 import { deliveryMetrics } from './modules/deliveries/metrics.js';
@@ -153,6 +162,10 @@ if (production) {
   });
 }
 const channels = Object.keys(handlers) as DeliveryChannel[];
+const bounces: BounceConfig | null = loadOrExit(() => parseBounceConfig(process.env, env.NODE_ENV));
+if (bounces === null && smtp !== null) {
+  logger.warn('BOUNCE_IMAP_HOST is not set: bounces are not read and e-mails stay sent');
+}
 
 // Every job holds one connection for its run (the delivery's row lock), plus a few spare.
 const config = workerConfig(env, channels);
@@ -160,6 +173,8 @@ const webhooksEnabled = env.WEBHOOK_SECRETS_KEY !== undefined;
 const connections =
   Object.values(config.channels).reduce((sum, c) => sum + c.concurrency, 0) +
   (webhooksEnabled ? env.WEBHOOK_CONCURRENCY : 0) +
+  // The bounce job: its advisory lock, and the transaction of the bounce it handles.
+  (bounces === null ? 0 : 2) +
   2;
 const pool = createPool({
   databaseUrl: env.DATABASE_URL,
@@ -212,6 +227,35 @@ function sweepUnconfirmed(): void {
 }
 const confirmationSweep = setInterval(sweepUnconfirmed, CONFIRMATION_SWEEP_INTERVAL_MS);
 confirmationSweep.unref();
+
+let bounceReader: BounceJob | undefined;
+if (bounces !== null) {
+  bounceReader = bounceJob({
+    pool,
+    mailbox: imapBounceMailbox(bounces),
+    processor: bounceProcessor({
+      pool,
+      stateMachine,
+      logger,
+      messageIdDomain: smtp?.messageIdDomain ?? 'avisa.gov.st',
+      suppressAfter: bounces.suppressAfter,
+      windowDays: bounces.windowDays,
+    }),
+    logger,
+    intervalMs: bounces.pollIntervalSeconds * 1_000,
+  });
+  bounceReader.start();
+  logger.info('bounce job on', {
+    host: bounces.host,
+    mailbox: bounces.mailbox,
+    everySeconds: bounces.pollIntervalSeconds,
+  });
+  if (bounces.tlsAllowUntrusted) {
+    logger.warn(
+      'IMAP certificates are not checked (BOUNCE_IMAP_TLS_ALLOW_UNTRUSTED): local use only',
+    );
+  }
+}
 
 readiness.push(databaseCheck(pool), queueCheck(queue));
 if (smtpReadiness !== undefined) {
@@ -317,6 +361,7 @@ async function shutdown(reason: string, code = 0): Promise<void> {
   deadline.unref();
   clearInterval(confirmationSweep);
   try {
+    await bounceReader?.stop();
     await queue.stop();
     health.close();
     unitelClient?.close();

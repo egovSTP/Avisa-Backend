@@ -15,7 +15,9 @@ import { PRISMA_TIMEOUT_MS, runPrisma, type PrismaRun } from './support/prisma.j
 const TABLES = [
   'deliveries',
   'delivery_events',
+  'email_bounces',
   'email_senders',
+  'email_suppressions',
   'institutions',
   'notification_contents',
   'notifications',
@@ -48,6 +50,8 @@ const APP_PRIVILEGES: Record<(typeof TABLES)[number] | '_prisma_migrations', Pri
   sms_usage_daily: ['SELECT', 'INSERT', 'UPDATE'],
   system_sms_senders: ['SELECT', 'INSERT', 'DELETE'],
   email_senders: ['SELECT', 'INSERT', 'UPDATE'],
+  email_bounces: ['SELECT', 'INSERT'],
+  email_suppressions: ['SELECT', 'INSERT', 'UPDATE'],
   templates: ['SELECT', 'INSERT', 'UPDATE'],
   template_versions: ['SELECT', 'INSERT'],
   notifications: ['SELECT', 'INSERT'],

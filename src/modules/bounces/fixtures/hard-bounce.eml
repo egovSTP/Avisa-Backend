@@ -1,0 +1,58 @@
+Return-path: <>
+Envelope-to: bounces@avisa.gov.st
+Delivery-date: Mon, 14 Dec 2026 10:00:05 +0000
+Received: from mailnull by sgp1.siteground.asia with local (Exim 4.98)
+	id 1tMabc-0001Xy-2Q
+	for bounces@avisa.gov.st; Mon, 14 Dec 2026 10:00:05 +0000
+X-Failed-Recipients: joana.silva@example.org
+Auto-Submitted: auto-replied
+From: Mail Delivery System <Mailer-Daemon@sgp1.siteground.asia>
+To: bounces@avisa.gov.st
+Content-Type: multipart/report; report-type=delivery-status; boundary=1734170405-eximdsn-1804289383
+MIME-Version: 1.0
+Subject: Mail delivery failed: returning message to sender
+Message-Id: <E1tMabc-0001Xy-2Q@sgp1.siteground.asia>
+Date: Mon, 14 Dec 2026 10:00:05 +0000
+
+--1734170405-eximdsn-1804289383
+Content-type: text/plain; charset=us-ascii
+
+This message was created automatically by mail delivery software.
+
+A message that you sent could not be delivered to one or more of its
+recipients. This is a permanent error. The following address(es) failed:
+
+  joana.silva@example.org
+    host mx.example.org [203.0.113.25]
+    SMTP error from remote mail server after RCPT TO:<joana.silva@example.org>:
+    550 5.1.1 <joana.silva@example.org>: Recipient address rejected: User unknown in virtual mailbox table
+
+--1734170405-eximdsn-1804289383
+Content-type: message/delivery-status
+
+Reporting-MTA: dns; sgp1.siteground.asia
+
+Action: failed
+Final-Recipient: rfc822;joana.silva@example.org
+Status: 5.1.1
+Remote-MTA: dns; mx.example.org
+Diagnostic-Code: smtp; 550 5.1.1 <joana.silva@example.org>: Recipient address
+  rejected: User unknown in virtual mailbox table
+
+--1734170405-eximdsn-1804289383
+Content-type: message/rfc822
+
+Return-path: <bounces@avisa.gov.st>
+From: GovPay <noreply@avisa.gov.st>
+To: joana.silva@example.org
+Subject: Recibo de pagamento
+Message-ID: <0193a7c0-0000-7000-8000-000000000001@avisa.gov.st>
+Auto-Submitted: auto-generated
+X-Auto-Response-Suppress: All
+X-Avisa-Notification: 0193a7c0-0000-7000-8000-0000000000aa
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+O seu recibo.
+
+--1734170405-eximdsn-1804289383--

@@ -70,3 +70,22 @@ describe('parseSmtpConfig', () => {
     expect(credentialsFrom({ 'smtp-x_USER': 'u', 'smtp-x_PASSWORD': 'p' }, 'smtp-x')).toBeNull();
   });
 });
+
+describe('SMTP_RETURN_PATH (T3.3)', () => {
+  it('defaults to the bounces mailbox', () => {
+    expect(parseSmtpConfig(valid, 'production')?.returnPath).toBe('bounces@avisa.gov.st');
+  });
+
+  it('takes another address, in lower case, or sender for the From address', () => {
+    expect(
+      parseSmtpConfig({ ...valid, SMTP_RETURN_PATH: 'Devolucoes@Avisa.gov.st' }, 'production')
+        ?.returnPath,
+    ).toBe('devolucoes@avisa.gov.st');
+    expect(
+      parseSmtpConfig({ ...valid, SMTP_RETURN_PATH: 'sender' }, 'production')?.returnPath,
+    ).toBeNull();
+    expect(problems({ ...valid, SMTP_RETURN_PATH: 'not an address' })).toEqual([
+      "SMTP_RETURN_PATH: must be an e-mail address, or sender to use each e-mail's From address",
+    ]);
+  });
+});

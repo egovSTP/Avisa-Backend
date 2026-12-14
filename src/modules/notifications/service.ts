@@ -13,6 +13,9 @@
  *      with its first event, and one queue job per delivery. Any failure rolls all of it
  *      back, the jobs included. A concurrent request with the same key that commits
  *      first wins; this one then answers as a repeat.
+ *      An e-mail address on the suppression list (T3.3) is not sent to: its delivery is
+ *      failed in the same transaction (queued -> failed, EMAIL_SUPPRESSED, with its
+ *      webhook) and not enqueued. The other channels go ahead; the answer is still 202.
  *
  * The system is always the authenticated one (principal), never one from the request.
  */
@@ -29,7 +32,9 @@ import {
 import type { Logger } from '../../logging/logger.js';
 import type { DeliveryQueue } from '../../queue/delivery-queue.js';
 import type { DeliveryMetrics } from '../deliveries/metrics.js';
+import type { DeliveryStateMachine, TransitionResult } from '../deliveries/state-machine.js';
 import type { SenderLookup } from '../senders/repository.js';
+import { EMAIL_SUPPRESSED, type SuppressionLookup } from '../suppressions/repository.js';
 import type { TemplateLookup } from '../templates/repository.js';
 import {
   templateChannels,
@@ -52,6 +57,10 @@ export interface NotificationServiceDeps {
   templates: TemplateLookup;
   templateService: TemplateService;
   queue: DeliveryQueue;
+  /** The e-mail suppression list (T3.3). */
+  suppressions: SuppressionLookup;
+  /** Fails a suppressed address's delivery at once, with its event and webhook. */
+  stateMachine: DeliveryStateMachine;
   logger: Logger;
   /** Days the content is kept before the retention purge (T4.3). */
   contentRetentionDays: number;
@@ -339,6 +348,11 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       const accepted = await plan(principal, request);
       const channels = [...new Set(request.channels)];
       const { recipient } = request;
+      const suppressed =
+        channels.includes('email') &&
+        recipient.email !== undefined &&
+        (await deps.suppressions.isSuppressed(recipient.email));
+      const failedAtOnce: TransitionResult[] = [];
 
       const stored = await withTransaction(deps.pool, async (client) => {
         const notificationId = await notifications.insertNotification(client, {
@@ -369,13 +383,31 @@ export function notificationService(deps: NotificationServiceDeps): Notification
             smsParts: channel === 'sms' ? accepted.smsParts : null,
           })),
         );
+        for (const delivery of deliveries) {
+          if (!suppressed || delivery.channel !== 'email') continue;
+          const result = await deps.stateMachine.transitionIn(client, {
+            deliveryId: delivery.id,
+            to: 'failed',
+            errorCode: EMAIL_SUPPRESSED,
+          });
+          if (result.kind !== 'applied') {
+            throw new Error(
+              `could not fail the suppressed delivery ${delivery.id}: ${result.kind}`,
+            );
+          }
+          failedAtOnce.push(result);
+          delivery.status = 'failed';
+        }
+        // Called even with no job: it refuses (503) while the queue is down, as for any request.
         await queue.enqueue(
           client,
-          deliveries.map((delivery) => ({
-            deliveryId: delivery.id,
-            notificationId,
-            channel: delivery.channel,
-          })),
+          deliveries
+            .filter((delivery) => delivery.status === 'queued')
+            .map((delivery) => ({
+              deliveryId: delivery.id,
+              notificationId,
+              channel: delivery.channel,
+            })),
         );
         return { notificationId, deliveries };
       });
@@ -387,11 +419,13 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       }
 
       for (const delivery of stored.deliveries) deps.metrics?.increment(delivery.channel, 'queued');
+      deps.stateMachine.publish(failedAtOnce);
       logger.info('notification accepted', {
         notificationId: stored.notificationId,
         system: principal.systemName,
         channels,
         template: request.template?.key ?? null,
+        ...(suppressed ? { suppressed: ['email'] } : {}),
       });
       return {
         notification: {

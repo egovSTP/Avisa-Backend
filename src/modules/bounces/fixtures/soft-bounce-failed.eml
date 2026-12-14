@@ -1,0 +1,32 @@
+Return-path: <>
+From: Mail Delivery System <Mailer-Daemon@sgp1.siteground.asia>
+To: bounces@avisa.gov.st
+Subject: Mail delivery failed: returning message to sender
+Message-Id: <E1tMqqq-0004Ef-5T@sgp1.siteground.asia>
+Date: Thu, 17 Dec 2026 10:00:05 +0000
+MIME-Version: 1.0
+Content-Type: multipart/report; report-type=delivery-status; boundary="=_b2"
+
+--=_b2
+Content-type: text/plain; charset=us-ascii
+
+Retry timeout exceeded.
+
+--=_b2
+Content-type: message/delivery-status
+
+Reporting-MTA: dns; sgp1.siteground.asia
+
+Action: failed
+Final-Recipient: rfc822;pedro@example.org
+Status: 4.2.2
+Remote-MTA: dns; mx.example.org
+Diagnostic-Code: smtp; 452 4.2.2 Mailbox full: pedro@example.org
+
+--=_b2
+Content-type: text/rfc822-headers
+
+Message-ID: <0193a7c0-0000-7000-8000-000000000002@avisa.gov.st>
+X-Avisa-Notification: 0193a7c0-0000-7000-8000-0000000000bb
+
+--=_b2--

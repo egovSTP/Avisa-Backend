@@ -1,7 +1,17 @@
 import type { DeliveryToSend } from '../handler.js';
+import { FOOTER_NO_REPLY, FOOTER_SENT_BY } from './layout.js';
 import { buildEmail, htmlToText, messageIdFor, textToHtml } from './message.js';
 
-const OPTIONS = { defaultFrom: 'noreply@avisa.gov.st', messageIdDomain: 'avisa.gov.st' };
+const OPTIONS = {
+  defaultFrom: 'noreply@avisa.gov.st',
+  messageIdDomain: 'avisa.gov.st',
+  returnPath: 'bounces@avisa.gov.st',
+};
+
+/** The text part as the layout frames it. */
+function framed(system: string, body: string, reply = FOOTER_NO_REPLY): string {
+  return `${system}\n\n${body}\n\n-- \n${FOOTER_SENT_BY}\n${reply}\n`;
+}
 
 function delivery(overrides: Partial<DeliveryToSend> = {}): DeliveryToSend {
   return {
@@ -11,6 +21,7 @@ function delivery(overrides: Partial<DeliveryToSend> = {}): DeliveryToSend {
     systemId: 's',
     systemDisplayName: 'GovPay',
     systemEmailReplyTo: null,
+    systemEmailLogoUrl: null,
     attempts: 0,
     providerReference: null,
     providerSerial: '1',
@@ -66,9 +77,31 @@ describe('buildEmail', () => {
     });
   });
 
-  it('makes the text part from the HTML', () => {
+  it('makes the text part from the HTML, in the layout', () => {
     const email = buildEmail(delivery(), OPTIONS);
-    expect(email?.text).toBe('Recebemos 1 500,00 STN.\n\nVer recibo [https://govpay.gov.st/r/1]');
+    expect(email?.text).toBe(
+      framed('GovPay', 'Recebemos 1 500,00 STN.\n\nVer recibo [https://govpay.gov.st/r/1]'),
+    );
+  });
+
+  it('puts the HTML in the layout, with the system and the footer', () => {
+    const email = buildEmail(delivery(), OPTIONS);
+    expect(email?.html).toMatch(/^<!DOCTYPE html>/);
+    expect(email?.html).toContain('<html lang="pt"');
+    expect(email?.html).toContain('<title>Pagamento recebido</title>');
+    expect(email?.html).toContain('>GovPay</td>');
+    expect(email?.html).toContain('<p>Recebemos <b>1 500,00 STN</b>.</p>');
+    expect(email?.html).toContain(
+      'Enviado pelo Avisa, o serviço de notificações do Governo de São Tomé e Príncipe.',
+    );
+    expect(email?.html).toContain('Não responda a este email.');
+  });
+
+  it('sends bounces to the Return-Path, or to the sender when there is none', () => {
+    expect(buildEmail(delivery(), OPTIONS)?.envelopeFrom).toBe('bounces@avisa.gov.st');
+    expect(buildEmail(delivery(), { ...OPTIONS, returnPath: null })?.envelopeFrom).toBe(
+      'noreply@avisa.gov.st',
+    );
   });
 
   it('makes the HTML part from the text, escaped', () => {
@@ -82,9 +115,13 @@ describe('buildEmail', () => {
       }),
       OPTIONS,
     );
-    expect(email?.text).toBe('Olá <Joana>,\nRecebemos o pagamento.\n\nObrigado & até breve.');
-    expect(email?.html).toContain('<p>Olá &lt;Joana&gt;,<br>\nRecebemos o pagamento.</p>');
-    expect(email?.html).toContain('<p>Obrigado &amp; até breve.</p>');
+    expect(email?.text).toBe(
+      framed('GovPay', 'Olá <Joana>,\nRecebemos o pagamento.\n\nObrigado & até breve.'),
+    );
+    expect(email?.html).toContain(
+      '<p style="margin:0 0 16px">Olá &lt;Joana&gt;,<br>\nRecebemos o pagamento.</p>',
+    );
+    expect(email?.html).toContain('<p style="margin:0 0 16px">Obrigado &amp; até breve.</p>');
   });
 
   it('keeps both parts when both are given', () => {
@@ -92,7 +129,7 @@ describe('buildEmail', () => {
       delivery({ content: { ...delivery().content, emailText: 'Texto próprio.' } }),
       OPTIONS,
     );
-    expect(email?.text).toBe('Texto próprio.');
+    expect(email?.text).toBe(framed('GovPay', 'Texto próprio.'));
     expect(email?.html).toContain('<b>1 500,00 STN</b>');
   });
 
@@ -123,9 +160,9 @@ describe('helpers', () => {
     expect(messageIdFor('abc', 'avisa.gov.st')).toBe('<abc@avisa.gov.st>');
   });
 
-  it('turns text into a small HTML document and HTML back into text', () => {
-    const html = textToHtml('Um\n\nDois', 'Título');
-    expect(html).toContain('<title>Título</title>');
+  it('turns text into HTML paragraphs and HTML back into text', () => {
+    const html = textToHtml('Um\n\nDois');
+    expect(html).toBe('<p style="margin:0 0 16px">Um</p>\n<p style="margin:0 0 16px">Dois</p>');
     expect(htmlToText(html)).toBe('Um\n\nDois');
   });
 });

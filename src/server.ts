@@ -15,15 +15,21 @@ import { createFeatures } from './features.js';
 import { pgApiKeyRepository } from './modules/api-keys/repository.js';
 import { pgSessionRepository } from './modules/auth/repository.js';
 import { authService, type AuthService } from './modules/auth/service.js';
+import { deliveryEventBus } from './modules/deliveries/events.js';
 import { deliveryMetrics } from './modules/deliveries/metrics.js';
+import { deliveryStateMachine } from './modules/deliveries/state-machine.js';
 import { pgNotificationRepository } from './modules/notifications/repository.js';
 import { notificationService } from './modules/notifications/service.js';
 import { pgSenderLookup } from './modules/senders/repository.js';
+import { pgSuppressionLookup } from './modules/suppressions/repository.js';
 import { pgTemplateLookup } from './modules/templates/repository.js';
 import { templateService } from './modules/templates/service.js';
+import { webhookRecorder } from './modules/webhooks/recorder.js';
+import { pgWebhookRepository } from './modules/webhooks/repository.js';
 import { createLogger, type Logger } from './logging/logger.js';
 import { createQueueRuntime, queueCheck } from './queue/boss.js';
 import { pgBossDeliveryQueue } from './queue/delivery-queue.js';
+import { pgBossWebhookQueue } from './queue/webhook-queue.js';
 
 /** Below the usual 30 s grace period of container platforms. */
 const SHUTDOWN_TIMEOUT_MS = 25_000;
@@ -89,6 +95,18 @@ const authenticators = createAuthenticators({
   logger,
 });
 
+// Exposed by T4.4 (/metrics).
+const metrics = deliveryMetrics();
+// The API changes a delivery's status only to fail an e-mail to a suppressed address at
+// once (T3.3); its webhook is recorded in the same transaction, as in the worker.
+const stateMachine = deliveryStateMachine({
+  pool,
+  events: deliveryEventBus(logger),
+  metrics,
+  logger,
+  inTransaction: [webhookRecorder(pgWebhookRepository(), pgBossWebhookQueue(queue))],
+});
+
 const features = createFeatures({
   notifications: notificationService({
     pool,
@@ -97,11 +115,12 @@ const features = createFeatures({
     templates: pgTemplateLookup(pool),
     templateService: templateService(),
     queue: pgBossDeliveryQueue(queue),
+    suppressions: pgSuppressionLookup(pool),
+    stateMachine,
     logger,
     contentRetentionDays: env.CONTENT_RETENTION_DAYS,
     smsMaxParts: env.SMS_MAX_PARTS,
-    // Exposed by T4.4 (/metrics).
-    metrics: deliveryMetrics(),
+    metrics,
   }),
 });
 
