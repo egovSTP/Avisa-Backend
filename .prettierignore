@@ -3,3 +3,4 @@ coverage/
 docs/proposal/
 package-lock.json
 src/db/generated/
+.superpowers/
