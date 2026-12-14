@@ -1,30 +1,34 @@
 /**
  * The Unitel A2P simulator as an Express app. Local development and tests only.
  *
- * Provider endpoints (shapes in contract.ts):
- *   POST /send                 submit an SMS
- *   GET  /status/:messageId    delivery status of a message
+ * Provider endpoint (shapes in contract.ts):
+ *   POST /smsa2pEmpresarial/send_sms   submit an SMS
  *
  * Admin endpoints (the simulator's own, not part of the contract):
  *   GET   /admin/behaviour     current behaviour
  *   PATCH /admin/behaviour     change any behaviour field (see behaviour.ts)
- *   GET   /admin/messages      messages accepted so far (masked recipients, no text)
+ *   GET   /admin/messages      messages accepted so far, in order (masked recipients, no text)
  *   POST  /admin/reset         restore the start-up behaviour and forget all messages
  *   GET   /health
  *
- * The message text is never stored or logged, and recipients are masked (99***45).
+ * Every accepted request is kept as its own message, even with a SerialNo already seen,
+ * so tests can count how many times Avisa really sent one. (Whether Unitel de-duplicates
+ * on SerialNo is an open question: review.md, question 3.)
+ *
+ * The message text, the password and the token are never stored or logged, and
+ * recipients are masked (99***45).
  */
-import { randomUUID } from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { behaviourPatchSchema, behaviourSchema, type Behaviour } from './behaviour.js';
 import {
+  RESPONSE_CODES,
+  RESPONSE_DESCRIPTIONS,
   SEND_PATH,
-  STATUS_PATH,
   sendRequestSchema,
   type ErrorResponse,
+  type SendRequest,
   type SendResponse,
-  type StatusResponse,
 } from './contract.js';
 
 export interface SimOptions {
@@ -36,14 +40,15 @@ export interface SimOptions {
   log?: (line: Record<string, unknown>) => void;
 }
 
-interface StoredMessage {
-  messageId: string;
-  from: string;
-  toMasked: string;
-  acceptedAt: number;
-  /** Fixed when the message is accepted, so later behaviour changes do not affect it. */
-  outcome: Behaviour['outcome'];
-  deliveryDelayMs: number;
+/** What /admin/messages shows of an accepted message. */
+export interface StoredMessage {
+  serialNo: string;
+  clientId: string;
+  /** Masked: 23***45. */
+  msisdn: string;
+  /** Characters in the text (never the text itself). */
+  length: number;
+  acceptedAt: string;
 }
 
 /** Keeps the first two and last two digits: +239 991 2345 -> 23***45. */
@@ -62,6 +67,19 @@ function zodMessage(error: z.ZodError): string {
     .join('; ');
 }
 
+function answer(request: SendRequest, responseCode: number): SendResponse {
+  const sms = request.OperationRequest.RequestBody.SMSA2P;
+  return [
+    {
+      ResponseHeader: {
+        ResponseCode: responseCode,
+        ResponseDesc: RESPONSE_DESCRIPTIONS[responseCode] ?? 'Simulated response code',
+      },
+      ResponseBody: { Msisdn: Number(sms.Msisdn), SerialNo: Number(sms.SerialNo) },
+    },
+  ];
+}
+
 export function createSimApp(options: SimOptions): express.Express {
   const now = options.now ?? Date.now;
   const log =
@@ -71,44 +89,42 @@ export function createSimApp(options: SimOptions): express.Express {
     });
 
   let behaviour: Behaviour = { ...options.behaviour };
-  const messages = new Map<string, StoredMessage>();
+  const messages: StoredMessage[] = [];
 
-  function accept(from: string, to: string): StoredMessage {
+  function accept(request: SendRequest): StoredMessage {
+    const sms = request.OperationRequest.RequestBody.SMSA2P;
     const message: StoredMessage = {
-      messageId: `sim-${randomUUID()}`,
-      from,
-      toMasked: maskPhone(to),
-      acceptedAt: now(),
-      outcome: behaviour.outcome,
-      deliveryDelayMs: behaviour.deliveryDelayMs,
+      serialNo: sms.SerialNo,
+      clientId: sms.ClientID,
+      msisdn: maskPhone(sms.Msisdn),
+      length: sms.Txt.length,
+      acceptedAt: new Date(now()).toISOString(),
     };
-    messages.set(message.messageId, message);
+    messages.push(message);
     log({
       event: 'sms.accepted',
-      messageId: message.messageId,
-      from,
-      to: message.toMasked,
-      outcome: message.outcome,
-      deliveryDelayMs: message.deliveryDelayMs,
+      serialNo: message.serialNo,
+      clientId: message.clientId,
+      msisdn: message.msisdn,
+      sends: messages.filter((m) => m.serialNo === message.serialNo).length,
     });
     return message;
   }
 
-  function statusOf(message: StoredMessage): StatusResponse {
-    const reportAt = message.acceptedAt + message.deliveryDelayMs;
-    if (message.outcome === 'none' || now() < reportAt) {
-      return {
-        messageId: message.messageId,
-        status: 'accepted',
-        updatedAt: new Date(message.acceptedAt).toISOString(),
-      };
+  /** ok mode: the documented refusals, from the configured accounts and IPs. */
+  function refusal(request: SendRequest): number | undefined {
+    const header = request.OperationRequest.RequestHeader;
+    const sms = request.OperationRequest.RequestBody.SMSA2P;
+    if (
+      behaviour.allowedIps !== null &&
+      !behaviour.allowedIps.includes(header.RemoteHost.RemoteIP)
+    ) {
+      return RESPONSE_CODES.ipRejected;
     }
-    return {
-      messageId: message.messageId,
-      status: message.outcome,
-      updatedAt: new Date(reportAt).toISOString(),
-      ...(message.outcome === 'failed' ? { reason: 'SIMULATED_FAILURE' } : {}),
-    };
+    if (behaviour.accounts !== null && behaviour.accounts[sms.ClientID] !== header.Token.TokenID) {
+      return RESPONSE_CODES.tokenMismatch;
+    }
+    return undefined;
   }
 
   const app = express();
@@ -125,44 +141,47 @@ export function createSimApp(options: SimOptions): express.Express {
       res.status(400).json(errorBody('INVALID_REQUEST', zodMessage(parsed.error)));
       return;
     }
-    const { from, to } = parsed.data;
+    const request = parsed.data;
+    const serialNo = request.OperationRequest.RequestBody.SMSA2P.SerialNo;
 
-    if (behaviour.sendMode === 'error') {
-      log({ event: 'sms.rejected', reason: 'simulated error', status: behaviour.errorStatus });
-      res
-        .status(behaviour.errorStatus)
-        .json(errorBody('SIMULATED_ERROR', 'The simulator is set to answer with an error.'));
-      return;
+    switch (behaviour.sendMode) {
+      case 'error':
+        log({ event: 'sms.rejected', serialNo, status: behaviour.errorStatus });
+        res
+          .status(behaviour.errorStatus)
+          .json(errorBody('SIMULATED_ERROR', 'The simulator is set to answer with an error.'));
+        return;
+
+      case 'code':
+        log({ event: 'sms.refused', serialNo, responseCode: behaviour.responseCode });
+        res.json(answer(request, behaviour.responseCode));
+        return;
+
+      case 'timeout': {
+        if (behaviour.acceptOnTimeout) accept(request);
+        log({ event: 'sms.timeout', serialNo, accepted: behaviour.acceptOnTimeout });
+        // Never answer: hold the request, then drop the connection.
+        const timer = setTimeout(() => {
+          res.socket?.destroy();
+        }, behaviour.timeoutMs);
+        res.on('close', () => {
+          clearTimeout(timer);
+        });
+        return;
+      }
+
+      case 'ok': {
+        const code = refusal(request);
+        if (code !== undefined) {
+          log({ event: 'sms.refused', serialNo, responseCode: code });
+          res.json(answer(request, code));
+          return;
+        }
+        accept(request);
+        res.json(answer(request, RESPONSE_CODES.accepted));
+        return;
+      }
     }
-
-    if (behaviour.sendMode === 'timeout') {
-      const message = behaviour.acceptOnTimeout ? accept(from, to) : undefined;
-      log({
-        event: 'sms.timeout',
-        messageId: message?.messageId,
-        timeoutMs: behaviour.timeoutMs,
-      });
-      // Never answer: hold the request, then drop the connection.
-      const timer = setTimeout(() => {
-        res.socket?.destroy();
-      }, behaviour.timeoutMs);
-      res.on('close', () => {
-        clearTimeout(timer);
-      });
-      return;
-    }
-
-    const body: SendResponse = { messageId: accept(from, to).messageId };
-    res.json(body);
-  });
-
-  app.get(STATUS_PATH, (req: Request<{ messageId: string }>, res) => {
-    const message = messages.get(req.params.messageId);
-    if (message === undefined) {
-      res.status(404).json(errorBody('NOT_FOUND', 'No message with this messageId.'));
-      return;
-    }
-    res.json(statusOf(message));
   });
 
   app.get('/admin/behaviour', (_req, res) => {
@@ -176,24 +195,18 @@ export function createSimApp(options: SimOptions): express.Express {
       return;
     }
     behaviour = behaviourSchema.parse({ ...behaviour, ...patch.data });
-    log({ event: 'behaviour.changed', behaviour });
+    log({ event: 'behaviour.changed', sendMode: behaviour.sendMode });
     res.json(behaviour);
   });
 
   app.get('/admin/messages', (_req, res) => {
-    res.json(
-      [...messages.values()].map((message) => ({
-        ...statusOf(message),
-        from: message.from,
-        to: message.toMasked,
-      })),
-    );
+    res.json(messages);
   });
 
   app.post('/admin/reset', (_req, res) => {
     behaviour = { ...options.behaviour };
-    messages.clear();
-    log({ event: 'reset', behaviour });
+    messages.length = 0;
+    log({ event: 'reset' });
     res.json(behaviour);
   });
 
@@ -201,7 +214,7 @@ export function createSimApp(options: SimOptions): express.Express {
     res.status(404).json(errorBody('NOT_FOUND', 'Unknown path.'));
   });
 
-  // Malformed JSON and other errors: answer in the contract's error shape, not HTML.
+  // Malformed JSON and other errors: answer in the simulator's error shape, not HTML.
   // Express recognises an error handler by its four parameters, so _next must stay.
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {

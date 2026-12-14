@@ -23,7 +23,10 @@ interface LockedRow {
   status: DeliveryStatus;
   attempts: number;
   provider_reference: string | null;
+  provider_serial: string;
+  ambiguous_attempts: number;
   sms_sender_id: string | null;
+  sms_sender_name: string | null;
   email_sender_id: string | null;
   system_id: string;
   recipient_phone: string | null;
@@ -49,7 +52,13 @@ export interface DeliveryRepository {
   recordRetry(
     client: pg.PoolClient,
     deliveryId: string,
-    retry: { errorCode: string; providerRef: string | null; countAttempt: boolean },
+    retry: {
+      errorCode: string;
+      providerRef: string | null;
+      countAttempt: boolean;
+      /** The provider may have taken this attempt: counted in ambiguous_attempts. */
+      ambiguous?: boolean;
+    },
   ): Promise<void>;
 }
 
@@ -58,7 +67,8 @@ export function pgDeliveryRepository(): DeliveryRepository {
     async lockForSend(client, deliveryId) {
       const { rows } = await client.query<LockedRow>(
         `SELECT d.id, d.notification_id, d.channel, d.status, d.attempts, d.provider_reference,
-                d.sms_sender_id, d.email_sender_id, n.system_id,
+                d.provider_serial::text AS provider_serial, d.ambiguous_attempts,
+                d.sms_sender_id, s.name AS sms_sender_name, d.email_sender_id, n.system_id,
                 n.recipient_phone, n.recipient_email, n.recipient_user_id,
                 c.notification_id IS NOT NULL AS has_content,
                 c.sms_text, c.email_subject, c.email_text, c.email_html, c.inapp_title, c.inapp_body,
@@ -66,6 +76,7 @@ export function pgDeliveryRepository(): DeliveryRepository {
            FROM deliveries d
            JOIN notifications n ON n.id = d.notification_id
            LEFT JOIN notification_contents c ON c.notification_id = d.notification_id
+           LEFT JOIN sms_senders s ON s.id = d.sms_sender_id
           WHERE d.id = $1
             FOR UPDATE OF d NOWAIT`,
         [deliveryId],
@@ -80,12 +91,15 @@ export function pgDeliveryRepository(): DeliveryRepository {
         systemId: row.system_id,
         attempts: row.attempts,
         providerReference: row.provider_reference,
+        providerSerial: row.provider_serial,
+        ambiguousAttempts: row.ambiguous_attempts,
         recipient: {
           phone: row.recipient_phone,
           email: row.recipient_email,
           userId: row.recipient_user_id,
         },
         smsSenderId: row.sms_sender_id,
+        smsSenderName: row.sms_sender_name,
         emailSenderId: row.email_sender_id,
         hasContent: row.has_content,
         content: {
@@ -104,9 +118,16 @@ export function pgDeliveryRepository(): DeliveryRepository {
       await client.query(
         `UPDATE deliveries
             SET attempts = attempts + $2, last_error = $3,
-                provider_reference = COALESCE($4, provider_reference), updated_at = now()
+                provider_reference = COALESCE($4, provider_reference),
+                ambiguous_attempts = ambiguous_attempts + $5, updated_at = now()
           WHERE id = $1 AND status = 'queued'`,
-        [deliveryId, retry.countAttempt ? 1 : 0, retry.errorCode, retry.providerRef],
+        [
+          deliveryId,
+          retry.countAttempt ? 1 : 0,
+          retry.errorCode,
+          retry.providerRef,
+          retry.ambiguous === true ? 1 : 0,
+        ],
       );
     },
   };

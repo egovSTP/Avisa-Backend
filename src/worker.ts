@@ -6,16 +6,21 @@
  * also supervises pg-boss (supervise: true): it gives up on jobs whose worker died
  * (expiry) and retries or dead-letters them. Run at least one worker process.
  *
- * Handlers: fakes until T2.1 (SMS), T2.4 (e-mail) and T3.1 (in-app). The fakes send
- * nothing and report success, so they are refused in production: there, a channel
- * without a real handler is not worked, and its jobs wait in the queue.
+ * Handlers: SMS through Unitel when UNITEL_BASE_URL is set (src/config/unitel.ts); fakes
+ * for the rest until T2.4 (e-mail) and T3.1 (in-app), and for SMS when Unitel is not
+ * configured. The fakes send nothing and report success, so they are refused in
+ * production: there, a channel without a real handler is not worked, and its jobs wait in
+ * the queue.
  *
  * On SIGTERM (or SIGINT): pg-boss stops taking jobs and waits for those running, then the
  * database pool closes and the process exits 0.
  */
 import { fakeChannelHandlers } from './channels/fake.js';
 import type { ChannelHandlers } from './channels/handler.js';
-import { loadEnvOrExit, type Env } from './config/env.js';
+import { createUnitelClient, type UnitelClient } from './channels/sms/unitel-client.js';
+import { unitelSmsHandler } from './channels/sms/unitel-handler.js';
+import { EnvValidationError, loadEnvOrExit, type Env } from './config/env.js';
+import { parseUnitelConfig, type UnitelConfig } from './config/unitel.js';
 import { createPool } from './db/pool.js';
 import { createLogger, type Logger } from './logging/logger.js';
 import { deliveryEventBus } from './modules/deliveries/events.js';
@@ -53,11 +58,52 @@ function workerConfig(e: Env, channels: readonly DeliveryChannel[]): DeliveryWor
   };
 }
 
-const handlers: ChannelHandlers = env.NODE_ENV === 'production' ? {} : fakeChannelHandlers();
-if (env.NODE_ENV === 'production') {
-  logger.warn('no real channel handlers yet: delivery jobs wait in their queues');
-} else {
-  logger.warn('fake channel handlers: nothing is really sent', { nodeEnv: env.NODE_ENV });
+function loadUnitelConfigOrExit(): UnitelConfig | null {
+  try {
+    return parseUnitelConfig(process.env);
+  } catch (error) {
+    if (error instanceof EnvValidationError) {
+      process.stderr.write(`${error.message}\n`);
+      process.exit(1);
+    }
+    throw error;
+  }
+}
+
+const production = env.NODE_ENV === 'production';
+const handlers: ChannelHandlers = production ? {} : fakeChannelHandlers();
+let unitelClient: UnitelClient | undefined;
+const unitel = loadUnitelConfigOrExit();
+if (unitel !== null) {
+  unitelClient = createUnitelClient(unitel);
+  handlers.sms = unitelSmsHandler({ config: unitel, client: unitelClient, logger });
+  logger.info('SMS through Unitel', {
+    host: new URL(unitel.baseUrl).host,
+    senders: [...unitel.accounts.keys()],
+  });
+  if (production && new URL(unitel.baseUrl).protocol !== 'https:') {
+    logger.warn('Unitel is called over plain HTTP: credentials cross the network unencrypted', {
+      host: new URL(unitel.baseUrl).host,
+    });
+  }
+} else if (production) {
+  logger.error('UNITEL_BASE_URL is not set: SMS jobs wait in their queue');
+}
+const fakes = (Object.keys(handlers) as DeliveryChannel[]).filter(
+  (channel) => channel !== 'sms' || unitel === null,
+);
+if (production) {
+  logger.warn(
+    'only real channel handlers in production: other channels are not worked; their jobs wait',
+    {
+      worked: Object.keys(handlers),
+    },
+  );
+} else if (fakes.length > 0) {
+  logger.warn('fake channel handlers: nothing is really sent on these channels', {
+    channels: fakes,
+    nodeEnv: env.NODE_ENV,
+  });
 }
 const channels = Object.keys(handlers) as DeliveryChannel[];
 
@@ -128,6 +174,7 @@ async function shutdown(reason: string, code = 0): Promise<void> {
   deadline.unref();
   try {
     await queue.stop();
+    unitelClient?.close();
     await pool.end();
     clearTimeout(deadline);
     logger.info('stopped');
