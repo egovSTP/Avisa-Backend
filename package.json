@@ -19,6 +19,7 @@
     "openapi:export": "tsx scripts/export-openapi.ts",
     "api-keys": "tsx src/cli/api-keys.ts",
     "templates:seed": "tsx src/cli/seed-templates.ts",
+    "webhook-secrets": "tsx src/cli/webhook-secrets.ts",
     "pgboss:sql": "tsx scripts/pgboss-sql.ts",
     "start": "node dist/server.js",
     "start:worker": "node dist/worker.js",

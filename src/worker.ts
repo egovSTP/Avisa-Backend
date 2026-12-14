@@ -6,7 +6,12 @@
  * also supervises pg-boss (supervise: true): it gives up on jobs whose worker died
  * (expiry) and retries or dead-letters them. Run at least one worker process.
  *
- * Handlers: fakes until T2.1 (SMS), T2.4 (e-mail) and T3.1 (in-app). The fakes send
+ * It also sends the status webhooks (T1.6, ADR 0005): every applied status change
+ * records its webhook in the same transaction, and the webhook worker calls the systems,
+ * a notification's events in order. Without WEBHOOK_SECRETS_KEY no webhook is sent:
+ * they wait in their queue.
+ *
+ * Handlers: fakes until T2.1 (SMS), T3.1 (e-mail) and Phase 2 (in-app). The fakes send
  * nothing and report success, so they are refused in production: there, a channel
  * without a real handler is not worked, and its jobs wait in the queue.
  *
@@ -23,9 +28,16 @@ import { deliveryMetrics } from './modules/deliveries/metrics.js';
 import { deliveryProcessor } from './modules/deliveries/processor.js';
 import { pgDeliveryRepository } from './modules/deliveries/repository.js';
 import { deliveryStateMachine } from './modules/deliveries/state-machine.js';
+import { webhookProcessor } from './modules/webhooks/processor.js';
+import { webhookRecorder } from './modules/webhooks/recorder.js';
+import { pgWebhookRepository } from './modules/webhooks/repository.js';
+import { parseMasterKey } from './modules/webhooks/secrets.js';
+import { httpWebhookSender } from './modules/webhooks/sender.js';
 import { createQueueRuntime } from './queue/boss.js';
 import type { DeliveryChannel } from './queue/delivery-queue.js';
 import { startDeliveryWorkers, type DeliveryWorkerConfig } from './queue/delivery-workers.js';
+import { pgBossWebhookQueue } from './queue/webhook-queue.js';
+import { startWebhookWorkers } from './queue/webhook-workers.js';
 
 /** pg-boss waits this long for running jobs on shutdown; below the usual 30 s grace. */
 const SHUTDOWN_TIMEOUT_MS = 25_000;
@@ -63,7 +75,11 @@ const channels = Object.keys(handlers) as DeliveryChannel[];
 
 // Every job holds one connection for its run (the delivery's row lock), plus a few spare.
 const config = workerConfig(env, channels);
-const connections = Object.values(config.channels).reduce((sum, c) => sum + c.concurrency, 0) + 2;
+const webhooksEnabled = env.WEBHOOK_SECRETS_KEY !== undefined;
+const connections =
+  Object.values(config.channels).reduce((sum, c) => sum + c.concurrency, 0) +
+  (webhooksEnabled ? env.WEBHOOK_CONCURRENCY : 0) +
+  2;
 const pool = createPool({
   databaseUrl: env.DATABASE_URL,
   applicationName: 'avisa-worker',
@@ -84,22 +100,70 @@ const maxAttempts = {
   email: env.DELIVERY_EMAIL_MAX_ATTEMPTS,
   inapp: env.DELIVERY_INAPP_MAX_ATTEMPTS,
 };
+const webhookRepository = pgWebhookRepository();
+const webhookQueue = pgBossWebhookQueue(queue);
 const processor = deliveryProcessor({
   pool,
   repository: pgDeliveryRepository(),
-  stateMachine: deliveryStateMachine({ pool, events, metrics, logger }),
+  stateMachine: deliveryStateMachine({
+    pool,
+    events,
+    metrics,
+    logger,
+    // Recorded even while webhooks are disabled: they wait for WEBHOOK_SECRETS_KEY.
+    inTransaction: [webhookRecorder(webhookRepository, webhookQueue)],
+  }),
   handlers,
   metrics,
   logger,
   maxAttempts,
 });
 
+const webhooks =
+  env.WEBHOOK_SECRETS_KEY === undefined
+    ? undefined
+    : webhookProcessor({
+        pool,
+        repository: webhookRepository,
+        queue: webhookQueue,
+        sender: httpWebhookSender,
+        masterKey: parseMasterKey(env.WEBHOOK_SECRETS_KEY),
+        policy: {
+          requireHttps: env.NODE_ENV === 'production',
+          allowedHosts: env.WEBHOOK_ALLOWED_HOSTS ?? [],
+        },
+        logger,
+        maxAttempts: env.WEBHOOK_MAX_ATTEMPTS,
+        maxAgeHours: env.WEBHOOK_MAX_AGE_HOURS,
+        timeoutSeconds: env.WEBHOOK_TIMEOUT_SECONDS,
+      });
+if (webhooks === undefined) {
+  logger.warn('WEBHOOK_SECRETS_KEY is not set: status webhooks wait in their queue');
+}
+
 queue.start();
 queue
   .started()
-  .then((boss) => startDeliveryWorkers(boss, processor, config, logger))
+  .then(async (boss) => {
+    const started = await startDeliveryWorkers(boss, processor, config, logger);
+    if (webhooks !== undefined) {
+      await startWebhookWorkers(
+        boss,
+        webhooks,
+        {
+          concurrency: env.WEBHOOK_CONCURRENCY,
+          maxAttempts: env.WEBHOOK_MAX_ATTEMPTS,
+          retryDelaySeconds: env.WEBHOOK_RETRY_DELAY_SECONDS,
+          retryDelayMaxSeconds: env.WEBHOOK_RETRY_DELAY_MAX_SECONDS,
+          timeoutSeconds: env.WEBHOOK_TIMEOUT_SECONDS,
+        },
+        logger,
+      );
+    }
+    return started;
+  })
   .then((started) => {
-    logger.info('workers ready', { channels: started });
+    logger.info('workers ready', { channels: started, webhooks: webhooks !== undefined });
   })
   .catch((error: unknown) => {
     logger.error('could not start the delivery workers', { error });

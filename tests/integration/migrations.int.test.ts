@@ -22,10 +22,12 @@ const TABLES = [
   'sms_senders',
   'system_api_keys',
   'system_sms_senders',
+  'system_webhook_secrets',
   'systems',
   'template_versions',
   'templates',
   'usage_daily',
+  'webhook_attempts',
   'webhook_dispatches',
 ] as const;
 
@@ -48,6 +50,8 @@ const APP_PRIVILEGES: Record<(typeof TABLES)[number] | '_prisma_migrations', Pri
   deliveries: ['SELECT', 'INSERT', 'UPDATE'],
   delivery_events: ['SELECT', 'INSERT'],
   webhook_dispatches: ['SELECT', 'INSERT', 'UPDATE'],
+  webhook_attempts: ['SELECT', 'INSERT'],
+  system_webhook_secrets: ['SELECT', 'INSERT', 'UPDATE'],
   usage_daily: ['SELECT', 'INSERT', 'UPDATE'],
 };
 
@@ -278,7 +282,7 @@ describe('pg-boss schema', () => {
     expect(rows.map((row) => Number(row.version))).toEqual([needed]);
   });
 
-  it('has one delivery queue per channel, and their dead letter queue', async () => {
+  it('has one delivery queue per channel, the webhook queue, and their dead letter queues', async () => {
     const { rows } = await app.query<{ name: string }>(
       'SELECT name FROM pgboss.queue ORDER BY name',
     );
@@ -288,6 +292,8 @@ describe('pg-boss schema', () => {
       'deliver-email',
       'deliver-inapp',
       'deliver-sms',
+      'webhook',
+      'webhook-dead',
     ]);
   });
 
