@@ -12,11 +12,13 @@ const milliseconds = z.number().int().min(0).max(600_000);
 export const behaviourSchema = z.strictObject({
   /**
    * ok: check the account and IP (below), then accept.
+   * later: like ok, but answer 70001 (queued for later delivery), as Unitel does for a
+   *   phone that cannot take the SMS at the time.
    * code: answer HTTP 200 with responseCode (a refusal, or any undocumented code).
    * error: answer with errorStatus.
    * timeout: never answer.
    */
-  sendMode: z.enum(['ok', 'code', 'error', 'timeout']),
+  sendMode: z.enum(['ok', 'later', 'code', 'error', 'timeout']),
   /** ResponseCode returned in code mode. */
   responseCode: z.number().int(),
   /** HTTP status returned in error mode. */

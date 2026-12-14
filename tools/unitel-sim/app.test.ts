@@ -168,6 +168,16 @@ describe('Unitel simulator: sending', () => {
 });
 
 describe('Unitel simulator: failure switches', () => {
+  it('accepts and answers 70001 (queued for later delivery) in later mode', async () => {
+    await start({ sendMode: 'later' });
+
+    expect((await send()).ResponseHeader).toEqual({
+      ResponseCode: 70001,
+      ResponseDesc: 'Queued for later delivery',
+    });
+    expect(await messages()).toHaveLength(1);
+  });
+
   it('answers any ResponseCode in code mode and stores nothing', async () => {
     await start({ sendMode: 'code', responseCode: -999 });
 

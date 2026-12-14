@@ -36,6 +36,7 @@ import { parseSmtpConfig, type SmtpConfig } from './config/smtp.js';
 import { parseUnitelConfig, type UnitelConfig } from './config/unitel.js';
 import { createPool, databaseCheck } from './db/pool.js';
 import { createLogger, type Logger } from './logging/logger.js';
+import { deliveryConfirmation } from './modules/deliveries/confirmation.js';
 import { deliveryEventBus } from './modules/deliveries/events.js';
 import { deliveryMetrics } from './modules/deliveries/metrics.js';
 import { deliveryProcessor } from './modules/deliveries/processor.js';
@@ -56,6 +57,8 @@ import { startWebhookWorkers } from './queue/webhook-workers.js';
 
 /** pg-boss waits this long for running jobs on shutdown; below the usual 30 s grace. */
 const SHUTDOWN_TIMEOUT_MS = 25_000;
+/** How often the worker records the unconfirmed deliveries now due (T2.3). */
+const CONFIRMATION_SWEEP_INTERVAL_MS = 5 * 60_000;
 
 const env = loadEnvOrExit();
 const logger = createLogger({ level: env.LOG_LEVEL, service: 'avisa-worker' });
@@ -180,22 +183,35 @@ const maxAttempts = {
 };
 const webhookRepository = pgWebhookRepository();
 const webhookQueue = pgBossWebhookQueue(queue);
+const stateMachine = deliveryStateMachine({
+  pool,
+  events,
+  metrics,
+  logger,
+  // Recorded even while webhooks are disabled: they wait for WEBHOOK_SECRETS_KEY.
+  inTransaction: [webhookRecorder(webhookRepository, webhookQueue)],
+});
 const processor = deliveryProcessor({
   pool,
   repository: pgDeliveryRepository(),
-  stateMachine: deliveryStateMachine({
-    pool,
-    events,
-    metrics,
-    logger,
-    // Recorded even while webhooks are disabled: they wait for WEBHOOK_SECRETS_KEY.
-    inTransaction: [webhookRecorder(webhookRepository, webhookQueue)],
-  }),
+  stateMachine,
   handlers,
   metrics,
   logger,
   maxAttempts,
+  // Only SMS waits for proof: SMTP gives none, in-app is delivered at once.
+  confirmationWindowMs: { sms: env.DELIVERY_CONFIRMATION_WINDOW_HOURS * 3_600_000 },
 });
+const confirmation = deliveryConfirmation({ pool, stateMachine, logger });
+
+/** Unconfirmed deliveries: safe with several workers (SKIP LOCKED); a failure waits for the next. */
+function sweepUnconfirmed(): void {
+  confirmation.sweepUnconfirmed().catch((error: unknown) => {
+    logger.error('confirmation sweep failed', { error });
+  });
+}
+const confirmationSweep = setInterval(sweepUnconfirmed, CONFIRMATION_SWEEP_INTERVAL_MS);
+confirmationSweep.unref();
 
 readiness.push(databaseCheck(pool), queueCheck(queue));
 if (smtpReadiness !== undefined) {
@@ -299,6 +315,7 @@ async function shutdown(reason: string, code = 0): Promise<void> {
     void exit(logger, 1);
   }, SHUTDOWN_TIMEOUT_MS + 2_000);
   deadline.unref();
+  clearInterval(confirmationSweep);
   try {
     await queue.stop();
     health.close();

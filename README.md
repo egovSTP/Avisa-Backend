@@ -132,6 +132,11 @@ Change its behaviour while it runs, without a restart:
 curl -X PATCH http://localhost:4010/admin/behaviour -H 'content-type: application/json' \
   -d '{"sendMode":"code","responseCode":-100}'
 
+# Accept, but answer 70001 "Queued for later delivery", as Unitel does for a phone that
+# cannot take the SMS at the time (Avisa: sent, waiting for confirmation)
+curl -X PATCH http://localhost:4010/admin/behaviour -H 'content-type: application/json' \
+  -d '{"sendMode":"later"}'
+
 # Check the accounts and the caller's IP, like Unitel: a wrong token gets -2, another IP -100
 curl -X PATCH http://localhost:4010/admin/behaviour -H 'content-type: application/json' \
   -d '{"sendMode":"ok","accounts":{"c1":"t"},"allowedIps":["10.0.0.5"]}'

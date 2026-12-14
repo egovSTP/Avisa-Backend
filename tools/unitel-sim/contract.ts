@@ -19,17 +19,20 @@ export const BASE_PATH = '/smsa2pEmpresarial';
 /** POST: submit one SMS. Body: SendRequest. Answer: SendResponse (HTTP 200), or an HTTP error. */
 export const SEND_PATH = `${BASE_PATH}/send_sms`;
 
-/** Documented ResponseCode values. */
+/** Documented ResponseCode values, and 70001, seen from the real service. */
 export const RESPONSE_CODES = {
   accepted: 1,
   tokenMismatch: -2,
   ipRejected: -100,
+  /** Not documented: answered for a phone that could not take the SMS at the time. */
+  queuedForLater: 70001,
 } as const;
 
 export const RESPONSE_DESCRIPTIONS: Readonly<Record<number, string>> = {
   [RESPONSE_CODES.accepted]: 'Operation successfull',
   [RESPONSE_CODES.tokenMismatch]: 'Provided token does not match existing clientID.',
   [RESPONSE_CODES.ipRejected]: 'Issuying IP rejected.',
+  [RESPONSE_CODES.queuedForLater]: 'Queued for later delivery',
 };
 
 /**

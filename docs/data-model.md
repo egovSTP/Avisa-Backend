@@ -147,7 +147,7 @@ erDiagram
         bigint provider_serial "unique"
         int attempts
         smallint ambiguous_attempts
-        timestamptz next_attempt_at
+        timestamptz next_attempt_at "end of the confirmation window"
         text last_error
         smallint sms_parts
         timestamptz sent_at
@@ -162,6 +162,7 @@ erDiagram
         text provider_status
         text detail
         boolean applied
+        delivery_event_kind kind "status_change | unconfirmed"
         timestamptz occurred_at
     }
     webhook_dispatches {
@@ -199,28 +200,28 @@ erDiagram
 
 ## Tables
 
-| Table                    | One line                                                                                                                                                                                               |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `institutions`           | Read-only cache of the Institutions API (id, name, acronym, status, `synced_at`), plus the institution's default e-mail sender.                                                                        |
-| `systems`                | A State system allowed to send: institution, status, webhook, default senders, e-mail Reply-To, daily limits, and its PDI application (reference).                                                     |
-| `system_api_keys`        | The keys a system sends on the exposed API (ADR 0004): the SHA-256 hash only, a public prefix, label, expiry, last use, revocation.                                                                    |
-| `sms_senders`            | A Sender ID registered at Unitel, and whether it is active.                                                                                                                                            |
-| `system_sms_senders`     | Which SMS senders each system may use (many-to-many). A system's default SMS sender must be one of them.                                                                                               |
-| `settings`               | One row of Avisa-wide settings changed by the admin API: the default e-mail sender (`noreply@avisa.gov.st` to start).                                                                                  |
-| `email_senders`          | A mailbox Avisa sends from, with the name of its SMTP credential. Used as an institution's default or a system's override.                                                                             |
-| `templates`              | A message template owned by one system, addressed by a key unique within that system.                                                                                                                  |
-| `template_versions`      | An immutable version of a template: declared variables and content per channel. Its channels are those with content.                                                                                   |
-| `notifications`          | One accepted request: system, idempotency key and request hash, the caller's reference, recipient, template version, callback.                                                                         |
-| `notification_contents`  | The personal content of a notification (variables, rendered text per channel), deleted whole by the retention purge.                                                                                   |
-| `deliveries`             | One channel of one notification: status, sender used, provider reference, the serial Avisa gives the provider (Unitel's SerialNo), attempts and ambiguous attempts, last error, SMS parts, timestamps. |
-| `delivery_events`        | Append-only history of every status change of a delivery, with the provider's raw status code; `applied = false` marks a late update that did not change the status. Never the message body.           |
-| `system_webhook_secrets` | The secrets that sign a system's webhooks (T1.6, ADR 0005): encrypted with AES-256-GCM, a public prefix, expiry. Two sign at once during a rotation.                                                   |
-| `webhook_dispatches`     | The webhook that reports one applied delivery event to its system, written with the event: status, attempts, last response code. Sent in order per notification.                                       |
-| `webhook_attempts`       | Append-only: one row per HTTP call of a webhook, with its response status or error code. Never the response body.                                                                                      |
-| `usage_daily`            | E-mails accepted per system and institution per day (UTC), for limits and billing.                                                                                                                     |
-| `sms_usage_daily`        | SMS (messages and parts) accepted by Unitel per day (UTC), system, institution and Sender ID (one Unitel account each), counted in the transaction that moves the delivery to `sent`.                  |
-| `user_sessions`          | A person's Avisa-Frontend session (ADR 0006): SHA-256 of the cookie, identity and roles read at login, Keycloak `sid`, the ID token (logout hint only). No access or refresh token.                    |
-| `seen_logout_tokens`     | The `jti` of each accepted back-channel logout token, until it expires, so a replay is refused (ADR 0006).                                                                                             |
+| Table                    | One line                                                                                                                                                                                                                                                                                                         |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `institutions`           | Read-only cache of the Institutions API (id, name, acronym, status, `synced_at`), plus the institution's default e-mail sender.                                                                                                                                                                                  |
+| `systems`                | A State system allowed to send: institution, status, webhook, default senders, e-mail Reply-To, daily limits, and its PDI application (reference).                                                                                                                                                               |
+| `system_api_keys`        | The keys a system sends on the exposed API (ADR 0004): the SHA-256 hash only, a public prefix, label, expiry, last use, revocation.                                                                                                                                                                              |
+| `sms_senders`            | A Sender ID registered at Unitel, and whether it is active.                                                                                                                                                                                                                                                      |
+| `system_sms_senders`     | Which SMS senders each system may use (many-to-many). A system's default SMS sender must be one of them.                                                                                                                                                                                                         |
+| `settings`               | One row of Avisa-wide settings changed by the admin API: the default e-mail sender (`noreply@avisa.gov.st` to start).                                                                                                                                                                                            |
+| `email_senders`          | A mailbox Avisa sends from, with the name of its SMTP credential. Used as an institution's default or a system's override.                                                                                                                                                                                       |
+| `templates`              | A message template owned by one system, addressed by a key unique within that system.                                                                                                                                                                                                                            |
+| `template_versions`      | An immutable version of a template: declared variables and content per channel. Its channels are those with content.                                                                                                                                                                                             |
+| `notifications`          | One accepted request: system, idempotency key and request hash, the caller's reference, recipient, template version, callback.                                                                                                                                                                                   |
+| `notification_contents`  | The personal content of a notification (variables, rendered text per channel), deleted whole by the retention purge.                                                                                                                                                                                             |
+| `deliveries`             | One channel of one notification: status, sender used, provider reference, the serial Avisa gives the provider (Unitel's SerialNo), attempts and ambiguous attempts, last error, SMS parts, timestamps.                                                                                                           |
+| `delivery_events`        | Append-only history of every status change of a delivery, with the provider's raw status code; `applied = false` marks a late update that did not change the status. `kind = unconfirmed` records that the confirmation window ended with no proof (T2.3): the status stays, no webhook. Never the message body. |
+| `system_webhook_secrets` | The secrets that sign a system's webhooks (T1.6, ADR 0005): encrypted with AES-256-GCM, a public prefix, expiry. Two sign at once during a rotation.                                                                                                                                                             |
+| `webhook_dispatches`     | The webhook that reports one applied delivery event to its system, written with the event: status, attempts, last response code. Sent in order per notification.                                                                                                                                                 |
+| `webhook_attempts`       | Append-only: one row per HTTP call of a webhook, with its response status or error code. Never the response body.                                                                                                                                                                                                |
+| `usage_daily`            | E-mails accepted per system and institution per day (UTC), for limits and billing.                                                                                                                                                                                                                               |
+| `sms_usage_daily`        | SMS (messages and parts) accepted by Unitel per day (UTC), system, institution and Sender ID (one Unitel account each), counted in the transaction that moves the delivery to `sent`.                                                                                                                            |
+| `user_sessions`          | A person's Avisa-Frontend session (ADR 0006): SHA-256 of the cookie, identity and roles read at login, Keycloak `sid`, the ID token (logout hint only). No access or refresh token.                                                                                                                              |
+| `seen_logout_tokens`     | The `jti` of each accepted back-channel logout token, until it expires, so a replay is refused (ADR 0006).                                                                                                                                                                                                       |
 
 ## Rules the database enforces
 

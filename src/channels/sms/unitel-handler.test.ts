@@ -21,6 +21,14 @@ describe('mapUnitelResult', () => {
   it.each<[string, UnitelCallResult, string, string | undefined, boolean, boolean]>([
     // name, result, outcome, errorCode, ambiguous, configFault
     ['HTTP 200, ResponseCode 1', answer(200, 1), 'sent', undefined, false, false],
+    [
+      'HTTP 200, ResponseCode 70001 (queued for later)',
+      answer(200, 70001),
+      'sent',
+      undefined,
+      false,
+      false,
+    ],
     ['ResponseCode -2', answer(200, -2), 'failed', 'UNITEL_-2', false, true],
     ['ResponseCode -100', answer(200, -100), 'failed', 'UNITEL_-100', false, true],
     ['ResponseCode -2 with HTTP 401', answer(401, -2), 'failed', 'UNITEL_-2', false, true],
