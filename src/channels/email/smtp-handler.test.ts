@@ -46,4 +46,44 @@ describe('mapSmtpError', () => {
   ] as const)('%j -> %s %s', (error, outcome, errorCode, configFault) => {
     expect(mapSmtpError(error)).toMatchObject({ outcome, errorCode, configFault });
   });
+
+  describe('the host refusing mail for its sending limit', () => {
+    it.each([452, 550])('a %i reply that names the limit is throttled', (responseCode) => {
+      expect(
+        mapSmtpError({
+          code: 'EENVELOPE',
+          responseCode,
+          command: 'RCPT TO',
+          response: `${String(responseCode)} 4.5.3 Too many recipients`,
+        }),
+      ).toEqual({
+        outcome: 'throttled',
+        errorCode: 'SMTP_RATE_LIMITED',
+        providerStatus: String(responseCode),
+        configFault: false,
+      });
+    });
+
+    it('a 550 that is about the recipient is still failed', () => {
+      expect(
+        mapSmtpError({
+          code: 'EENVELOPE',
+          responseCode: 550,
+          command: 'RCPT TO',
+          response: '550 no such user',
+        }),
+      ).toMatchObject({ outcome: 'failed', errorCode: 'SMTP_550' });
+    });
+
+    it('a login refusal that mentions the limit is still a login problem', () => {
+      expect(
+        mapSmtpError({
+          code: 'EAUTH',
+          responseCode: 535,
+          command: 'AUTH PLAIN',
+          response: '535 rate limit exceeded',
+        }),
+      ).toMatchObject({ outcome: 'retry', errorCode: 'SMTP_AUTH_535', configFault: true });
+    });
+  });
 });

@@ -13,7 +13,10 @@
  * No STARTTLS offered, or a certificate not trusted, is SMTP_TLS: retried, alerted, and
  * nothing sent in plain text.
  *
- * "sent" means the server accepted it. Bounces that come later (T3.2) turn it failed.
+ * A 4xx or 5xx whose text names the host's sending limit ("too many recipients", "rate
+ * limit") is 'throttled', whatever its class: the message is fine, the hour is full.
+ *
+ * "sent" means the server accepted it. Bounces that come later (a later task) turn it failed.
  * The Message-ID is the same on every attempt (message.ts), so a resend after a
  * connection dropped mid-message carries the same id.
  */
@@ -26,7 +29,11 @@ import type { SmtpTransports } from './transports.js';
 export const EMAIL_ERRORS = {
   nothingToSend: 'EMAIL_NO_CONTENT',
   noCredentials: 'SMTP_NO_CREDENTIALS',
+  rateLimited: 'SMTP_RATE_LIMITED',
 } as const;
+
+/** What a host says when it refuses mail for its hourly or per-message sending limit. */
+const RATE_LIMIT_TEXT = /too many (recipients|messages|emails)|rate limit|sending limit/i;
 
 export interface SmtpErrorLike {
   code?: string;
@@ -37,7 +44,7 @@ export interface SmtpErrorLike {
 }
 
 export interface MappedSmtpOutcome {
-  outcome: 'retry' | 'failed';
+  outcome: 'retry' | 'failed' | 'throttled';
   errorCode: string;
   /** The SMTP reply code, else Nodemailer's error code. */
   providerStatus: string;
@@ -78,6 +85,14 @@ export function mapSmtpError(error: SmtpErrorLike): MappedSmtpOutcome {
   }
   if (reply !== undefined && reply >= 400 && reply < 600) {
     const status = String(reply);
+    if (RATE_LIMIT_TEXT.test(error.response ?? '')) {
+      return {
+        outcome: 'throttled',
+        errorCode: EMAIL_ERRORS.rateLimited,
+        providerStatus: status,
+        configFault: false,
+      };
+    }
     if (reply < 500) {
       return {
         outcome: 'retry',
@@ -196,6 +211,6 @@ export function smtpEmailHandler(deps: SmtpHandlerDeps): ChannelHandler {
         };
       }
     },
-    // No poll(): SMTP has no status query. Bounces come back by mail (T3.2).
+    // No poll(): SMTP has no status query. Bounces come back by mail (a later task).
   };
 }
