@@ -99,11 +99,28 @@ const templateRefSchema = z
 
 const variablesSchema = z
   .record(z.string().min(1).max(64), z.union([z.string().max(10_000), z.number(), z.boolean()]))
-  .openapi({ example: { valor: '1 500,00 STN', referencia: 'GP-2026-0042' } });
+  .openapi({
+    description:
+      'Os valores das variáveis que o modelo declara, cada uma com o seu tipo: string (texto), ' +
+      'number (número), date (AAAA-MM-DD, ou data e hora ISO 8601 com fuso) ou money (valor ' +
+      'em dobras com até duas casas decimais, como número ou texto: 1500 ou "1500.50"). ' +
+      'São mostradas como em São Tomé e Príncipe: 14/12/2026, 1 500,00 STN. Uma variável em ' +
+      'falta, de tipo errado ou que o modelo não declara dá 400.',
+    example: { valor: 1500, referencia: 'GP-2026-0042', prazo: '2026-12-31' },
+  });
 
 const textSchema = z
   .strictObject({
-    sms: z.string().min(1).max(1_600).optional(),
+    sms: z
+      .string()
+      .min(1)
+      .max(1_600)
+      .optional()
+      .openapi({
+        description:
+          'Enviado no alfabeto GSM-7 sem acentos (ã → a, ç → c, « » → "): 160 caracteres numa ' +
+          'SMS, 153 por parte numa SMS longa.',
+      }),
     emailSubject: singleLine(255).optional(),
     emailHtml: z.string().min(1).max(200_000).optional(),
     emailText: z.string().min(1).max(200_000).optional(),

@@ -32,6 +32,7 @@ export interface DeliveryToSend {
     emailHtml: string | null;
     inappTitle: string | null;
     inappBody: string | null;
+    inappLink: string | null;
   };
 }
 

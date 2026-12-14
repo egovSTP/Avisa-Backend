@@ -9,6 +9,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { DeliveryChannel } from '../queue/delivery-queue.js';
+import { smsParts } from './sms/gsm7.js';
 import type {
   ChannelHandler,
   ChannelHandlers,
@@ -19,16 +20,11 @@ import type {
 
 export const FAKE_PROVIDER_STATUS = 'FAKE';
 
-/** 160 characters in one SMS, 153 per part when concatenated (GSM-7; T1.5 refines). */
-export function fakeSmsParts(text: string): number {
-  return text.length <= 160 ? 1 : Math.ceil(text.length / 153);
-}
-
 export function defaultFakeResult(delivery: DeliveryToSend): HandlerResult {
   const base = { providerRef: `fake-${randomUUID()}`, providerStatus: FAKE_PROVIDER_STATUS };
   switch (delivery.channel) {
     case 'sms':
-      return { outcome: 'sent', ...base, parts: fakeSmsParts(delivery.content.smsText ?? '') };
+      return { outcome: 'sent', ...base, parts: smsParts(delivery.content.smsText ?? '') };
     case 'email':
       return { outcome: 'sent', ...base };
     case 'inapp':

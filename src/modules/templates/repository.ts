@@ -12,7 +12,7 @@ export interface TemplateVersionRecord {
   /** Inactive templates are refused for new notifications. */
   active: boolean;
   version: number;
-  /** As declared, e.g. [{"name": "amount", "required": true}]; T1.5 gives it a type. */
+  /** As declared, e.g. [{"name": "valor", "type": "money"}]; see variables.ts. */
   variables: unknown;
   smsText: string | null;
   emailSubject: string | null;
@@ -20,6 +20,7 @@ export interface TemplateVersionRecord {
   emailHtml: string | null;
   inappTitle: string | null;
   inappBody: string | null;
+  inappLink: string | null;
 }
 
 export interface TemplateLookup {
@@ -44,6 +45,7 @@ interface VersionRow {
   email_html: string | null;
   inapp_title: string | null;
   inapp_body: string | null;
+  inapp_link: string | null;
 }
 
 export function pgTemplateLookup(db: Queryable): TemplateLookup {
@@ -51,7 +53,8 @@ export function pgTemplateLookup(db: Queryable): TemplateLookup {
     async findVersion(systemId, key, version) {
       const { rows } = await db.query<VersionRow>(
         `SELECT v.id, v.template_id, t.key, t.active, v.version, v.variables,
-                v.sms_text, v.email_subject, v.email_text, v.email_html, v.inapp_title, v.inapp_body
+                v.sms_text, v.email_subject, v.email_text, v.email_html, v.inapp_title, v.inapp_body,
+                v.inapp_link
            FROM templates t
            JOIN template_versions v ON v.template_id = t.id AND v.system_id = t.system_id
           WHERE t.system_id = $1 AND t.key = $2 AND ($3::int IS NULL OR v.version = $3)
@@ -74,6 +77,7 @@ export function pgTemplateLookup(db: Queryable): TemplateLookup {
         emailHtml: row.email_html,
         inappTitle: row.inapp_title,
         inappBody: row.inapp_body,
+        inappLink: row.inapp_link,
       };
     },
   };

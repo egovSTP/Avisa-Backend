@@ -15,6 +15,7 @@
  * The system is always the authenticated one (principal), never one from the request.
  */
 import type pg from 'pg';
+import { smsParts, toGsm7 } from '../../channels/sms/gsm7.js';
 import type { SystemPrincipal } from '../../auth/principal.js';
 import { withTransaction } from '../../db/transaction.js';
 import {
@@ -76,6 +77,8 @@ interface Plan {
   templateVersionId: string | null;
   smsSenderId: string | null;
   emailSenderId: string | null;
+  /** The SMS text's parts (GSM-7), when sms is requested. */
+  smsParts: number | null;
   content: Omit<NewContent, 'retentionDays'>;
 }
 
@@ -254,7 +257,11 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       // The schema guarantees text, and the content of each requested channel.
       const text = request.text ?? {};
       rendered = {};
-      if (channels.has('sms') && text.sms !== undefined) rendered.sms = { text: text.sms };
+      if (channels.has('sms') && text.sms !== undefined) {
+        // Ready text goes through GSM-7 too: what is stored is what will be sent.
+        const sms = toGsm7(text.sms);
+        rendered.sms = { text: sms, parts: smsParts(sms) };
+      }
       if (channels.has('email') && text.emailSubject !== undefined) {
         rendered.email = {
           subject: text.emailSubject,
@@ -263,7 +270,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
         };
       }
       if (channels.has('inapp') && text.inapp !== undefined) {
-        rendered.inapp = { title: null, body: text.inapp };
+        rendered.inapp = { title: null, body: text.inapp, link: null };
       }
     }
 
@@ -271,6 +278,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       templateVersionId,
       smsSenderId,
       emailSenderId,
+      smsParts: rendered.sms?.parts ?? null,
       content: {
         variables: request.template === undefined ? null : { ...(request.variables ?? {}) },
         smsText: rendered.sms?.text ?? null,
@@ -279,6 +287,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
         emailHtml: rendered.email?.html ?? null,
         inappTitle: rendered.inapp?.title ?? null,
         inappBody: rendered.inapp?.body ?? null,
+        inappLink: rendered.inapp?.link ?? null,
       },
     };
   }
@@ -321,6 +330,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
             channel,
             smsSenderId: channel === 'sms' ? accepted.smsSenderId : null,
             emailSenderId: channel === 'email' ? accepted.emailSenderId : null,
+            smsParts: channel === 'sms' ? accepted.smsParts : null,
           })),
         );
         await queue.enqueue(

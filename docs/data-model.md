@@ -95,6 +95,7 @@ erDiagram
         text email_html
         text inapp_title
         text inapp_body
+        text inapp_link
     }
     notifications {
         uuid id PK
@@ -118,6 +119,7 @@ erDiagram
         text email_html
         text inapp_title
         text inapp_body
+        text inapp_link
         timestamptz purge_after
     }
     deliveries {

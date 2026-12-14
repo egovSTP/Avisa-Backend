@@ -25,8 +25,9 @@ import {
   type NotificationServiceDeps,
 } from '../../src/modules/notifications/service.js';
 import { pgSenderLookup } from '../../src/modules/senders/repository.js';
+import { seedExampleTemplates } from '../../src/modules/templates/examples.js';
 import { pgTemplateLookup } from '../../src/modules/templates/repository.js';
-import { placeholderTemplateService } from '../../src/modules/templates/service.js';
+import { templateService } from '../../src/modules/templates/service.js';
 import { createQueueRuntime, type QueueRuntime } from '../../src/queue/boss.js';
 import { pgBossDeliveryQueue, type DeliveryQueue } from '../../src/queue/delivery-queue.js';
 import { testApiKeyConfig, testAutenticaConfig, TEST_ROLES } from '../support/auth.js';
@@ -64,7 +65,7 @@ function serviceDeps(overrides: Partial<NotificationServiceDeps> = {}): Notifica
     notifications: pgNotificationRepository(pool),
     senders: pgSenderLookup(pool),
     templates: pgTemplateLookup(pool),
-    templateService: placeholderTemplateService(),
+    templateService: templateService(),
     queue: pgBossDeliveryQueue(queue),
     logger: logs.logger,
     contentRetentionDays: 90,
@@ -160,8 +161,13 @@ beforeAll(async () => {
   const version = async (n: number, smsText: string) =>
     (
       await one<{ id: string }>(
-        `INSERT INTO template_versions (template_id, system_id, version, sms_text, email_subject, email_text)
-         VALUES ($1, $2, $3, $4, 'Recibo {{ref}}', 'Pagámos {{valor}}.') RETURNING id`,
+        `INSERT INTO template_versions (template_id, system_id, version, variables, sms_text,
+                                        email_subject, email_text, inapp_body, inapp_link)
+         VALUES ($1, $2, $3, '[{"name": "valor", "type": "money"}, {"name": "ref"}]', $4,
+                 'Recibo {{ref}}', 'Pagámos {{valor}}.',
+                 -- In-app content from version 2 on.
+                 CASE WHEN $3::int >= 2 THEN 'Pagámos {{valor}}.' END,
+                 CASE WHEN $3::int >= 2 THEN 'https://govpay.gov.st/recibos/{{ref}}' END) RETURNING id`,
         [govpayReceipt, govpayId, n, smsText],
       )
     ).id;
@@ -320,7 +326,7 @@ describe('POST /notifications', () => {
       channels: ['sms'],
       recipient: { phone: '+239 981 0000' },
       template: { key: 'recibo' },
-      variables: { valor: '1 500,00 STN', ref: 'GP-7' },
+      variables: { valor: 1500, ref: 'GP-7' },
     });
 
     expect(res.status).toBe(202);
@@ -334,12 +340,95 @@ describe('POST /notifications', () => {
     expect(stored).toEqual({
       template_version_id: ids.templateV2,
       sms_text: 'Recebemos 1 500,00 STN. Ref GP-7',
-      variables: { valor: '1 500,00 STN', ref: 'GP-7' },
+      variables: { valor: 1500, ref: 'GP-7' },
       email_subject: null, // only the requested channels are rendered
     });
 
     const view = await request(app).get(`/notifications/${id}`).set('X-API-Key', govpayKey);
     expect((view.body as NotificationView).template).toEqual({ key: 'recibo', version: 2 });
+    expect((view.body as NotificationView).deliveries[0]?.smsParts).toBe(1);
+  });
+
+  it('renders the in-app title, body and link of a template', async () => {
+    const res = await post({
+      channels: ['inapp'],
+      recipient: { userId: 'joana' },
+      template: { key: 'recibo' },
+      variables: { valor: '99.5', ref: 'GP 8/9' },
+    });
+
+    expect(res.status).toBe(202);
+    const stored = await one<Record<string, unknown>>(
+      'SELECT inapp_title, inapp_body, inapp_link FROM notification_contents WHERE notification_id = $1',
+      [(res.body as NotificationAccepted).id],
+    );
+    expect(stored).toEqual({
+      inapp_title: null,
+      inapp_body: 'Pagámos 99,50 STN.',
+      inapp_link: 'https://govpay.gov.st/recibos/GP%208%2F9',
+    });
+  });
+
+  it('refuses missing and invalid variables in one 400, and stores nothing', async () => {
+    const before = await one<{ n: string }>('SELECT count(*) AS n FROM notifications');
+    const res = await post({
+      channels: ['sms'],
+      recipient: { phone: '9912345' },
+      template: { key: 'recibo' },
+      variables: { valor: 'mil dobras', extra: 'x' },
+    });
+
+    expect(res.status).toBe(400);
+    expect(pointersOf(res)).toEqual(['/variables/extra', '/variables/ref', '/variables/valor']);
+    expect(await one<{ n: string }>('SELECT count(*) AS n FROM notifications')).toEqual(before);
+  });
+
+  it('sends ready SMS text in GSM-7 too, and records its parts', async () => {
+    const text = `Informação: a sua declaração está disponível — «Impostos». ${'x'.repeat(120)}`;
+    const res = await post({
+      channels: ['sms'],
+      recipient: { phone: '9912345' },
+      text: { sms: text },
+    });
+
+    expect(res.status).toBe(202);
+    const { id } = res.body as NotificationAccepted;
+    const stored = await one<{ sms_text: string; sms_parts: number }>(
+      `SELECT c.sms_text, d.sms_parts FROM notification_contents c
+         JOIN deliveries d ON d.notification_id = c.notification_id WHERE c.notification_id = $1`,
+      [id],
+    );
+    expect(stored.sms_text).toMatch(
+      /^Informacao: a sua declaracao esta disponivel - "Impostos". x+$/,
+    );
+    expect(stored.sms_parts).toBe(2);
+  });
+
+  it('seeds the example templates once, and sends with them', async () => {
+    expect(await seedExampleTemplates(pool, govpayId)).toEqual({
+      'ordem-pagamento': 'created',
+      'recibo-pagamento': 'created',
+    });
+    expect(await seedExampleTemplates(pool, govpayId)).toEqual({
+      'ordem-pagamento': 'exists',
+      'recibo-pagamento': 'exists',
+    });
+
+    const res = await post({
+      channels: ['sms'],
+      recipient: { phone: '9912345' },
+      template: { key: 'ordem-pagamento' },
+      variables: { referencia: 'OP-1', valor: 2500, prazo: '2026-12-31' },
+    });
+    expect(res.status).toBe(202);
+    const stored = await one<{ sms_text: string }>(
+      'SELECT sms_text FROM notification_contents WHERE notification_id = $1',
+      [(res.body as NotificationAccepted).id],
+    );
+    expect(stored.sms_text).toBe(
+      'Ordem de pagamento OP-1: 2 500,00 STN a pagar ate 31/12/2026. ' +
+        'Pague num balcao das Financas ou no GovPay.',
+    );
   });
 
   it('returns the original notification on a repeat, and enqueues nothing new', async () => {
@@ -471,7 +560,7 @@ describe('POST /notifications', () => {
     const channel = await post({
       channels: ['sms', 'inapp'],
       recipient: { phone: '9912345', userId: 'u-1' },
-      template: { key: 'recibo' },
+      template: { key: 'recibo', version: 1 },
       variables: { valor: '1', ref: '2' },
     });
     expect(channel.status).toBe(400);
@@ -567,7 +656,7 @@ describe('GET /notifications/{id}', () => {
           channel: 'sms',
           status: 'queued',
           attempts: 0,
-          smsParts: null,
+          smsParts: 1, // known on acceptance; the provider's count replaces it when sent
           lastError: null,
           sentAt: null,
           deliveredAt: null,

@@ -35,7 +35,7 @@ import type { NotificationRequest } from '../../src/modules/notifications/schema
 import { notificationService } from '../../src/modules/notifications/service.js';
 import { pgSenderLookup } from '../../src/modules/senders/repository.js';
 import { pgTemplateLookup } from '../../src/modules/templates/repository.js';
-import { placeholderTemplateService } from '../../src/modules/templates/service.js';
+import { templateService } from '../../src/modules/templates/service.js';
 import { createQueueRuntime, type QueueRuntime } from '../../src/queue/boss.js';
 import { pgBossDeliveryQueue, type DeliveryJob } from '../../src/queue/delivery-queue.js';
 import {
@@ -200,7 +200,7 @@ beforeAll(async () => {
     notifications: pgNotificationRepository(pool),
     senders: pgSenderLookup(pool),
     templates: pgTemplateLookup(pool),
-    templateService: placeholderTemplateService(),
+    templateService: templateService(),
     queue: pgBossDeliveryQueue(apiQueue),
     logger,
     contentRetentionDays: 90,

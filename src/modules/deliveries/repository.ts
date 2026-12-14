@@ -36,6 +36,7 @@ interface LockedRow {
   email_html: string | null;
   inapp_title: string | null;
   inapp_body: string | null;
+  inapp_link: string | null;
 }
 
 export interface DeliveryRepository {
@@ -60,7 +61,8 @@ export function pgDeliveryRepository(): DeliveryRepository {
                 d.sms_sender_id, d.email_sender_id, n.system_id,
                 n.recipient_phone, n.recipient_email, n.recipient_user_id,
                 c.notification_id IS NOT NULL AS has_content,
-                c.sms_text, c.email_subject, c.email_text, c.email_html, c.inapp_title, c.inapp_body
+                c.sms_text, c.email_subject, c.email_text, c.email_html, c.inapp_title, c.inapp_body,
+                c.inapp_link
            FROM deliveries d
            JOIN notifications n ON n.id = d.notification_id
            LEFT JOIN notification_contents c ON c.notification_id = d.notification_id
@@ -93,6 +95,7 @@ export function pgDeliveryRepository(): DeliveryRepository {
           emailHtml: row.email_html,
           inappTitle: row.inapp_title,
           inappBody: row.inapp_body,
+          inappLink: row.inapp_link,
         },
       };
     },

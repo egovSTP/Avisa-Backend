@@ -228,7 +228,8 @@ model TemplateVersion {
   template     Template @relation(fields: [templateId, systemId], references: [id, systemId], onDelete: Restrict, onUpdate: Restrict)
   /// 1, 2, 3... per template. A new request uses the highest.
   version      Int
-  /// Declared variables, e.g. [{"name": "amount", "required": true}].
+  /// Declared variables, e.g. [{"name": "valor", "type": "money", "required": true}];
+  /// type: string (default), number, date or money; required: true by default.
   variables    Json     @default("[]")
   smsText      String?  @map("sms_text")
   emailSubject String?  @map("email_subject")
@@ -236,6 +237,8 @@ model TemplateVersion {
   emailHtml    String?  @map("email_html")
   inappTitle   String?  @map("inapp_title")
   inappBody    String?  @map("inapp_body")
+  /// Optional link of the in-app message: https:// and a fixed host, then {{variables}}.
+  inappLink    String?  @map("inapp_link")
   createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   notifications Notification[]
@@ -293,6 +296,7 @@ model NotificationContent {
   emailHtml      String?      @map("email_html")
   inappTitle     String?      @map("inapp_title")
   inappBody      String?      @map("inapp_body")
+  inappLink      String?      @map("inapp_link")
   /// When the purge job deletes this row.
   purgeAfter     DateTime     @map("purge_after") @db.Timestamptz(6)
   createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)

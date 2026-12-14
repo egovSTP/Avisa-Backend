@@ -17,7 +17,7 @@ import { pgNotificationRepository } from './modules/notifications/repository.js'
 import { notificationService } from './modules/notifications/service.js';
 import { pgSenderLookup } from './modules/senders/repository.js';
 import { pgTemplateLookup } from './modules/templates/repository.js';
-import { placeholderTemplateService } from './modules/templates/service.js';
+import { templateService } from './modules/templates/service.js';
 import { createLogger, type Logger } from './logging/logger.js';
 import { createQueueRuntime, queueCheck } from './queue/boss.js';
 import { pgBossDeliveryQueue } from './queue/delivery-queue.js';
@@ -57,7 +57,7 @@ const features = createFeatures({
     senders: pgSenderLookup(pool),
     templates: pgTemplateLookup(pool),
     // Until T1.5: {{variable}} substitution only.
-    templateService: placeholderTemplateService(),
+    templateService: templateService(),
     queue: pgBossDeliveryQueue(queue),
     logger,
     contentRetentionDays: env.CONTENT_RETENTION_DAYS,

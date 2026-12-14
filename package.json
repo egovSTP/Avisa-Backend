@@ -18,6 +18,7 @@
     "build": "tsc -p tsconfig.build.json",
     "openapi:export": "tsx scripts/export-openapi.ts",
     "api-keys": "tsx src/cli/api-keys.ts",
+    "templates:seed": "tsx src/cli/seed-templates.ts",
     "pgboss:sql": "tsx scripts/pgboss-sql.ts",
     "start": "node dist/server.js",
     "start:worker": "node dist/worker.js",

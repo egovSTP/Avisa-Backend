@@ -8,8 +8,8 @@ Rules and conventions for anyone working here (people and Claude Code) are in
 [CLAUDE.md](CLAUDE.md). Architecture decisions are in [docs/adr](docs/adr).
 
 > Status: scaffold (T0.1), local infrastructure (T0.2), the Express skeleton (T0.3),
-> the data model (T1.1), authentication (T1.2), sending a notification (T1.3) and the
-> delivery pipeline with fake channel handlers (T1.4).
+> the data model (T1.1), authentication (T1.2), sending a notification (T1.3), the
+> delivery pipeline with fake channel handlers (T1.4) and message templates (T1.5).
 
 ## Prerequisites
 
@@ -231,7 +231,31 @@ curl -X POST "$AVISA/notifications" -H "X-API-Key: $KEY" -H "Idempotency-Key: go
   and one pg-boss job per delivery are written in one transaction: pg-boss inserts the
   jobs with the transaction's own connection (`send()` with the `db` option), so there is
   no outbox. The job id is the delivery id; jobs carry ids only.
-- Template rendering is a placeholder (`{{name}}` substitution) until T1.5.
+- SMS text, from a template or ready-made, is sent in the GSM-7 basic set without
+  accents (`ã` → `a`, `«»` → `"`), and its part count is stored on the delivery at once
+  ([src/channels/sms/gsm7.ts](src/channels/sms/gsm7.ts)).
+
+**Templates** ([src/modules/templates](src/modules/templates)). A template version is
+immutable: its declared variables and its content per channel (SMS text; e-mail subject,
+text and HTML; in-app title, body and an optional link).
+
+- The language is `{{name}}` and nothing else: no sections, conditions, partials or
+  unescaped `{{{ }}}`. It is a renderer of our own ([language.ts](src/modules/templates/language.ts)),
+  about sixty lines, instead of a Mustache library, whose extra features are exactly what
+  we refuse.
+- Variables are declared with a type, `[{"name": "valor", "type": "money"}]`: `string`
+  (default), `number`, `date` (`2026-12-14`, or a date-time with its offset) or `money`
+  (dobras, at most two decimals). Values are shown as in São Tomé and Príncipe:
+  `14/12/2026`, `1 500,00 STN`. A missing, mistyped or undeclared variable gives one 400
+  with a pointer per variable; a required variable is required only by the channels that
+  use it.
+- Values are made safe per channel: HTML-escaped in e-mail HTML, percent-encoded in the
+  in-app link (whose `https://` origin is fixed by the template), and stripped of control
+  characters everywhere, with no line breaks in a subject, a title or an SMS.
+- Templates are created by the admin API (T4.1), which checks each version with
+  `validateTemplateVersion()`. Until then, `npm run templates:seed -- <system>` adds two
+  examples to a system outside production: `ordem-pagamento` (SMS) and
+  `recibo-pagamento` (e-mail).
 
 **pg-boss and readiness.** The API starts pg-boss with `migrate: false` and
 `createSchema: false`: the runtime role `avisa_app` has data privileges only. The
@@ -358,6 +382,7 @@ Integration tests need Docker: they start their own PostgreSQL 19 with Testconta
 | `test:coverage`             | Unit tests with a coverage report in `coverage/`                        |
 | `openapi:export`            | Write the OpenAPI document to `dist/openapi.json` (no database needed)  |
 | `pgboss:sql`                | Print pg-boss's install or upgrade SQL, for a migration                 |
+| `templates:seed`            | Add the two example templates to a system (not in production)           |
 | `db:migrate`                | Apply pending migrations (`prisma migrate deploy`, as avisa_migrator)   |
 | `db:migrate:dev`            | Create and apply a migration from `prisma/schema.prisma` (development)  |
 | `db:status`                 | Show which migrations are applied                                       |
@@ -374,7 +399,7 @@ src/
   server.ts        API entry point: wiring, listen, graceful shutdown
   worker.ts        worker entry point
   config/          environment validation (env.ts)
-  cli/             operator commands (api-keys.ts)
+  cli/             operator commands (api-keys.ts, seed-templates.ts)
   http/            errors (AppError), problem+json, OpenAPI, zod with pt-PT messages
   logging/         winston logger, request context, redaction
   modules/<feature>/{routes,service,repository,schemas}.ts

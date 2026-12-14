@@ -29,6 +29,7 @@ export interface NewContent {
   emailHtml: string | null;
   inappTitle: string | null;
   inappBody: string | null;
+  inappLink: string | null;
   /** Days until the retention purge (T4.3) deletes the content. */
   retentionDays: number;
 }
@@ -37,6 +38,8 @@ export interface NewDelivery {
   channel: Channel;
   smsSenderId: string | null;
   emailSenderId: string | null;
+  /** SMS only: the parts the text takes, known at acceptance (gsm7.ts). */
+  smsParts: number | null;
 }
 
 export interface StoredDelivery {
@@ -192,8 +195,8 @@ export function pgNotificationRepository(db: Queryable): NotificationRepository 
       await client.query(
         `INSERT INTO notification_contents (notification_id, variables, sms_text, email_subject,
                                             email_text, email_html, inapp_title, inapp_body,
-                                            purge_after)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + make_interval(days => $9))`,
+                                            inapp_link, purge_after)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(days => $10))`,
         [
           notificationId,
           c.variables === null ? null : JSON.stringify(c.variables),
@@ -203,6 +206,7 @@ export function pgNotificationRepository(db: Queryable): NotificationRepository 
           c.emailHtml,
           c.inappTitle,
           c.inappBody,
+          c.inappLink,
           c.retentionDays,
         ],
       );
@@ -212,9 +216,15 @@ export function pgNotificationRepository(db: Queryable): NotificationRepository 
       const stored: StoredDelivery[] = [];
       for (const delivery of deliveries) {
         const { rows } = await client.query<{ id: string }>(
-          `INSERT INTO deliveries (notification_id, channel, sms_sender_id, email_sender_id)
-           VALUES ($1, $2, $3, $4) RETURNING id`,
-          [notificationId, delivery.channel, delivery.smsSenderId, delivery.emailSenderId],
+          `INSERT INTO deliveries (notification_id, channel, sms_sender_id, email_sender_id, sms_parts)
+           VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+          [
+            notificationId,
+            delivery.channel,
+            delivery.smsSenderId,
+            delivery.emailSenderId,
+            delivery.smsParts,
+          ],
         );
         const id = rows[0]?.id;
         if (id === undefined) throw new Error('INSERT INTO deliveries returned no row');
