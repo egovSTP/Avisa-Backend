@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { z } from 'zod';
+import { emailRateBudget } from '../channels/email/rate-budget.js';
 
 /**
  * Environment configuration, validated once at start-up.
@@ -143,48 +144,89 @@ const webhookSchema = {
     .optional(),
 };
 
-const envSchema = z.object({
-  ...authSchema,
-  ...deliverySchema,
-  ...webhookSchema,
-  NODE_ENV: z
-    .enum(['development', 'test', 'production'], {
-      error: 'must be one of: development, test, production',
-    })
-    .default('development'),
-  PORT: z.coerce
-    .number({ error: 'must be a whole number between 1 and 65535' })
-    .int('must be a whole number between 1 and 65535')
-    .min(1, 'must be a whole number between 1 and 65535')
-    .max(65535, 'must be a whole number between 1 and 65535')
-    .default(4000),
-  LOG_LEVEL: z
-    .enum(['error', 'warn', 'info', 'http', 'verbose', 'debug', 'silly'], {
-      error: 'must be one of: error, warn, info, http, verbose, debug, silly',
-    })
-    .default('info'),
-  DATABASE_URL: z
-    .string({ error: 'is required' })
-    .regex(/^postgres(ql)?:\/\/\S+$/, 'must be a PostgreSQL connection URL (postgresql://...)'),
-  // Days a notification's content (variables, rendered text) is kept before the
-  // retention purge (T4.3) deletes it. The delivery record stays.
-  CONTENT_RETENTION_DAYS: z.coerce
-    .number({ error: 'must be a whole number of days between 1 and 3650' })
-    .int('must be a whole number of days between 1 and 3650')
-    .min(1, 'must be a whole number of days between 1 and 3650')
-    .max(3650, 'must be a whole number of days between 1 and 3650')
-    .default(90),
-  // Most parts an SMS may take (GSM-7: 160 characters in one part, 153 per part when
-  // longer). A longer text is refused with 400 when the notification is requested, never
-  // truncated. Unitel bills every part.
-  SMS_MAX_PARTS: wholeNumber(1, 10).default(3),
-  // Swagger UI at /docs. Optional: on by default outside production, off in production
-  // unless set to true (see apiDocsEnabled()).
-  API_DOCS_ENABLED: z
-    .enum(['true', 'false'], { error: 'must be true or false' })
-    .transform((value) => value === 'true')
-    .optional(),
-});
+const safetyMarginMessage = 'must be a number above 0 and at most 1';
+const priorityReserveMessage = 'must be a number from 0 up to, but not including, 1';
+
+/**
+ * The hourly e-mail rate (T3.2): the provider's cap per hour, the share of it Avisa uses,
+ * the share of that kept for high-priority e-mail, and the pause after the provider
+ * refuses for being over its cap.
+ */
+const emailRateSchema = {
+  EMAIL_RATE_LIMIT_PER_HOUR: wholeNumber(1, 100_000).default(400),
+  EMAIL_RATE_SAFETY_MARGIN: z.coerce
+    .number({ error: safetyMarginMessage })
+    .gt(0, safetyMarginMessage)
+    .max(1, safetyMarginMessage)
+    .default(0.8),
+  EMAIL_RATE_PRIORITY_RESERVE: z.coerce
+    .number({ error: priorityReserveMessage })
+    .min(0, priorityReserveMessage)
+    .lt(1, priorityReserveMessage)
+    .default(0.2),
+  EMAIL_RATE_COOLDOWN_MINUTES: wholeNumber(1, 1440).default(15),
+};
+
+const envSchema = z
+  .object({
+    ...authSchema,
+    ...deliverySchema,
+    ...webhookSchema,
+    ...emailRateSchema,
+    NODE_ENV: z
+      .enum(['development', 'test', 'production'], {
+        error: 'must be one of: development, test, production',
+      })
+      .default('development'),
+    PORT: z.coerce
+      .number({ error: 'must be a whole number between 1 and 65535' })
+      .int('must be a whole number between 1 and 65535')
+      .min(1, 'must be a whole number between 1 and 65535')
+      .max(65535, 'must be a whole number between 1 and 65535')
+      .default(4000),
+    LOG_LEVEL: z
+      .enum(['error', 'warn', 'info', 'http', 'verbose', 'debug', 'silly'], {
+        error: 'must be one of: error, warn, info, http, verbose, debug, silly',
+      })
+      .default('info'),
+    DATABASE_URL: z
+      .string({ error: 'is required' })
+      .regex(/^postgres(ql)?:\/\/\S+$/, 'must be a PostgreSQL connection URL (postgresql://...)'),
+    // Days a notification's content (variables, rendered text) is kept before the
+    // retention purge (T4.3) deletes it. The delivery record stays.
+    CONTENT_RETENTION_DAYS: z.coerce
+      .number({ error: 'must be a whole number of days between 1 and 3650' })
+      .int('must be a whole number of days between 1 and 3650')
+      .min(1, 'must be a whole number of days between 1 and 3650')
+      .max(3650, 'must be a whole number of days between 1 and 3650')
+      .default(90),
+    // Most parts an SMS may take (GSM-7: 160 characters in one part, 153 per part when
+    // longer). A longer text is refused with 400 when the notification is requested, never
+    // truncated. Unitel bills every part.
+    SMS_MAX_PARTS: wholeNumber(1, 10).default(3),
+    // Swagger UI at /docs. Optional: on by default outside production, off in production
+    // unless set to true (see apiDocsEnabled()).
+    API_DOCS_ENABLED: z
+      .enum(['true', 'false'], { error: 'must be true or false' })
+      .transform((value) => value === 'true')
+      .optional(),
+  })
+  .superRefine((env, context) => {
+    try {
+      emailRateBudget({
+        limitPerHour: env.EMAIL_RATE_LIMIT_PER_HOUR,
+        safetyMargin: env.EMAIL_RATE_SAFETY_MARGIN,
+        priorityReserve: env.EMAIL_RATE_PRIORITY_RESERVE,
+      });
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      context.addIssue({
+        code: 'custom',
+        path: ['EMAIL_RATE_LIMIT_PER_HOUR'],
+        message: error.message,
+      });
+    }
+  });
 
 export type Env = z.infer<typeof envSchema>;
 

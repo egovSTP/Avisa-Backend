@@ -89,6 +89,10 @@ describe('parseEnv', () => {
       WEBHOOK_RETRY_DELAY_MAX_SECONDS: 3600,
       WEBHOOK_TIMEOUT_SECONDS: 10,
       WORKER_HEALTH_PORT: 4001,
+      EMAIL_RATE_LIMIT_PER_HOUR: 400,
+      EMAIL_RATE_SAFETY_MARGIN: 0.8,
+      EMAIL_RATE_PRIORITY_RESERVE: 0.2,
+      EMAIL_RATE_COOLDOWN_MINUTES: 15,
     });
   });
 
@@ -198,5 +202,24 @@ describe('parseEnv', () => {
     expect(() => parseEnv({ ...valid, WEBHOOK_MAX_ATTEMPTS: '0' })).toThrow();
     expect(() => parseEnv({ ...valid, WEBHOOK_TIMEOUT_SECONDS: '61' })).toThrow();
     expect(parseEnv({ ...valid, WEBHOOK_MAX_AGE_HOURS: '72' }).WEBHOOK_MAX_AGE_HOURS).toBe(72);
+  });
+
+  it('keeps the e-mail rate settings within their ranges', () => {
+    expect(parseEnv({ ...valid, EMAIL_RATE_SAFETY_MARGIN: '1' }).EMAIL_RATE_SAFETY_MARGIN).toBe(1);
+    expect(
+      parseEnv({ ...valid, EMAIL_RATE_PRIORITY_RESERVE: '0' }).EMAIL_RATE_PRIORITY_RESERVE,
+    ).toBe(0);
+    expect(() => parseEnv({ ...valid, EMAIL_RATE_SAFETY_MARGIN: '0' })).toThrow();
+    expect(() => parseEnv({ ...valid, EMAIL_RATE_SAFETY_MARGIN: '1.5' })).toThrow();
+    expect(() => parseEnv({ ...valid, EMAIL_RATE_PRIORITY_RESERVE: '1' })).toThrow();
+    expect(() => parseEnv({ ...valid, EMAIL_RATE_LIMIT_PER_HOUR: '100001' })).toThrow();
+    expect(() => parseEnv({ ...valid, EMAIL_RATE_COOLDOWN_MINUTES: '0' })).toThrow();
+  });
+
+  it('refuses an hourly limit too low for the margin, naming the variable', () => {
+    const error = validationError({ ...valid, EMAIL_RATE_LIMIT_PER_HOUR: '1' });
+
+    expect(error.problems).toHaveLength(1);
+    expect(error.problems[0]).toMatch(/^EMAIL_RATE_LIMIT_PER_HOUR: /);
   });
 });
