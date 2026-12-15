@@ -333,6 +333,13 @@ const envSchema = z
       .enum(['true', 'false'], { error: 'must be true or false' })
       .transform((value) => value === 'true')
       .optional(),
+    // Bearer token Prometheus sends to GET /metrics on the API (PORT) and the worker
+    // (WORKER_HEALTH_PORT), ADR 0009. Without it /metrics answers 404.
+    METRICS_TOKEN: z
+      .string()
+      .min(32, 'must be at least 32 characters (e.g. openssl rand -hex 32)')
+      .regex(/^\S+$/, 'must not contain spaces')
+      .optional(),
   })
   .superRefine((env, ctx) => {
     const set = LOGIN_GROUP.filter((name) => env[name] !== undefined);

@@ -137,6 +137,62 @@ jobs:
           path: dist/openapi.json
           if-no-files-found: error
           retention-days: 30
+      # The WSO2 definition for the PDI team (docs/pdi.md), with the internal endpoints.
+      - run: >-
+          npm run pdi:export -- --endpoint https://avisa-api.inic.internal
+          --sandbox https://avisa-api-staging.inic.internal
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pdi-definition
+          path: dist/pdi/avisa-1.0.0.openapi.json
+          if-no-files-found: error
+          retention-days: 30
+
+  deploy-config:
+    # The files in deploy/ (docs/deployment.md): Compose files resolve, the alert rules
+    # pass their unit tests, Prometheus, Alertmanager and Nginx accept their configuration.
+    name: Deploy configuration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compose files
+        run: |
+          : > check.env
+          AVISA_IMAGE=avisa-backend:check AVISA_MIGRATOR_IMAGE=avisa-backend-migrator:check \
+            BIND_ADDRESS=127.0.0.1 AVISA_ENV_FILE="$PWD/check.env" AVISA_MIGRATE_ENV_FILE="$PWD/check.env" \
+            docker compose -f deploy/app/compose.yml --profile migrate config --quiet
+          POSTGRES_PASSWORD=x AVISA_MIGRATOR_PASSWORD=x AVISA_APP_PASSWORD=x AVISA_BACKUP_PASSWORD=x \
+            docker compose --env-file deploy/db/compose.env.example -f deploy/db/compose.yml config --quiet
+          docker compose -f deploy/monitoring/compose.yml config --quiet
+          docker compose --project-directory deploy/rehearsal --env-file deploy/rehearsal/compose.env \
+            -f deploy/rehearsal/compose.yml config --quiet
+      - name: Alert rules and Prometheus configuration
+        run: |
+          : > metrics-token
+          docker run --rm -v "$PWD/deploy/monitoring:/m:ro" -w /m --entrypoint promtool \
+            prom/prometheus:v3.5.0 test rules tests/avisa.test.yml
+          docker run --rm \
+            -v "$PWD/deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+            -v "$PWD/deploy/monitoring/rules:/etc/prometheus/rules:ro" \
+            -v "$PWD/deploy/monitoring/targets/api.yml.example:/etc/prometheus/targets/api.yml:ro" \
+            -v "$PWD/deploy/monitoring/targets/worker.yml.example:/etc/prometheus/targets/worker.yml:ro" \
+            -v "$PWD/metrics-token:/etc/prometheus/secrets/metrics-token:ro" \
+            --entrypoint promtool prom/prometheus:v3.5.0 check config /etc/prometheus/prometheus.yml
+      - name: Alertmanager configuration
+        run: |
+          docker run --rm -v "$PWD/deploy/monitoring/alertmanager.yml.example:/am.yml:ro" \
+            --entrypoint amtool prom/alertmanager:v0.28.1 check-config /am.yml
+      - name: Load balancer configuration
+        run: |
+          # A throwaway certificate where the real one will be.
+          mkdir tls
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=check \
+            -keyout tls/avisa-api.key -out tls/avisa-api.crt
+          docker run --rm -v "$PWD/deploy/nginx/avisa-lb.conf:/etc/nginx/conf.d/default.conf:ro" \
+            -v "$PWD/tls:/etc/nginx/tls:ro" nginx:1.28-alpine nginx -t
 
   container-image:
     # One image for the API (default command) and the workers (node dist/worker.js).
@@ -156,6 +212,12 @@ jobs:
             --build-arg VERSION="$(jq -r .version package.json)" \
             --build-arg REVISION="${GITHUB_SHA}" \
             --tag "${IMAGE}" .
+      - name: Build the migrator image
+        run: |
+          docker build --target migrator --tag "avisa-backend-migrator:${GITHUB_SHA}" .
+          # Prisma's engines are in the image: it starts with no network at all.
+          docker run --rm --network none --entrypoint node "avisa-backend-migrator:${GITHUB_SHA}" \
+            node_modules/prisma/build/index.js --version
       - name: Check both commands start
         run: |
           # The minimum valid configuration. Autentica's JWKS are fetched on the first

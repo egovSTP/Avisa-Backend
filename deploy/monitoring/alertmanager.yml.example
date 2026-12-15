@@ -1,0 +1,42 @@
+# alertmanager.yml (copy and fill in; not committed). Alerts go by e-mail through INIC's
+# SMTP server: critical ones to the on-call list, warnings to the team's mailbox.
+# The SMTP password is in secrets/smtp-password (root, 0600), never here.
+global:
+  smtp_smarthost: 'smtp.inic.gov.st:587'
+  smtp_from: 'alertas-avisa@inic.gov.st'
+  smtp_auth_username: 'alertas-avisa@inic.gov.st'
+  smtp_auth_password_file: /etc/alertmanager/secrets/smtp-password
+  smtp_require_tls: true
+
+route:
+  receiver: team
+  group_by: ['alertname', 'job', 'channel', 'provider', 'queue', 'system']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['severity="critical"']
+      receiver: on-call
+      repeat_interval: 1h
+
+# A service-wide alert silences the per-instance ones it explains.
+inhibit_rules:
+  - source_matchers: ['alertname="AvisaServiceDown"']
+    target_matchers: ['alertname="AvisaInstanceDown"']
+    equal: ['job']
+  - source_matchers: ['alertname="AvisaProviderUnreachable"']
+    target_matchers: ['alertname="AvisaProviderUnreachableFromInstance"']
+    equal: ['provider']
+  - source_matchers: ['alertname="AvisaDailyLimitReached"']
+    target_matchers: ['alertname="AvisaDailyLimitNear"']
+    equal: ['system', 'channel']
+
+receivers:
+  - name: team
+    email_configs:
+      - to: 'equipa-avisa@inic.gov.st'
+        send_resolved: true
+  - name: on-call
+    email_configs:
+      - to: 'piquete-avisa@inic.gov.st'
+        send_resolved: true

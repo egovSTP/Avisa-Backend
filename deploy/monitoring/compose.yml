@@ -1,0 +1,56 @@
+# Monitoring for one Avisa environment (T4.4): Prometheus and Alertmanager on the
+# monitoring VM (or the database VM). INIC has no monitoring yet; when it does, keep the
+# rules (rules/avisa.yml) and the scrape jobs and drop this file. docs/deployment.md.
+#
+#   cp targets/api.yml.example targets/api.yml; cp targets/worker.yml.example targets/worker.yml
+#   cp alertmanager.yml.example alertmanager.yml       then fill in addresses
+#   install -m 600 /dev/null secrets/metrics-token     then write METRICS_TOKEN into it
+#   install -m 600 /dev/null secrets/smtp-password     then write the SMTP password
+#   docker compose up -d --wait
+name: avisa-monitoring
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-30d}
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./rules:/etc/prometheus/rules:ro
+      - ./targets:/etc/prometheus/targets:ro
+      - ./secrets/metrics-token:/etc/prometheus/secrets/metrics-token:ro
+      - prometheus-data:/prometheus
+    # The Prometheus UI: the monitoring VM's private address only.
+    ports:
+      - '${BIND_ADDRESS:-127.0.0.1}:9090:9090'
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:9090/-/ready']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./secrets/smtp-password:/etc/alertmanager/secrets/smtp-password:ro
+      - alertmanager-data:/alertmanager
+    ports:
+      - '${BIND_ADDRESS:-127.0.0.1}:9093:9093'
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:9093/-/ready']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  prometheus-data:
+  alertmanager-data:

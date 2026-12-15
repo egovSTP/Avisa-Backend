@@ -1,0 +1,96 @@
+# A staging-like Avisa on one machine, for rehearsing the failover test and the runbook
+# before staging (T4.4): PostgreSQL, the migration, the Unitel simulator, two API and two
+# worker instances from deploy/app/compose.yml, and Nginx in front as the load balancer.
+# Test values only (rehearsal.env): nothing here is a real credential.
+#
+#   docker build -t avisa-backend:rehearsal ../..
+#   docker build --target migrator -t avisa-backend-migrator:rehearsal ../..
+#   docker compose up -d --wait            then ./seed.sh prints a test API key
+#   docker compose down --volumes          when done
+#
+# The load balancer listens on 127.0.0.1:8088; docs/runbook.md#failover-test.
+name: avisa-rehearsal
+
+services:
+  postgres:
+    extends:
+      file: ../db/compose.yml
+      service: postgres
+    # For the failover test's database check (as avisa_backup).
+    ports: !override
+      - '127.0.0.1:55433:5432'
+    environment:
+      POSTGRES_PASSWORD: rehearsal-postgres
+      AVISA_MIGRATOR_PASSWORD: rehearsal-migrator
+      AVISA_APP_PASSWORD: rehearsal-app
+      AVISA_BACKUP_PASSWORD: rehearsal-backup
+
+  migrate:
+    image: avisa-backend-migrator:rehearsal
+    restart: 'no'
+    environment:
+      MIGRATION_DATABASE_URL: postgresql://avisa_migrator:rehearsal-migrator@postgres:5432/avisa
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  unitel-sim:
+    image: avisa-local/unitel-sim
+    build:
+      context: ../..
+      dockerfile: tools/unitel-sim/Dockerfile
+    init: true
+    environment:
+      SIM_PORT: '4010'
+    ports:
+      - '127.0.0.1:4011:4010'
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:4010/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api-1: &api
+    extends:
+      file: ../app/compose.yml
+      service: api
+    image: avisa-backend:rehearsal
+    env_file: !override [rehearsal.env]
+    ports: !reset []
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  api-2: *api
+
+  worker-1: &worker
+    extends:
+      file: ../app/compose.yml
+      service: worker
+    image: avisa-backend:rehearsal
+    env_file: !override [rehearsal.env]
+    ports: !reset []
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      unitel-sim:
+        condition: service_healthy
+  worker-2: *worker
+
+  lb:
+    image: nginx:1.28-alpine
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - '127.0.0.1:8088:80'
+    depends_on:
+      - api-1
+      - api-2
+
+volumes:
+  postgres-data:

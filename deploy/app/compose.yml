@@ -1,0 +1,99 @@
+# Avisa on one application VM: one API instance and one worker instance (T4.4).
+# Staging and production each run two application VMs behind the internal load balancer
+# (deploy/nginx), so two API instances and two worker instances in all. docs/deployment.md.
+#
+# Variables for this file come from deploy/app/.env on the VM (copy compose.env.example).
+# The services' own configuration comes from /etc/avisa/avisa.env (root, 0600): never from
+# the image, never from this repository.
+#
+#   docker compose up -d --wait             start or update the API and the worker
+#   docker compose --profile migrate run --rm migrate
+#                                           apply the migrations: once per release, from
+#                                           one VM only, before the new images start
+#   docker compose stop worker              stop one service (SIGTERM, 30 s to finish)
+name: avisa
+
+x-hardening: &hardening
+  init: true
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /tmp
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  # SIGTERM, then the process finishes its requests and jobs (25 s at most).
+  stop_grace_period: 30s
+  logging:
+    driver: json-file
+    options:
+      max-size: 50m
+      max-file: '5'
+
+services:
+  api:
+    <<: *hardening
+    image: ${AVISA_IMAGE:?set AVISA_IMAGE in deploy/app/.env}
+    env_file:
+      - ${AVISA_ENV_FILE:-/etc/avisa/avisa.env}
+    environment:
+      NODE_ENV: production
+      PORT: '4000'
+    # Reached by the load balancer and by Prometheus, on the VM's private address only.
+    ports:
+      - '${BIND_ADDRESS:?set BIND_ADDRESS in deploy/app/.env}:4000:4000'
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:4000/health/ready').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    mem_limit: ${API_MEM_LIMIT:-768m}
+
+  worker:
+    <<: *hardening
+    image: ${AVISA_IMAGE:?set AVISA_IMAGE in deploy/app/.env}
+    command: ['node', 'dist/worker.js']
+    env_file:
+      - ${AVISA_ENV_FILE:-/etc/avisa/avisa.env}
+    environment:
+      NODE_ENV: production
+      WORKER_HEALTH_PORT: '4001'
+    # Health and /metrics only, for Prometheus: never behind the load balancer.
+    ports:
+      - '${BIND_ADDRESS:?set BIND_ADDRESS in deploy/app/.env}:4001:4001'
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:4001/health/live').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    mem_limit: ${WORKER_MEM_LIMIT:-768m}
+
+  # Prisma Migrate as avisa_migrator: MIGRATION_DATABASE_URL only, in its own file.
+  migrate:
+    image: ${AVISA_MIGRATOR_IMAGE:?set AVISA_MIGRATOR_IMAGE in deploy/app/.env}
+    profiles: ['migrate']
+    restart: 'no'
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    env_file:
+      - ${AVISA_MIGRATE_ENV_FILE:-/etc/avisa/migrate.env}

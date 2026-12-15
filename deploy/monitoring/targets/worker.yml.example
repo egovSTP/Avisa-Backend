@@ -1,0 +1,4 @@
+# targets/worker.yml: each worker instance (application VM private address, port 4001).
+- targets: ['10.20.0.11:4001', '10.20.0.12:4001']
+  labels:
+    env: production

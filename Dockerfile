@@ -17,6 +17,19 @@ COPY tsconfig.json tsconfig.build.json ./
 COPY src/ src/
 RUN npm run build
 
+# Migrations (T4.4): Prisma Migrate and prisma/migrations, run once per release as
+# avisa_migrator (MIGRATION_DATABASE_URL), before the new API and workers start:
+#   docker build --target migrator -t avisa-backend-migrator .
+#   docker run --rm -e MIGRATION_DATABASE_URL=... avisa-backend-migrator
+# Prisma's schema engine is fetched at build time (npm ci above skips install scripts),
+# so the migration needs no internet access.
+FROM build AS migrator
+RUN npm rebuild prisma @prisma/engines
+COPY prisma.config.ts ./
+COPY prisma/ prisma/
+USER node
+CMD ["node", "node_modules/prisma/build/index.js", "migrate", "deploy"]
+
 # Runtime dependencies only (no dev tools, no simulator workspace).
 FROM ${NODE_IMAGE} AS runtime-deps
 WORKDIR /app
