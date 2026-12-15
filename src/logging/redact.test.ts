@@ -1,8 +1,17 @@
 import { Writable } from 'node:stream';
+import pg from 'pg';
 import winston from 'winston';
 import { requestContext } from './context.js';
 import { createLogger } from './logger.js';
-import { REDACTED, maskEmail, maskPhone, redact, redactLogEntry, redactString } from './redact.js';
+import {
+  REDACTED,
+  isDatabaseError,
+  maskEmail,
+  maskPhone,
+  redact,
+  redactLogEntry,
+  redactString,
+} from './redact.js';
 
 describe('maskPhone', () => {
   it.each([
@@ -219,5 +228,46 @@ describe('logger', () => {
     const [line] = lines();
     expect(line?.error).toMatchObject({ message: 'Unitel refused 99***45' });
     expect(JSON.stringify(line)).not.toContain('9912345');
+  });
+
+  it('drops the row a PostgreSQL error quotes, keeping its code and constraint', () => {
+    const { logger, lines } = capture();
+    const error = new pg.DatabaseError(
+      'new row for relation "notification_contents" violates check constraint "x"',
+      0,
+      'error',
+    );
+    Object.assign(error, {
+      severity: 'ERROR',
+      code: '23514',
+      constraint: 'notification_contents_email_complete',
+      table: 'notification_contents',
+      detail: 'Failing row contains (0193, null, O seu código é 482913, Pagamento recebido).',
+      where: 'SQL statement "UPDATE notification_contents SET sms_text = \'Olá Maria\'"',
+    });
+
+    logger.error('request failed', { error });
+
+    const [line] = lines();
+    expect(line?.error).toMatchObject({
+      code: '23514',
+      constraint: 'notification_contents_email_complete',
+      table: 'notification_contents',
+      detail: REDACTED,
+      where: REDACTED,
+    });
+    expect(JSON.stringify(line)).not.toMatch(/482913|Pagamento|Maria/);
+  });
+});
+
+describe('isDatabaseError', () => {
+  it('recognises pg errors by their severity and SQLSTATE, not other errors', () => {
+    const database = Object.assign(new pg.DatabaseError('x', 0, 'error'), {
+      severity: 'ERROR',
+      code: '23505',
+    });
+    expect(isDatabaseError(database)).toBe(true);
+    expect(isDatabaseError(Object.assign(new Error('x'), { code: 'ECONNREFUSED' }))).toBe(false);
+    expect(isDatabaseError({ severity: 'ERROR', code: '23505' })).toBe(false);
   });
 });

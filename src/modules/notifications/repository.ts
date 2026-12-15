@@ -32,7 +32,7 @@ export interface NewContent {
   inappTitle: string | null;
   inappBody: string | null;
   inappLink: string | null;
-  /** Days until the retention purge (T4.3) deletes the content. */
+  /** Days until the retention purge (T4.3) nulls the content and masks the recipient. */
   retentionDays: number;
 }
 

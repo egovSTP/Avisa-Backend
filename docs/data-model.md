@@ -128,8 +128,10 @@ erDiagram
         text idempotency_key "unique per system"
         text request_hash "SHA-256 of the request"
         text reference "the caller's own id"
-        text recipient_phone
-        text recipient_email
+        text recipient_phone "masked after the purge"
+        text recipient_phone_hash "HMAC, set by the purge"
+        text recipient_email "masked after the purge"
+        text recipient_email_hash "HMAC, set by the purge"
         text recipient_user_id
         uuid template_version_id FK
         text callback_url
@@ -148,6 +150,7 @@ erDiagram
         text inapp_body
         text inapp_link
         timestamptz purge_after
+        timestamptz purged_at "content nulled"
     }
     deliveries {
         uuid id PK
@@ -198,10 +201,11 @@ erDiagram
     email_bounces {
         bigint id PK
         uuid delivery_id FK
-        text address "lower case"
+        text address "lower case; masked after the purge"
+        text address_hash "HMAC, set by the purge"
         bounce_action action
         text status "DSN, e.g. 5.1.1"
-        text diagnostic "addresses masked"
+        text diagnostic "addresses masked; nulled by the purge"
         text source_key "SHA-256 of the report"
         timestamptz arrived_at
     }
@@ -261,7 +265,7 @@ erDiagram
 | `templates`              | A message template owned by one system, addressed by a key unique within that system; or, without a system, a ready-to-use base template (T3.3), read-only, copied into a system to be used (`based_on_template_id`).                                                                                            |
 | `template_versions`      | An immutable version of a template: declared variables (with examples) and content per channel. Its channels are those with content. A draft until `published_at` is set; drafts are never sent.                                                                                                                 |
 | `notifications`          | One accepted request: system, idempotency key and request hash, the caller's reference, recipient, template version, callback. `is_test`: a test send from the admin API, to the person who asked (`test_requested_by`), with no webhook.                                                                        |
-| `notification_contents`  | The personal content of a notification (variables, rendered text per channel), deleted whole by the retention purge.                                                                                                                                                                                             |
+| `notification_contents`  | The personal content of a notification (variables, rendered text per channel). The retention purge (T4.3) nulls it and sets `purged_at`; the row stays.                                                                                                                                                          |
 | `deliveries`             | One channel of one notification: status, sender used, provider reference, the serial Avisa gives the provider (Unitel's SerialNo), attempts and ambiguous attempts, last error, SMS parts, timestamps.                                                                                                           |
 | `delivery_events`        | Append-only history of every status change of a delivery, with the provider's raw status code; `applied = false` marks a late update that did not change the status. `kind = unconfirmed` records that the confirmation window ended with no proof (T2.3): the status stays, no webhook. Never the message body. |
 | `system_webhook_secrets` | The secrets that sign a system's webhooks (T1.6, ADR 0005): encrypted with AES-256-GCM, a public prefix, expiry. Two sign at once during a rotation.                                                                                                                                                             |
@@ -315,9 +319,13 @@ migration, because Prisma cannot express them.
 - **Bounces and suppressions:** addresses in lower case; DSN status `n.n.n` (`5.n.n` for a
   suppression); a diagnostic of at most 500 characters; a report recorded once per delivery
   (`source_key`, `delivery_id`); `removed_at` and `removed_by` together.
+- **Retention (T4.3):** a phone number is E.164, or, once purged, its masked form (`23***45`)
+  with its hash; a hash (64 hex) only beside a masked phone or address; a purged content
+  row (`purged_at` set) holds no content.
 
 Each foreign key is `ON DELETE RESTRICT`, except content: deleting a notification would also
-delete its `notification_contents`. Nothing else is ever deleted. A system is retired, a
+delete its `notification_contents`. Nothing is deleted but sender assignments, sessions and
+seen logout tokens; personal data is purged in place instead (below). A system is retired, a
 sender deactivated, an API key revoked and a webhook secret expired instead.
 
 ## Privileges
@@ -339,6 +347,7 @@ table needs:
 | `webhook_attempts`, `email_bounces`, `admin_audit_log`                 | SELECT, INSERT                 |
 | `email_suppressions`                                                   | SELECT, INSERT, UPDATE         |
 | `notification_contents`                                                | SELECT, INSERT, DELETE         |
+| `retention_purge_due()`, `retention_purge_apply()` (SECURITY DEFINER)  | EXECUTE                        |
 | `user_sessions`                                                        | SELECT, INSERT, UPDATE, DELETE |
 | `seen_logout_tokens`                                                   | SELECT, INSERT, DELETE         |
 | `deliveries`, `webhook_dispatches`, `usage_daily`, `sms_usage_daily`   | SELECT, INSERT, UPDATE         |
@@ -351,8 +360,9 @@ tables and EXECUTE on its functions, from the default privileges.
 Its queues, also created by migrations, are `deliver-sms`, `deliver-email` and
 `deliver-inapp` (one job per delivery, the job id is the delivery id) and their dead
 letter queue `deliver-dead`, and `webhook` (one job per webhook dispatch, the job id is the
-dispatch id) with its dead letter queue `webhook-dead`, and `institutions-sync` (the daily
-Institutions API refresh, scheduled by the worker with `INSTITUTION_SYNC_CRON`). Their retry and expiry settings are
+dispatch id) with its dead letter queue `webhook-dead`, `institutions-sync` (the daily
+Institutions API refresh, scheduled by the worker with `INSTITUTION_SYNC_CRON`) and
+`retention-purge` (the daily purge, scheduled with `RETENTION_PURGE_CRON`). Their retry and expiry settings are
 set by the worker at start-up from its configuration.
 
 `avisa_app` cannot create, alter or drop anything. The integration test
@@ -361,19 +371,28 @@ exactly.
 
 ## Personal data and retention
 
+The whole picture (what is kept, why, for how long, who sees it, and how to answer a data
+subject request) is in [data-protection.md](data-protection.md). In the schema:
+
 - Message content lives only in `notification_contents`: the variables and the rendered
-  text of each channel. The retention purge (T4.3) deletes rows whose `purge_after` has
-  passed. Notifications, deliveries, events, webhook calls and usage counters stay.
-- The recipient (phone, e-mail, user id) stays in `notifications` after the purge, as part
-  of the delivery record.
-- `email_bounces` keeps the bounced address (to count hard bounces per address) and
-  `email_suppressions` the suppressed one (to refuse it). The retention purge (T4.3) should
-  decide how long bounces are kept; a suppression stays until an admin removes it.
+  text of each channel. Once `purge_after` (creation + `CONTENT_RETENTION_DAYS`) has
+  passed, the worker's retention purge (T4.3) nulls it and sets `purged_at`. In the same
+  transaction it replaces the recipient's phone and e-mail in `notifications` with their
+  masked forms and an HMAC-SHA256 under `RECIPIENT_HASH_KEY`, and does the same to the
+  address of the notification's bounces, whose diagnostic it nulls. Notifications,
+  deliveries, events, webhook calls and usage counters stay.
+- `avisa_app` cannot update `notifications` or `email_bounces`: the purge goes through two
+  SECURITY DEFINER functions, `retention_purge_due(batch_size)` (locks a batch, `SKIP
+LOCKED`) and `retention_purge_apply(ids, phone_hashes, email_hashes)` (touches only rows
+  that are due). The hash key stays in the worker.
+- `recipient_user_id` (an Autentica id, opaque) stays: the person's inbox needs it.
+- `email_suppressions` keeps the suppressed address, to refuse it, until an admin removes it.
 - `last_error`, `detail` and `provider_status` hold codes and short reasons, never a message
   body or a recipient. SMTP credentials are stored only as references (the name of a vault
   key or environment variable). Webhook secrets are stored encrypted with
   `WEBHOOK_SECRETS_KEY`, which lives outside the database (ADR 0005).
-- Webhooks carry ids, statuses and error codes only: no content and no recipient.
+- Webhooks carry ids, statuses and error codes only: no content and no recipient. pg-boss
+  jobs carry ids only, and keep only a redacted message of a failure.
 - `user_sessions` holds a signed-in person's name, e-mail and roles for as long as the
   session lives: it is deleted at logout, on back-channel logout, or after the idle or
   absolute timeout (the API purges expired rows every 15 minutes).
@@ -390,7 +409,8 @@ exactly.
 | A delivery's history                                      | `delivery_events (delivery_id, id)`                                                              |
 | Webhooks due for a retry                                  | `webhook_dispatches (status, next_attempt_at)`                                                   |
 | A notification's next webhook, in order                   | `webhook_dispatches (notification_id, delivery_event_id)`                                        |
-| Content due for the purge                                 | `notification_contents (purge_after)`                                                            |
+| Content due for the purge, not yet purged                 | `notification_contents (purged_at, purge_after)`                                                 |
+| A recipient's notifications after the purge (by hash)     | `notifications (recipient_phone_hash)`, `(recipient_email_hash)`                                 |
 | Usage of an institution or a system over a period         | `usage_daily (institution_id, day)`, `(system_id, day)`                                          |
 | SMS usage of an institution, system or Sender ID          | `sms_usage_daily (institution_id, day)`, `(system_id, day)`, `(sms_sender_id, day)`              |
 

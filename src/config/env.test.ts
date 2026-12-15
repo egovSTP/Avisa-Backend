@@ -98,6 +98,8 @@ describe('parseEnv', () => {
       INSTITUTION_API_URL: 'https://api-pdi.gov.st/search/1.0.0',
       INSTITUTION_API_TIMEOUT_SECONDS: 15,
       INSTITUTION_SYNC_CRON: '0 2 * * *',
+      RETENTION_PURGE_CRON: '30 3 * * *',
+      RETENTION_PURGE_BATCH_SIZE: 500,
       EMAIL_SENDER_ALLOWED_DOMAINS: ['avisa.gov.st'],
       ADMIN_TEST_SEND_DAILY_LIMIT: 10,
       LIMIT_REQUESTS_PER_MINUTE: 600,

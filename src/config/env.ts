@@ -232,6 +232,30 @@ const limitsSchema = {
   LIMIT_MESSAGES_PER_RECIPIENT_PER_HOUR: wholeNumber(1, 100_000).default(10),
 };
 
+/**
+ * Data retention (T4.3, docs/data-protection.md). Content is kept CONTENT_RETENTION_DAYS
+ * (below); then the worker's purge job nulls it and replaces the recipient with its
+ * masked form and an HMAC-SHA256 under RECIPIENT_HASH_KEY.
+ */
+const retentionSchema = {
+  // 32 random bytes, base64 (openssl rand -base64 32). Optional here: without it the
+  // worker does not purge (and logs an alert). Never change it once set: the hashes
+  // already stored could no longer be matched.
+  RECIPIENT_HASH_KEY: z
+    .string()
+    .refine(
+      (value) => /^[A-Za-z0-9+/]+={0,2}$/.test(value) && Buffer.from(value, 'base64').length === 32,
+      {
+        error: 'must be 32 bytes in base64 (e.g. openssl rand -base64 32)',
+      },
+    )
+    .optional(),
+  // UTC. Daily at 03:30 by default: off-peak.
+  RETENTION_PURGE_CRON: cronExpression.default('30 3 * * *'),
+  // Notifications purged per transaction.
+  RETENTION_PURGE_BATCH_SIZE: wholeNumber(1, 10_000).default(500),
+};
+
 const INSTITUTION_API_GROUP = [
   'INSTITUTION_API_KEY',
   'PDI_CONSUMER_KEY',
@@ -245,6 +269,7 @@ const envSchema = z
     ...webhookSchema,
     ...adminSchema,
     ...limitsSchema,
+    ...retentionSchema,
     NODE_ENV: z
       .enum(['development', 'test', 'production'], {
         error: 'must be one of: development, test, production',
@@ -265,7 +290,8 @@ const envSchema = z
       .string({ error: 'is required' })
       .regex(/^postgres(ql)?:\/\/\S+$/, 'must be a PostgreSQL connection URL (postgresql://...)'),
     // Days a notification's content (variables, rendered text) is kept before the
-    // retention purge (T4.3) deletes it. The delivery record stays.
+    // retention purge (T4.3) nulls it and masks the recipient. The delivery record stays.
+    // PROVISIONAL: the retention period is still to be decided (README).
     CONTENT_RETENTION_DAYS: z.coerce
       .number({ error: 'must be a whole number of days between 1 and 3650' })
       .int('must be a whole number of days between 1 and 3650')

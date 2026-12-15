@@ -61,7 +61,8 @@ const DECIMAL = /^(-?)(\d+)(?:\.(\d+))?$/;
  */
 export function formatNumber(value: number): string {
   const match = Number.isFinite(value) ? DECIMAL.exec(String(value)) : null;
-  if (match === null) throw new RangeError(`cannot format ${String(value)}`);
+  // Never the value in the message: it is a variable, i.e. message content.
+  if (match === null) throw new RangeError('cannot format this number');
   const [, sign = '', integer = '', fraction] = match;
   const whole = groupThousands(`${sign}${integer}`);
   return fraction === undefined ? whole : `${whole},${fraction}`;
@@ -77,7 +78,7 @@ export function formatMoney(amount: number | string): string {
   const match = typeof text === 'string' ? DECIMAL.exec(text.trim()) : null;
   const [, sign = '', integer = '', fraction = ''] = match ?? [];
   if (match === null || fraction.length > 2) {
-    throw new RangeError(`not an amount with at most two decimals: ${String(amount)}`);
+    throw new RangeError('not an amount with at most two decimals');
   }
   const cents = fraction.padEnd(2, '0');
   // "-0.00" reads oddly: zero has no sign.

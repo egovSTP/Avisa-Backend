@@ -26,6 +26,10 @@
  * are set, a pg-boss schedule (INSTITUTION_SYNC_CRON, UTC) refreshes the institutions
  * cache from the Institutions API.
  *
+ * Retention (T4.3): a pg-boss schedule (RETENTION_PURGE_CRON, UTC) purges the content of
+ * notifications past their retention and masks their recipients, keeping a keyed hash
+ * (RECIPIENT_HASH_KEY; without it nothing is purged and an alert is logged).
+ *
  * Health: /health/live and /health/ready on WORKER_HEALTH_PORT (database, queue, and the
  * SMTP login when e-mail is real). The SMTP login is also checked once at start; a failure
  * is logged as an alert and makes the worker not ready, but does not stop SMS.
@@ -59,6 +63,8 @@ import type { ReadinessCheck } from './modules/health/service.js';
 import { workerHealthServer } from './modules/health/worker-server.js';
 import { webhookProcessor } from './modules/webhooks/processor.js';
 import { webhookRecorder } from './modules/webhooks/recorder.js';
+import { retentionPurge } from './modules/retention/purge.js';
+import { parseRecipientHashKey } from './modules/retention/recipient-hash.js';
 import { pgWebhookRepository } from './modules/webhooks/repository.js';
 import { parseMasterKey } from './modules/webhooks/secrets.js';
 import { httpWebhookSender } from './modules/webhooks/sender.js';
@@ -71,6 +77,7 @@ import {
 import { institutionSync } from './modules/institutions/sync.js';
 import type { DeliveryChannel } from './queue/delivery-queue.js';
 import { startDeliveryWorkers, type DeliveryWorkerConfig } from './queue/delivery-workers.js';
+import { startRetentionPurge } from './queue/retention-purge-worker.js';
 import { pgBossWebhookQueue } from './queue/webhook-queue.js';
 import { startWebhookWorkers } from './queue/webhook-workers.js';
 
@@ -185,8 +192,8 @@ const connections =
   (webhooksEnabled ? env.WEBHOOK_CONCURRENCY : 0) +
   // The bounce job: its advisory lock, and the transaction of the bounce it handles.
   (bounces === null ? 0 : 2) +
-  // The institutions sync (T4.1): one transaction at a time.
-  1 +
+  // The institutions sync (T4.1) and the retention purge (T4.3): one transaction each.
+  2 +
   2;
 const pool = createPool({
   databaseUrl: env.DATABASE_URL,
@@ -198,7 +205,7 @@ const queue = createQueueRuntime({
   databaseUrl: env.DATABASE_URL,
   applicationName: 'avisa-worker-queue',
   logger,
-  // schedule: the cron of the institutions sync (T4.1).
+  // schedule: the crons of the institutions sync (T4.1) and the retention purge (T4.3).
   boss: { supervise: true, schedule: true },
 });
 
@@ -330,6 +337,17 @@ const institutions =
     ? null
     : institutionSync({ pool, source: institutionApiClient(institutionApi), logger });
 
+// The retention purge (T4.3): needs the key of the recipient hashes.
+const purge =
+  env.RECIPIENT_HASH_KEY === undefined
+    ? null
+    : retentionPurge({
+        pool,
+        key: parseRecipientHashKey(env.RECIPIENT_HASH_KEY),
+        logger,
+        batchSize: env.RETENTION_PURGE_BATCH_SIZE,
+      });
+
 queue.start();
 queue
   .started()
@@ -350,6 +368,7 @@ queue
       );
     }
     await startInstitutionSync(boss, institutions, env.INSTITUTION_SYNC_CRON, logger);
+    await startRetentionPurge(boss, purge, env.RETENTION_PURGE_CRON, logger);
     return started;
   })
   .then((started) => {

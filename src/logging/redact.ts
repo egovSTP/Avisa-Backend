@@ -12,6 +12,10 @@
  * UUIDs and IP addresses are left alone, while other long digit runs (a payment
  * reference, say) are masked too: masking too much is the safe side.
  * Numbers that are not strings (durations, counts, status codes) are never touched.
+ *
+ * PostgreSQL errors (pg's DatabaseError) lose detail, where and internalQuery: a check
+ * violation's detail is "Failing row contains (...)", the whole row, message text
+ * included, which no pattern could mask. Their code, constraint, table and column stay.
  */
 
 export const REDACTED = '[REDACTED]';
@@ -30,7 +34,17 @@ const SECRET_FIELDS = new Set([
   'set-cookie',
 ]);
 
+/** Fields of a PostgreSQL error that may quote row values or SQL. */
+const DATABASE_ERROR_FIELDS = new Set(['detail', 'where', 'internalQuery']);
+
 const MAX_DEPTH = 10;
+
+/** pg's DatabaseError, recognised by shape: a severity and a five-character SQLSTATE. */
+export function isDatabaseError(value: unknown): value is Error & { code: string } {
+  if (!(value instanceof Error)) return false;
+  const { severity, code } = value as { severity?: unknown; code?: unknown };
+  return typeof severity === 'string' && typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code);
+}
 
 const EMAIL =
   /([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})/g;
@@ -93,8 +107,12 @@ function redactValue(
       Object.assign(source, { name: value.name, message: value.message, stack: value.stack });
     }
     const copy: Record<string, unknown> = {};
+    const databaseError = isDatabaseError(value);
     for (const [field, fieldValue] of Object.entries(source)) {
-      copy[field] = redactValue(fieldValue, field, seen, depth + 1);
+      copy[field] =
+        databaseError && DATABASE_ERROR_FIELDS.has(field) && fieldValue !== undefined
+          ? REDACTED
+          : redactValue(fieldValue, field, seen, depth + 1);
     }
     if (value instanceof Error && value.cause !== undefined) {
       copy.cause = redactValue(value.cause, 'cause', seen, depth + 1);

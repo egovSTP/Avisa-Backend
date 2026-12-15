@@ -465,6 +465,23 @@ PostgreSQL advisory lock), with [imapflow](https://imapflow.com) and
 
 Without `BOUNCE_IMAP_HOST` no bounce is read, and e-mails stay `sent`.
 
+**Data retention** (T4.3, [docs/data-protection.md](docs/data-protection.md)). Each
+notification gets its purge date when it is created: `CONTENT_RETENTION_DAYS` later.
+**The period is still to be decided: the default of 90 days is provisional.** Every day at
+`RETENTION_PURGE_CRON` (03:30 UTC by default), the worker's `retention-purge` job finds
+what is due. In batches of `RETENTION_PURGE_BATCH_SIZE` it does three things:
+
+- nulls the content (variables, texts, subject, HTML) and the diagnostic of its bounces;
+- replaces the recipient's phone and e-mail with their masked forms (`23***45`,
+  `j***@example.org`);
+- stores an HMAC-SHA256 of each under `RECIPIENT_HASH_KEY`.
+
+The delivery record stays. Each batch commits on its own, so a run that stops leaves the
+rest for the next, and a second run changes nothing. It logs counts only. Without
+`RECIPIENT_HASH_KEY` nothing is purged, and the worker logs an alert. Never change that key
+once set. To answer "what was sent to this number?", before or after the purge:
+`npm run recipients:lookup -- --phone "991 2345"` (or `--email`).
+
 **Worker health.** The worker serves `/health/live` and `/health/ready` on
 `WORKER_HEALTH_PORT` (default 4001): database, queue and, with SMTP, the login (connect,
 STARTTLS, log in; a result is reused for 60 s, a failure for 15 s). The login is also
@@ -612,7 +629,11 @@ export function notificationsFeature(service: NotificationService): Feature {
 request. The redaction layer ([src/logging/redact.ts](src/logging/redact.ts)) masks
 phone numbers (`99***45`) and e-mail addresses (`j***@example.org`) in every string,
 and replaces `Authorization`, `X-API-Key`, `X-JWT-Assertion` and `X-PDI-Gateway-Secret` headers and any field named `body`,
-`text`, `html` or `variables`. Request bodies are never logged.
+`text`, `html` or `variables`. A PostgreSQL error loses `detail`, `where` and
+`internalQuery`, which can quote a whole row. Request bodies are never logged. What pg-boss
+keeps of a failed job is only the error's name, code and masked message
+([src/queue/job-errors.ts](src/queue/job-errors.ts)). The rules and the test that checks
+them on a full flow are in [docs/data-protection.md](docs/data-protection.md).
 
 **Shutdown.** On SIGTERM or SIGINT, `/health/ready` turns 503, the server stops
 accepting connections and waits for the requests in flight, then pg-boss and the
@@ -650,6 +671,7 @@ Integration tests need Docker: they start their own PostgreSQL 19 with Testconta
 | `templates:seed`            | Add the two example templates to a system (not in production)           |
 | `admin`                     | Bootstrap: institutions sync, first systems and senders (audited)       |
 | `webhook-secrets`           | Issue, rotate, list and revoke a system's webhook signing secrets       |
+| `recipients:lookup`         | What Avisa sent to a phone or address, before and after the purge       |
 | `senders:seed`              | Add the `UNITEL_SENDERS` Sender IDs; `-- --system <name>` assigns them  |
 | `db:migrate`                | Apply pending migrations (`prisma migrate deploy`, as avisa_migrator)   |
 | `db:migrate:dev`            | Create and apply a migration from `prisma/schema.prisma` (development)  |
@@ -667,7 +689,7 @@ src/
   server.ts        API entry point: wiring, listen, graceful shutdown
   worker.ts        worker entry point
   config/          environment validation (env.ts)
-  cli/             operator commands (admin.ts, api-keys.ts, seed-templates.ts, webhook-secrets.ts)
+  cli/             operator commands (admin.ts, api-keys.ts, recipient-lookup.ts, webhook-secrets.ts, ...)
   http/            errors (AppError), problem+json, OpenAPI, zod with pt-PT messages
   logging/         winston logger, request context, redaction
   modules/<feature>/{routes,service,repository,schemas}.ts
@@ -689,6 +711,7 @@ Dockerfile         one image for the API (default command) and the worker
 docs/
   ci.md            the CI pipeline and branch protection settings
   data-model.md    tables, ER diagram, privileges and retention
+  data-protection.md  personal data inventory, masking, the retention purge, data subject requests
   webhooks.md      status webhooks, for the teams of the calling systems (pt-PT)
   adr/             architecture decision records
   proposal/        the original proposal (v1.0)

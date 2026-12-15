@@ -16,6 +16,7 @@ import type { JobWithMetadata, PgBoss, WorkOptions } from 'pg-boss';
 import type { Logger } from '../logging/logger.js';
 import type { DeliveryProcessor } from '../modules/deliveries/processor.js';
 import { DELIVERY_QUEUES, type DeliveryChannel, type DeliveryJob } from './delivery-queue.js';
+import { safeJobHandler } from './job-errors.js';
 
 export const DEAD_LETTER_QUEUE = 'deliver-dead';
 
@@ -64,11 +65,12 @@ export async function startDeliveryWorkers(
     await boss.work<DeliveryJob, undefined, WorkWithMetadata>(
       queue,
       { includeMetadata: true, batchSize: 1, localConcurrency: settings.concurrency, ...polling },
-      async (jobs: JobWithMetadata<DeliveryJob>[]) => {
+      // A failed run's error is stored by pg-boss: only its redacted name and message.
+      safeJobHandler(async (jobs: JobWithMetadata<DeliveryJob>[]) => {
         for (const job of jobs) {
           await processor.process(job);
         }
-      },
+      }),
     );
     started.push(channel);
     logger.info('delivery worker started', {
@@ -78,10 +80,14 @@ export async function startDeliveryWorkers(
     });
   }
 
-  await boss.work<DeliveryJob>(DEAD_LETTER_QUEUE, { batchSize: 1, ...polling }, async (jobs) => {
-    for (const job of jobs) {
-      await processor.processDeadLetter(job);
-    }
-  });
+  await boss.work<DeliveryJob>(
+    DEAD_LETTER_QUEUE,
+    { batchSize: 1, ...polling },
+    safeJobHandler(async (jobs) => {
+      for (const job of jobs) {
+        await processor.processDeadLetter(job);
+      }
+    }),
+  );
   return started;
 }
