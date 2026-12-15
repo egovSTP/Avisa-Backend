@@ -1,5 +1,6 @@
 /**
- * The inbox items (T6.1): written by the inapp channel inside its delivery's transaction.
+ * The inbox items (T6.1): written by the inapp channel inside its delivery's transaction,
+ * or, for a group (T6.2), in chunks of their own while the delivery is held.
  * Reading, counting and marking as read come with the /me API (T6.3).
  */
 import type pg from 'pg';
@@ -16,12 +17,27 @@ export interface NewInboxItem {
   priority: InboxPriority;
 }
 
+/** The same item for many people: a chunk of a group's fan-out. */
+export type NewInboxItems = Omit<NewInboxItem, 'userId'> & { userIds: readonly string[] };
+
 export interface InboxRepository {
   /**
    * Stores the item, or finds the one already stored for this notification and person (a
    * run repeated after its commit was lost): never two. `created` is false in that case.
    */
   insert(client: pg.PoolClient, item: NewInboxItem): Promise<{ id: string; created: boolean }>;
+  /**
+   * Stores one item per person, skipping those who already have one for this notification
+   * (a fan-out resumed after a crash). Returns the items created now.
+   */
+  insertMany(
+    client: pg.PoolClient,
+    items: NewInboxItems,
+  ): Promise<{ id: string; userId: string }[]>;
+  /** How many people have an item for the notification. */
+  countForNotification(client: pg.PoolClient, notificationId: string): Promise<number>;
+  /** Records on the delivery how many people it reached (T6.2). */
+  recordRecipientCount(client: pg.PoolClient, deliveryId: string, count: number): Promise<void>;
 }
 
 export function pgInboxRepository(): InboxRepository {
@@ -51,6 +67,43 @@ export function pgInboxRepository(): InboxRepository {
       const row = existing.rows[0];
       if (row === undefined) throw new Error('inbox item neither inserted nor found');
       return { id: row.id, created: false };
+    },
+
+    async insertMany(client, items) {
+      if (items.userIds.length === 0) return [];
+      const { rows } = await client.query<{ id: string; user_id: string }>(
+        `INSERT INTO inbox_items (user_id, notification_id, system_id, title, body, link, priority)
+         SELECT u.user_id, $2, $3, $4, $5, $6, $7
+           FROM unnest($1::text[]) WITH ORDINALITY AS u (user_id, n)
+          ORDER BY u.n
+         ON CONFLICT (notification_id, user_id) DO NOTHING
+         RETURNING id, user_id`,
+        [
+          items.userIds,
+          items.notificationId,
+          items.systemId,
+          items.title,
+          items.body,
+          items.link,
+          items.priority,
+        ],
+      );
+      return rows.map((row) => ({ id: row.id, userId: row.user_id }));
+    },
+
+    async countForNotification(client, notificationId) {
+      const { rows } = await client.query<{ count: number }>(
+        'SELECT count(*)::int AS count FROM inbox_items WHERE notification_id = $1',
+        [notificationId],
+      );
+      return rows[0]?.count ?? 0;
+    },
+
+    async recordRecipientCount(client, deliveryId, count) {
+      await client.query(
+        'UPDATE deliveries SET recipient_count = $2, updated_at = now() WHERE id = $1',
+        [deliveryId, count],
+      );
     },
   };
 }

@@ -106,6 +106,61 @@ describe('the notification request', () => {
     expect(pointers({ ...smsText, systemId: 'outro' })).toEqual(['/systemId']);
   });
 
+  describe('a group recipient (T6.2)', () => {
+    const toGroup = {
+      channels: ['inapp'],
+      recipient: { group: { role: 'gestor' } },
+      text: { inapp: 'Pagamento recebido.' },
+    };
+
+    it('accepts a role, with or without an institution', () => {
+      expect(pointers(toGroup)).toEqual([]);
+      const result = parse({
+        ...toGroup,
+        recipient: { group: { role: 'gestor', institutionId: '  dgrn ' } },
+      });
+      expect(result.success && result.data.recipient.group).toEqual({
+        role: 'gestor',
+        institutionId: 'dgrn',
+      });
+    });
+
+    it('takes the inapp channel only: no SMS or e-mail to groups', () => {
+      expect(
+        pointers({
+          ...toGroup,
+          channels: ['inapp', 'sms'],
+          text: { inapp: 'a', sms: 'a' },
+        }),
+      ).toEqual(['/channels/1', '/recipient/phone']);
+      expect(
+        pointers({
+          ...toGroup,
+          channels: ['email'],
+          text: { emailSubject: 'a', emailText: 'a' },
+        }),
+      ).toEqual(['/channels/0', '/recipient/email']);
+    });
+
+    it('stands alone: no user id, phone or e-mail with it', () => {
+      expect(
+        pointers({ ...toGroup, recipient: { group: { role: 'gestor' }, userId: 'u-1' } }),
+      ).toEqual(['/recipient/userId']);
+    });
+
+    it('refuses a malformed group', () => {
+      expect(pointers({ ...toGroup, recipient: { group: { role: '' } } })).toEqual([
+        '/recipient/group/role',
+      ]);
+      expect(pointers({ ...toGroup, recipient: { group: { role: 'a\nb' } } })).toEqual([
+        '/recipient/group/role',
+      ]);
+      expect(
+        pointers({ ...toGroup, recipient: { group: { role: 'gestor', members: ['u-1'] } } }),
+      ).toEqual(['/recipient/group/members']);
+    });
+  });
+
   it('refuses an e-mail subject with a line break (header injection)', () => {
     expect(
       pointers({

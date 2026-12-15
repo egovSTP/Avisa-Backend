@@ -72,6 +72,38 @@ const emailSchema = z
   .transform((value) => value.toLowerCase())
   .openapi({ type: 'string', format: 'email', example: 'joana@example.org' });
 
+/** A group of people in Autentica (T6.2): inapp only. */
+const groupSchema = z
+  .strictObject({
+    role: z
+      .string()
+      .min(1)
+      .max(255)
+      .regex(/^[^\p{Cc}]*$/u, 'Não pode ter quebras de linha nem caracteres de controlo.')
+      .openapi({
+        description:
+          'Um perfil (role de cliente) do cliente do próprio sistema no Autentica, por exemplo ' +
+          'gestor. Recebem as pessoas com esse perfil, dado diretamente ou por grupo.',
+        example: 'gestor',
+      }),
+    institutionId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .optional()
+      .openapi({
+        description:
+          'A instituição dessas pessoas; por omissão, a do sistema. Outra instituição só com ' +
+          'autorização da administração do Avisa.',
+      }),
+  })
+  .openapi('NotificationGroup', {
+    description:
+      'As pessoas da instituição com o perfil do sistema no Autentica, no momento do envio. ' +
+      'Só para o canal inapp: cada pessoa recebe a notificação na sua caixa.',
+  });
+
 const recipientSchema = z
   .strictObject({
     phone: phoneSchema.optional(),
@@ -82,15 +114,13 @@ const recipientSchema = z
       .max(255)
       .optional()
       .openapi({ description: 'Identificador do utilizador no Autentica (canal inapp).' }),
-    group: z
-      .unknown()
-      .optional()
-      .openapi({ description: 'Fase 2: ainda não disponível; um pedido com group é recusado.' }),
+    group: groupSchema.optional(),
   })
   .openapi('NotificationRecipient', {
     description:
-      'Cada canal pedido precisa do seu campo: sms → phone, email → email, inapp → userId. ' +
-      'Os campos de canais não pedidos não são guardados.',
+      'Cada canal pedido precisa do seu campo: sms → phone, email → email, inapp → userId ' +
+      'ou group. Os campos de canais não pedidos não são guardados. Com group, o único ' +
+      'canal é inapp e não se indica mais nenhum destinatário.',
   });
 
 const templateRefSchema = z
@@ -220,12 +250,26 @@ export const createNotificationBodySchema = z
 
     const { recipient } = body;
     if (recipient.group !== undefined) {
-      issue(['recipient', 'group'], 'O envio a grupos ainda não está disponível.');
+      // No bulk SMS or e-mail: a group is reached in the inbox only (T6.2).
+      body.channels.forEach((channel, index) => {
+        if (channel !== 'inapp') {
+          issue(
+            ['channels', index],
+            'Um grupo só recebe notificações na aplicação (canal inapp): o envio de SMS e de ' +
+              'e-mail a grupos não está disponível.',
+          );
+        }
+      });
+      for (const field of ['userId', 'phone', 'email'] as const) {
+        if (recipient[field] !== undefined) {
+          issue(['recipient', field], 'Indique um grupo (group) ou outro destinatário, não ambos.');
+        }
+      }
     }
     const needs: Record<Channel, [keyof typeof recipient, unknown]> = {
       sms: ['phone', recipient.phone],
       email: ['email', recipient.email],
-      inapp: ['userId', recipient.userId],
+      inapp: ['userId', recipient.userId ?? recipient.group],
     };
     for (const channel of new Set(body.channels)) {
       const [field, value] = needs[channel];
@@ -296,6 +340,14 @@ export const notificationViewSchema = z
         lastError: z.string().nullable().openapi({
           description: 'Código e motivo curto do último erro do fornecedor; nunca o conteúdo.',
         }),
+        recipients: z
+          .int()
+          .nullable()
+          .openapi({
+            description:
+              'Só inapp: quantas pessoas receberam a notificação na caixa (1 para um userId, os ' +
+              'membros alcançados para um grupo); null enquanto não for entregue.',
+          }),
         createdAt: z.iso.datetime(),
         sentAt: timestamp.openapi({ description: 'Aceite pelo fornecedor.' }),
         deliveredAt: timestamp.openapi({ description: 'Entrega confirmada pelo fornecedor.' }),

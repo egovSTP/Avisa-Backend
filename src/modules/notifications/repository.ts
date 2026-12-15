@@ -17,6 +17,8 @@ export interface NewNotification {
   recipientPhone: string | null;
   recipientEmail: string | null;
   recipientUserId: string | null;
+  /** A group recipient (T6.2): its client, role and institution; never its members. */
+  recipientGroup?: { clientId: string; role: string; institutionId: string } | null;
   templateVersionId: string | null;
   callbackUrl: string | null;
   /** An admin test send (T4.1): who asked for it. Absent or null for a system's request. */
@@ -62,6 +64,8 @@ export interface DeliveryRecord {
   attempts: number;
   smsParts: number | null;
   lastError: string | null;
+  /** inapp only: the people reached (T6.2). */
+  recipientCount: number | null;
   createdAt: Date;
   sentAt: Date | null;
   deliveredAt: Date | null;
@@ -77,7 +81,18 @@ export interface NotificationRecord {
   deliveries: DeliveryRecord[];
 }
 
+/** What a system's group recipients depend on (T6.2). */
+export interface GroupSettings {
+  institutionId: string;
+  /** The clientId of the system's Keycloak client; null: no groups. */
+  autenticaClientId: string | null;
+  /** Other institutions the admin API granted it. */
+  groupInstitutionIds: string[];
+}
+
 export interface NotificationRepository {
+  /** The system's group settings; null if the system does not exist. */
+  findGroupSettings(systemId: string): Promise<GroupSettings | null>;
   findByIdempotencyKey(systemId: string, key: string): Promise<KeyMatch | null>;
   /** The system's notification with this id; null for another system's or none. */
   findForSystem(systemId: string, id: string): Promise<NotificationRecord | null>;
@@ -110,6 +125,7 @@ interface DeliveryRow {
   attempts: number;
   sms_parts: number | null;
   last_error: string | null;
+  recipient_count: number | null;
   created_at: Date;
   sent_at: Date | null;
   delivered_at: Date | null;
@@ -119,6 +135,26 @@ interface DeliveryRow {
 
 export function pgNotificationRepository(db: Queryable): NotificationRepository {
   return {
+    async findGroupSettings(systemId) {
+      const { rows } = await db.query<{
+        institution_id: string;
+        autentica_client_id: string | null;
+        group_institution_ids: string[];
+      }>(
+        `SELECT institution_id, autentica_client_id, group_institution_ids
+           FROM systems WHERE id = $1`,
+        [systemId],
+      );
+      const row = rows[0];
+      return row === undefined
+        ? null
+        : {
+            institutionId: row.institution_id,
+            autenticaClientId: row.autentica_client_id,
+            groupInstitutionIds: row.group_institution_ids,
+          };
+    },
+
     async findByIdempotencyKey(systemId, key) {
       const { rows } = await db.query<{ id: string; request_hash: string }>(
         'SELECT id, request_hash FROM notifications WHERE system_id = $1 AND idempotency_key = $2',
@@ -142,7 +178,7 @@ export function pgNotificationRepository(db: Queryable): NotificationRepository 
 
       // Channels in the enum's order: sms, email, inapp.
       const deliveries = await db.query<DeliveryRow>(
-        `SELECT id, channel, status, attempts, sms_parts, last_error,
+        `SELECT id, channel, status, attempts, sms_parts, last_error, recipient_count,
                 created_at, sent_at, delivered_at, failed_at, updated_at
            FROM deliveries WHERE notification_id = $1 ORDER BY channel`,
         [id],
@@ -161,6 +197,7 @@ export function pgNotificationRepository(db: Queryable): NotificationRepository 
           attempts: d.attempts,
           smsParts: d.sms_parts,
           lastError: d.last_error,
+          recipientCount: d.recipient_count,
           createdAt: d.created_at,
           sentAt: d.sent_at,
           deliveredAt: d.delivered_at,
@@ -175,8 +212,9 @@ export function pgNotificationRepository(db: Queryable): NotificationRepository 
         `INSERT INTO notifications (system_id, idempotency_key, request_hash, reference,
                                     recipient_phone, recipient_email, recipient_user_id,
                                     template_version_id, callback_url, is_test,
-                                    test_requested_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text IS NOT NULL, $10)
+                                    test_requested_by, recipient_group_client_id,
+                                    recipient_group_role, recipient_group_institution_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text IS NOT NULL, $10, $11, $12, $13)
          ON CONFLICT (system_id, idempotency_key) DO NOTHING
          RETURNING id`,
         [
@@ -190,6 +228,9 @@ export function pgNotificationRepository(db: Queryable): NotificationRepository 
           n.templateVersionId,
           n.callbackUrl,
           n.testRequestedBy ?? null,
+          n.recipientGroup?.clientId ?? null,
+          n.recipientGroup?.role ?? null,
+          n.recipientGroup?.institutionId ?? null,
         ],
       );
       return rows[0]?.id ?? null;

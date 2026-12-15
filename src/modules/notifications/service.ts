@@ -21,6 +21,11 @@
  *      limit, 429 and everything rolls back. A repeat (step 1, or a concurrent request
  *      with the same key) never reaches them, so it never counts.
  *
+ * A group recipient (T6.2, inapp only) is checked before anything else is: the system must
+ * have its Keycloak client (autentica_client_id, else 400), and the group's institution
+ * must be its own or one the admin API granted it (else 403). Only the group is stored
+ * (client, role, institution); the worker resolves its members when it delivers.
+ *
  * The system is always the authenticated one (principal), never one from the request.
  */
 import { createHash, randomUUID } from 'node:crypto';
@@ -31,6 +36,7 @@ import type { SystemPrincipal } from '../../auth/principal.js';
 import { withTransaction } from '../../db/transaction.js';
 import {
   ConflictError,
+  ForbiddenError,
   NotFoundError,
   ValidationError,
   type FieldError,
@@ -83,6 +89,11 @@ export interface NotificationServiceDeps {
   limits?: UsageLimits;
   /** INAPP_LINK_DOMAINS: where an in-app link may point (T6.1); default gov.st. */
   inappLinkDomains?: readonly string[];
+  /**
+   * Group recipients are configured (AUTENTICA_ADMIN_CLIENT_ID and _SECRET, T6.2): without
+   * them the worker could not resolve a group, so a request to one is refused (400).
+   */
+  groupsEnabled?: boolean;
 }
 
 export interface SubmitResult {
@@ -145,6 +156,13 @@ function toAccepted(record: NotificationRecord): NotificationAccepted {
   };
 }
 
+/** The group stored with a notification (T6.2). */
+interface StoredGroup {
+  clientId: string;
+  role: string;
+  institutionId: string;
+}
+
 function iso(date: Date | null): string | null {
   return date === null ? null : date.toISOString();
 }
@@ -161,6 +179,7 @@ function toView(record: NotificationRecord): NotificationView {
       attempts: d.attempts,
       smsParts: d.smsParts,
       lastError: d.lastError,
+      recipients: d.recipientCount,
       createdAt: d.createdAt.toISOString(),
       sentAt: iso(d.sentAt),
       deliveredAt: iso(d.deliveredAt),
@@ -188,6 +207,47 @@ export function notificationService(deps: NotificationServiceDeps): Notification
           `(${String(limit)} caracteres, sem acentos). Encurte o texto: não é cortado.`,
       ),
     ]);
+  }
+
+  /**
+   * The group the system may send to, or 400/403 (T6.2). The client is always the
+   * system's own (never from the request); the institution defaults to the system's.
+   */
+  async function authorizeGroup(
+    principal: SystemPrincipal,
+    group: NonNullable<NotificationRequest['recipient']['group']>,
+  ): Promise<StoredGroup> {
+    if (deps.groupsEnabled !== true) {
+      throw new ValidationError([
+        fieldError(
+          '/recipient/group',
+          'O envio a grupos não está configurado neste Avisa: falta a ligação ao Autentica.',
+        ),
+      ]);
+    }
+    const settings = await notifications.findGroupSettings(principal.systemId);
+    if (settings?.autenticaClientId == null) {
+      throw new ValidationError([
+        fieldError(
+          '/recipient/group',
+          'Este sistema não está ligado a um cliente do Autentica, por isso não pode enviar a ' +
+            'grupos. Peça à administração do Avisa que indique o cliente do sistema ' +
+            '(autenticaClientId).',
+        ),
+      ]);
+    }
+    const institutionId = group.institutionId ?? settings.institutionId;
+    if (
+      institutionId !== settings.institutionId &&
+      !settings.groupInstitutionIds.includes(institutionId)
+    ) {
+      throw new ForbiddenError(
+        `Este sistema só pode enviar a grupos da sua instituição (${settings.institutionId}). ` +
+          `Para enviar às pessoas da instituição ${institutionId}, peça autorização à ` +
+          'administração do Avisa.',
+      );
+    }
+    return { clientId: settings.autenticaClientId, role: group.role, institutionId };
   }
 
   /** The original notification for a key already used, or 409 for another request. */
@@ -395,6 +455,8 @@ export function notificationService(deps: NotificationServiceDeps): Notification
     reference: string | null;
     channels: Channel[];
     recipient: { phone: string | null; email: string | null; userId: string | null };
+    /** A group recipient (T6.2): stored instead of the members. */
+    group?: StoredGroup | null;
     callbackUrl: string | null;
     accepted: Plan;
     /** A test send from the admin panel: who asked for it. */
@@ -424,6 +486,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       email: channels.includes('email') ? recipient.email : null,
       userId: channels.includes('inapp') ? recipient.userId : null,
     };
+    const group = channels.includes('inapp') ? (input.group ?? null) : null;
 
     const stored = await withTransaction(deps.pool, async (client) => {
       await limits?.lock(client, input.systemId);
@@ -436,6 +499,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
         recipientPhone: kept.phone,
         recipientEmail: kept.email,
         recipientUserId: kept.userId,
+        recipientGroup: group,
         templateVersionId: accepted.templateVersionId,
         callbackUrl: input.callbackUrl,
         testRequestedBy: input.testRequestedBy,
@@ -512,6 +576,10 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       const existing = await notifications.findByIdempotencyKey(systemId, idempotencyKey);
       if (existing !== null) return repeat(principal, idempotencyKey, existing, hash);
 
+      const group =
+        request.recipient.group === undefined
+          ? null
+          : await authorizeGroup(principal, request.recipient.group);
       const accepted = await plan(principal, request);
       const channels = [...new Set(request.channels)];
       const stored = await store({
@@ -526,6 +594,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
           email: request.recipient.email ?? null,
           userId: request.recipient.userId ?? null,
         },
+        group,
         callbackUrl: request.callbackUrl ?? null,
         accepted,
         testRequestedBy: null,
@@ -543,6 +612,10 @@ export function notificationService(deps: NotificationServiceDeps): Notification
         system: principal.systemName,
         channels,
         template: request.template?.key ?? null,
+        // The role and institution only: never who is in the group.
+        ...(group === null
+          ? {}
+          : { group: { role: group.role, institution: group.institutionId } }),
         ...(stored.suppressed ? { suppressed: ['email'] } : {}),
       });
       return {

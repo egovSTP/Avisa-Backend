@@ -154,6 +154,12 @@ model System {
   requestsPerMinuteLimit Int?             @map("requests_per_minute_limit")
   /// Notifications to one recipient (phone, e-mail or user id) per hour (sliding).
   recipientHourlyLimit   Int?             @map("recipient_hourly_limit")
+  /// The clientId of the system's Keycloak client in Autentica (T6.2): its client roles are
+  /// the groups it may send to. Null: the system cannot send to groups.
+  autenticaClientId      String?          @map("autentica_client_id")
+  /// Institutions other than its own whose groups the system may send to (T6.2), granted
+  /// through the admin API. Hand-written: NOT NULL, no blanks, never its own institution.
+  groupInstitutionIds    String[]         @default([]) @map("group_institution_ids")
   createdAt              DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt              DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -364,6 +370,14 @@ model Notification {
   recipientEmailHash String?          @map("recipient_email_hash")
   /// Autentica user id, for the in-app inbox (Phase 2).
   recipientUserId    String?          @map("recipient_user_id")
+  /// A group recipient (T6.2, inapp only): the people of recipient_group_institution_id
+  /// holding the client role recipient_group_role of the Keycloak client
+  /// recipient_group_client_id (the system's autentica_client_id when accepted). Never
+  /// the members: the worker resolves them and the inbox items are the record.
+  /// CHECK (hand-written): the three together, and alone (no phone, e-mail or user id).
+  recipientGroupClientId      String? @map("recipient_group_client_id")
+  recipientGroupRole          String? @map("recipient_group_role")
+  recipientGroupInstitutionId String? @map("recipient_group_institution_id")
   /// Null for a notification sent as raw text. Must belong to the same system.
   templateVersionId  String?          @map("template_version_id") @db.Uuid
   templateVersion    TemplateVersion? @relation(fields: [templateVersionId, systemId], references: [id, systemId], onDelete: Restrict, onUpdate: Restrict)
@@ -452,6 +466,9 @@ model Delivery {
   lastError         String?        @map("last_error")
   /// Number of SMS parts billed (sms only).
   smsParts          Int?           @map("sms_parts") @db.SmallInt
+  /// People whose inbox got the notification (inapp only, T6.2): 1 for a user id, the
+  /// members reached for a group. Null until the delivery is handled.
+  recipientCount    Int?           @map("recipient_count")
   createdAt         DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
   sentAt            DateTime?      @map("sent_at") @db.Timestamptz(6)
   deliveredAt       DateTime?      @map("delivered_at") @db.Timestamptz(6)
@@ -765,7 +782,8 @@ model AdminAuditLog {
 
 /// One entry in a person's in-app inbox (T6.1): written by the inapp channel when its
 /// delivery is stored, which is when that delivery is delivered. One per notification and
-/// person (a group notification, T6.2, has one per member). The content is a copy of the
+/// person (a group notification, T6.2, has one per member; a group's items are
+/// written in chunks that commit before the delivery does, so a fan-out can resume). The content is a copy of the
 /// notification's in-app content and is purged with it (T4.3): title becomes the
 /// placeholder "Notificação expirada", body and link are nulled.
 /// avisa_app may update only read_at and deleted_at (column privileges).

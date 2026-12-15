@@ -134,6 +134,8 @@ const notifications = notificationService({
   contentRetentionDays: env.CONTENT_RETENTION_DAYS,
   smsMaxParts: env.SMS_MAX_PARTS,
   inappLinkDomains: env.INAPP_LINK_DOMAINS,
+  // Group recipients (T6.2): the worker resolves them with the same credentials.
+  groupsEnabled: env.AUTENTICA_ADMIN_CLIENT_ID !== undefined,
   metrics,
   limits: usageLimits({ defaults: limitDefaultsFromEnv(env), logger }),
 });

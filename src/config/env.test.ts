@@ -111,6 +111,10 @@ describe('parseEnv', () => {
       LIMIT_SMS_PARTS_PER_DAY: 2000,
       LIMIT_EMAILS_PER_DAY: 5000,
       LIMIT_MESSAGES_PER_RECIPIENT_PER_HOUR: 10,
+      AUTENTICA_ADMIN_TIMEOUT_SECONDS: 10,
+      AUTENTICA_INSTITUTION_ATTRIBUTE: 'institutionId',
+      GROUP_CACHE_SECONDS: 300,
+      GROUP_FANOUT_CHUNK_SIZE: 250,
     });
   });
 
@@ -277,6 +281,53 @@ describe('parseEnv', () => {
       expect(parseEnv({ ...production, FRONTEND_URL: 'http://localhost:3000' }).FRONTEND_URL).toBe(
         'http://localhost:3000',
       );
+    });
+  });
+
+  describe('group recipients (T6.2)', () => {
+    const groups = {
+      AUTENTICA_ADMIN_CLIENT_ID: 'avisa-groups',
+      AUTENTICA_ADMIN_CLIENT_SECRET: 'groups-secret',
+    };
+
+    it('is optional, and takes the client id and secret together', () => {
+      expect(parseEnv(valid).AUTENTICA_ADMIN_CLIENT_ID).toBeUndefined();
+      expect(parseEnv({ ...valid, ...groups }).AUTENTICA_ADMIN_CLIENT_ID).toBe('avisa-groups');
+      expect(
+        validationError({ ...valid, AUTENTICA_ADMIN_CLIENT_ID: 'avisa-groups' }).problems,
+      ).toEqual([
+        'AUTENTICA_ADMIN_CLIENT_SECRET: is required with AUTENTICA_ADMIN_CLIENT_ID (group recipients)',
+      ]);
+    });
+
+    it("refuses Autentica's own admin client and Avisa's login client", () => {
+      expect(
+        validationError({ ...valid, ...groups, AUTENTICA_ADMIN_CLIENT_ID: 'iam-portal-admin' })
+          .problems,
+      ).toEqual([
+        "AUTENTICA_ADMIN_CLIENT_ID: must be Avisa's own client, never Autentica's iam-portal-admin",
+      ]);
+      expect(
+        validationError({ ...valid, ...groups, AUTENTICA_ADMIN_CLIENT_ID: 'avisa' }).problems,
+      ).toEqual([
+        'AUTENTICA_ADMIN_CLIENT_ID: must be a client of its own, not the login client AUTENTICA_CLIENT_ID',
+      ]);
+    });
+
+    it('requires an https Admin API URL in production and keeps the settings in range', () => {
+      expect(
+        validationError({
+          ...valid,
+          ...groups,
+          NODE_ENV: 'production',
+          AUTENTICA_ADMIN_URL: 'http://keycloak.internal:8080',
+        }).problems,
+      ).toEqual(['AUTENTICA_ADMIN_URL: must be https in production']);
+      expect(validationError({ ...valid, GROUP_CACHE_SECONDS: '3601' }).problems).toHaveLength(1);
+      expect(validationError({ ...valid, GROUP_FANOUT_CHUNK_SIZE: '0' }).problems).toHaveLength(1);
+      expect(
+        validationError({ ...valid, AUTENTICA_INSTITUTION_ATTRIBUTE: 'has space' }).problems,
+      ).toHaveLength(1);
     });
   });
 });

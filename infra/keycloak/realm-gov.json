@@ -78,6 +78,21 @@
           }
         }
       ]
+    },
+    {
+      "clientId": "avisa-groups",
+      "name": "Avisa (group recipients, read only)",
+      "description": "T6.2: reads the realm through the Admin API with view-users and view-clients only. docs/autentica-groups.md",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "avisa-groups-local-secret",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "frontchannelLogout": false
     }
   ],
   "users": [
@@ -157,6 +172,14 @@
         }
       ],
       "requiredActions": []
+    },
+    {
+      "username": "service-account-avisa-groups",
+      "enabled": true,
+      "serviceAccountClientId": "avisa-groups",
+      "clientRoles": {
+        "realm-management": ["view-users", "view-clients"]
+      }
     }
   ],
   "components": {

@@ -39,6 +39,9 @@ interface LockedRow {
   recipient_phone: string | null;
   recipient_email: string | null;
   recipient_user_id: string | null;
+  recipient_group_client_id: string | null;
+  recipient_group_role: string | null;
+  recipient_group_institution_id: string | null;
   has_content: boolean;
   sms_text: string | null;
   email_subject: string | null;
@@ -86,6 +89,8 @@ export function pgDeliveryRepository(): DeliveryRepository {
                 n.system_id, y.display_name AS system_display_name,
                 y.email_reply_to AS system_email_reply_to, y.email_logo_url AS system_email_logo_url,
                 n.recipient_phone, n.recipient_email, n.recipient_user_id,
+                n.recipient_group_client_id, n.recipient_group_role,
+                n.recipient_group_institution_id,
                 c.notification_id IS NOT NULL AS has_content,
                 c.sms_text, c.email_subject, c.email_text, c.email_html, c.inapp_title, c.inapp_body,
                 c.inapp_link
@@ -124,6 +129,16 @@ export function pgDeliveryRepository(): DeliveryRepository {
           phone: row.recipient_phone,
           email: row.recipient_email,
           userId: row.recipient_user_id,
+          group:
+            row.recipient_group_client_id === null ||
+            row.recipient_group_role === null ||
+            row.recipient_group_institution_id === null
+              ? null
+              : {
+                  clientId: row.recipient_group_client_id,
+                  role: row.recipient_group_role,
+                  institutionId: row.recipient_group_institution_id,
+                },
         },
         smsSenderId: row.sms_sender_id,
         smsSenderName: row.sms_sender_name,

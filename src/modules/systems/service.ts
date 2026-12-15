@@ -7,6 +7,8 @@
  * - the institution must be in the cache and not inactive;
  * - the e-mail sender override must exist and be active;
  * - the default SMS sender must be assigned to the system and active;
+ * - the institutions granted for groups (T6.2) must be in the cache, newly granted ones
+ *   active, and never the system's own institution;
  * - retired is final.
  */
 import type pg from 'pg';
@@ -73,13 +75,46 @@ function uniqueConflict(error: unknown): ConflictError | undefined {
   return undefined;
 }
 
-/** Checks the references a write sets; all problems in one 400. */
+/**
+ * Checks the references a write sets; all problems in one 400. `current` is the system
+ * before an update: its institution and the institutions it was already granted.
+ */
 async function checkReferences(
   db: Queryable,
   systemId: string | null,
   fields: SystemPatch,
+  current?: { institutionId: string; groupInstitutionIds: readonly string[] },
 ): Promise<void> {
   const errors: FieldError[] = [];
+  const ownInstitution = fields.institutionId ?? current?.institutionId;
+  const granted = fields.groupInstitutionIds ?? current?.groupInstitutionIds ?? [];
+  if (fields.groupInstitutionIds !== undefined) {
+    const { rows } = await db.query<{ id: string; status: string }>(
+      'SELECT id, status FROM institutions WHERE id = ANY ($1::text[])',
+      [fields.groupInstitutionIds],
+    );
+    const status = new Map(rows.map((row) => [row.id, row.status]));
+    fields.groupInstitutionIds.forEach((id, index) => {
+      const pointer = `/groupInstitutionIds/${String(index)}`;
+      if (id === ownInstitution) {
+        errors.push(
+          field(pointer, 'É a instituição do próprio sistema: não precisa de autorização.'),
+        );
+      } else if (!status.has(id)) {
+        errors.push(field(pointer, `A instituição «${id}» não existe na lista do Avisa.`));
+      } else if (status.get(id) === INACTIVE && !current?.groupInstitutionIds.includes(id)) {
+        errors.push(field(pointer, `A instituição «${id}» está inativa.`));
+      }
+    });
+  } else if (fields.institutionId !== undefined && granted.includes(fields.institutionId)) {
+    errors.push(
+      field(
+        '/institutionId',
+        'O sistema está autorizado a enviar a grupos desta instituição (groupInstitutionIds): ' +
+          'retire-a dessa lista na mesma alteração.',
+      ),
+    );
+  }
   if (fields.institutionId !== undefined) {
     const { rows } = await db.query<{ status: string }>(
       'SELECT status FROM institutions WHERE id = $1',
@@ -179,14 +214,18 @@ export function systemService(deps: SystemServiceDeps) {
             emailDailyLimit: input.emailDailyLimit ?? null,
             requestsPerMinuteLimit: input.requestsPerMinuteLimit ?? null,
             recipientHourlyLimit: input.recipientHourlyLimit ?? null,
+            autenticaClientId: input.autenticaClientId ?? null,
+            groupInstitutionIds: input.groupInstitutionIds ?? [],
           };
           const { rows } = await client.query<{ id: string }>(
             `INSERT INTO systems (name, display_name, institution_id, wso2_application_id,
                                   wso2_client_id, webhook_url, email_sender_override_id,
                                   email_reply_to, email_logo_url, sms_daily_limit,
                                   email_daily_limit, requests_per_minute_limit,
-                                  recipient_hourly_limit)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id`,
+                                  recipient_hourly_limit, autentica_client_id,
+                                  group_institution_ids)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+             RETURNING id`,
             Object.values(values),
           );
           const id = rows[0]?.id;
@@ -225,7 +264,7 @@ export function systemService(deps: SystemServiceDeps) {
           const changed = Object.fromEntries(
             Object.entries(patch).filter(([key]) => key in diff),
           ) as SystemPatch;
-          await checkReferences(client, id, changed);
+          await checkReferences(client, id, changed, before);
 
           const keys = Object.keys(changed) as (keyof SystemFields)[];
           const assignments = keys.map(

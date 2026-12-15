@@ -63,7 +63,16 @@ export interface DeliveryToSend {
   ambiguousAttempts: number;
   /** The notification's template is flagged high priority (false for raw text). */
   highPriority: boolean;
-  recipient: { phone: string | null; email: string | null; userId: string | null };
+  recipient: {
+    phone: string | null;
+    email: string | null;
+    userId: string | null;
+    /**
+     * A group recipient (T6.2, inapp only): the Keycloak client, its role and the
+     * institution, as stored when the notification was accepted. Never the members.
+     */
+    group?: { clientId: string; role: string; institutionId: string } | null;
+  };
   smsSenderId: string | null;
   /** The SMS Sender ID itself (sms_senders.name), e.g. GOV.ST. */
   smsSenderName: string | null;
