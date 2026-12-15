@@ -813,8 +813,9 @@ model InboxItem {
   @@unique([notificationId, userId])
   /// A person's inbox, newest first.
   @@index([userId, createdAt(sort: Desc), id(sort: Desc)])
-  /// The unread count: an index-only scan on (user_id, read_at IS NULL, deleted_at IS NULL).
-  @@index([userId, readAt, deletedAt])
+  /// The unread count, by system (T6.3): an index-only scan on
+  /// (user_id, read_at IS NULL, deleted_at IS NULL), system_id read from the index.
+  @@index([userId, readAt, deletedAt, systemId])
   /// A person's inbox filtered by system.
   @@index([userId, systemId, createdAt(sort: Desc)])
   @@index([systemId])

@@ -1,0 +1,182 @@
+/**
+ * Reading and changing a person's own inbox (T6.3). Every query is bound to the person
+ * (user_id) and, for a State portal, to its system: an item outside that scope is
+ * treated as if it did not exist. Removed items (deleted_at) are never shown again.
+ */
+import type pg from 'pg';
+import type { InboxPriority } from './repository.js';
+
+/** Whose inbox, and which part of it. */
+export interface InboxScope {
+  userId: string;
+  /** A State portal: only what its system sent. Unset on Avisa-Frontend. */
+  systemId?: string;
+}
+
+/** Keyset position: the last item's created_at (microseconds since the epoch) and id. */
+export interface InboxCursor {
+  createdAtMicros: bigint;
+  id: string;
+}
+
+export interface InboxPageQuery {
+  /** A system key (systems.name); an unknown one matches nothing. */
+  system?: string;
+  unreadOnly: boolean;
+  after: InboxCursor | null;
+  limit: number;
+}
+
+export interface InboxRow {
+  id: string;
+  systemKey: string;
+  systemDisplayName: string;
+  title: string | null;
+  body: string | null;
+  link: string | null;
+  priority: InboxPriority;
+  createdAt: Date;
+  readAt: Date | null;
+  /** Exact, for the cursor: a Date keeps only milliseconds. */
+  createdAtMicros: bigint;
+}
+
+export interface MeInboxRepository {
+  /** Newest first; at most limit + 1 rows, so the caller knows there is a next page. */
+  page(scope: InboxScope, query: InboxPageQuery): Promise<InboxRow[]>;
+  /** Unread, not removed, by system key. */
+  unreadBySystem(scope: InboxScope): Promise<Map<string, number>>;
+  /** False when there is no such item in scope (or it was removed). */
+  markRead(scope: InboxScope, id: string): Promise<boolean>;
+  /** Returns how many items became read. */
+  markAllRead(scope: InboxScope, system: string | undefined): Promise<number>;
+  /** False when there is no such item in scope; true again for one removed already. */
+  remove(scope: InboxScope, id: string): Promise<boolean>;
+}
+
+interface PageRow {
+  id: string;
+  system_key: string;
+  system_display_name: string;
+  title: string | null;
+  body: string | null;
+  link: string | null;
+  priority: InboxPriority;
+  created_at: Date;
+  read_at: Date | null;
+  created_at_us: string;
+}
+
+/** The scope's system, and the optional system key filter, as SQL on alias i. */
+const IN_SCOPE = `i.user_id = $1
+  AND ($2::uuid IS NULL OR i.system_id = $2)`;
+const SYSTEM_FILTER = (param: string) =>
+  `(${param}::text IS NULL OR i.system_id = (SELECT id FROM systems WHERE name = ${param}))`;
+
+export function pgMeInboxRepository(pool: Pick<pg.Pool, 'query'>): MeInboxRepository {
+  return {
+    async page(scope, query) {
+      const { rows } = await pool.query<PageRow>(
+        `SELECT i.id, y.name AS system_key, y.display_name AS system_display_name,
+                i.title, i.body, i.link, i.priority, i.created_at, i.read_at,
+                (extract(epoch FROM i.created_at) * 1000000)::bigint::text AS created_at_us
+           FROM inbox_items i
+           JOIN systems y ON y.id = i.system_id
+          WHERE ${IN_SCOPE}
+            AND i.deleted_at IS NULL
+            AND ${SYSTEM_FILTER('$3')}
+            AND (NOT $4::boolean OR i.read_at IS NULL)
+            AND ($5::bigint IS NULL
+                 OR (i.created_at, i.id)
+                    < ('epoch'::timestamptz + $5::bigint * interval '1 microsecond', $6::uuid))
+          ORDER BY i.created_at DESC, i.id DESC
+          LIMIT $7`,
+        [
+          scope.userId,
+          scope.systemId ?? null,
+          query.system ?? null,
+          query.unreadOnly,
+          query.after?.createdAtMicros.toString() ?? null,
+          query.after?.id ?? null,
+          query.limit + 1,
+        ],
+      );
+      return rows.map((row) => ({
+        id: row.id,
+        systemKey: row.system_key,
+        systemDisplayName: row.system_display_name,
+        title: row.title,
+        body: row.body,
+        link: row.link,
+        priority: row.priority,
+        createdAt: row.created_at,
+        readAt: row.read_at,
+        createdAtMicros: BigInt(row.created_at_us),
+      }));
+    },
+
+    async unreadBySystem(scope) {
+      // Counted on the index alone (user_id, read_at, deleted_at, system_id); the few
+      // systems' names are joined after.
+      const { rows } = await pool.query<{ name: string; count: number }>(
+        `SELECT y.name, c.count
+           FROM (SELECT i.system_id, count(*)::int AS count
+                   FROM inbox_items i
+                  WHERE ${IN_SCOPE}
+                    AND i.read_at IS NULL
+                    AND i.deleted_at IS NULL
+                  GROUP BY i.system_id) c
+           JOIN systems y ON y.id = c.system_id`,
+        [scope.userId, scope.systemId ?? null],
+      );
+      return new Map(rows.map((row) => [row.name, row.count]));
+    },
+
+    async markRead(scope, id) {
+      // Idempotent: an item read already keeps its first read_at, and is not rewritten.
+      const { rows } = await pool.query<{ found: boolean }>(
+        `WITH target AS (
+           SELECT i.id, i.read_at FROM inbox_items i
+            WHERE i.id = $3 AND ${IN_SCOPE} AND i.deleted_at IS NULL
+         ), updated AS (
+           UPDATE inbox_items u SET read_at = now()
+             FROM target t
+            WHERE u.id = t.id AND t.read_at IS NULL AND u.read_at IS NULL
+           RETURNING u.id
+         )
+         SELECT EXISTS (SELECT 1 FROM target) AS found`,
+        [scope.userId, scope.systemId ?? null, id],
+      );
+      return rows[0]?.found === true;
+    },
+
+    async markAllRead(scope, system) {
+      const result = await pool.query(
+        `UPDATE inbox_items i SET read_at = now()
+          WHERE ${IN_SCOPE}
+            AND i.read_at IS NULL
+            AND i.deleted_at IS NULL
+            AND ${SYSTEM_FILTER('$3')}`,
+        [scope.userId, scope.systemId ?? null, system ?? null],
+      );
+      return result.rowCount ?? 0;
+    },
+
+    async remove(scope, id) {
+      // Idempotent: removing an item removed already (a retried request) succeeds again.
+      const { rows } = await pool.query<{ found: boolean }>(
+        `WITH target AS (
+           SELECT i.id, i.deleted_at FROM inbox_items i WHERE i.id = $3 AND ${IN_SCOPE}
+         ), updated AS (
+           UPDATE inbox_items u SET deleted_at = now()
+             FROM target t
+            WHERE u.id = t.id AND t.deleted_at IS NULL AND u.deleted_at IS NULL
+           RETURNING u.id
+         )
+         SELECT EXISTS (SELECT 1 FROM target) AS found`,
+        [scope.userId, scope.systemId ?? null, id],
+      );
+      return rows[0]?.found === true;
+    },
+  };
+}

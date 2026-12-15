@@ -43,7 +43,7 @@ import { captureLogs } from './support/logs.js';
 import { PRISMA_TIMEOUT_MS, runPrisma } from './support/prisma.js';
 
 const PG_INSUFFICIENT_PRIVILEGE = '42501';
-const UNREAD_INDEX = 'inbox_items_user_id_read_at_deleted_at_idx';
+const UNREAD_INDEX = 'inbox_items_user_id_read_at_deleted_at_system_id_idx';
 
 const { logger } = captureLogs();
 let database: TestDatabase;
@@ -325,11 +325,14 @@ describe('the unread count', () => {
 
     const { rows } = await pool.query<{ 'QUERY PLAN': unknown }>(
       `EXPLAIN (FORMAT JSON)
-         SELECT count(*) FROM inbox_items
-          WHERE user_id = '${heavy}' AND read_at IS NULL AND deleted_at IS NULL`,
+         SELECT system_id, count(*) FROM inbox_items
+          WHERE user_id = '${heavy}' AND read_at IS NULL AND deleted_at IS NULL
+          GROUP BY system_id`,
     );
     const plan = JSON.stringify(rows[0]?.['QUERY PLAN']);
     expect(plan).toContain(UNREAD_INDEX);
+    // The by-system count (T6.3) never visits the table.
+    expect(plan).toContain('Index Only Scan');
     expect(plan).not.toContain('Seq Scan');
 
     const count = await pool.query<{ count: string }>(

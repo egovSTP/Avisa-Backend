@@ -46,19 +46,22 @@ function clientRoles(payload: JWTPayload, clientId: string): unknown {
     : undefined;
 }
 
-/**
- * Throws TokenRejected (reason for the logs only) when the token is not acceptable, and
- * ServiceUnavailableError when the realm keys cannot be fetched.
- */
-export async function readUserAccessToken(
+/** Signature, issuer, expiry; a key set that cannot be fetched becomes a 503. */
+async function verifyPersonToken(
   token: string,
-  options: ReadAccessTokenOptions,
-): Promise<UserClaims> {
-  const { config, keys, logger } = options;
-
-  let payload: JWTPayload;
+  keys: JWTVerifyGetKey,
+  config: AutenticaAuthConfig,
+  audience: string | undefined,
+  logger: Logger,
+): Promise<JWTPayload> {
   try {
-    payload = await verifyToken(token, keys, { ...config, requiredClaims: ['sub'] });
+    return await verifyToken(token, keys, {
+      issuer: config.issuer,
+      algorithms: config.algorithms,
+      clockToleranceSeconds: config.clockToleranceSeconds,
+      ...(audience === undefined ? {} : { audience }),
+      requiredClaims: ['sub'],
+    });
   } catch (error) {
     if (error instanceof KeySetUnavailable) {
       logger.error('Autentica signing keys unavailable', { error: error.cause });
@@ -69,20 +72,45 @@ export async function readUserAccessToken(
     }
     throw error;
   }
+}
 
+/** An access token, for a person (not a service account), issued to clientId. */
+function checkPersonToken(
+  payload: JWTPayload,
+  config: AutenticaAuthConfig,
+  clientId: string,
+): string {
   if (payload.typ !== undefined && payload.typ !== 'Bearer') {
     throw new TokenRejected(`not an access token (typ ${JSON.stringify(payload.typ)})`);
   }
   const userId = payload.sub;
   if (userId === undefined || userId === '') throw new TokenRejected('no subject');
-  if (options.expectedSubject !== undefined && userId !== options.expectedSubject) {
-    throw new TokenRejected('subject differs from the ID token');
-  }
-  if (payload.azp !== config.clientId) throw new TokenRejected('token issued to another client');
+  if (payload.azp !== clientId) throw new TokenRejected('token issued to another client');
   const username = readString(payload, ['preferred_username']);
   if (username?.startsWith(config.serviceAccountPrefix) === true) {
     throw new TokenRejected('service account token');
   }
+  return userId;
+}
+
+/**
+ * Throws TokenRejected (reason for the logs only) when the token is not acceptable, and
+ * ServiceUnavailableError when the realm keys cannot be fetched.
+ */
+export async function readUserAccessToken(
+  token: string,
+  options: ReadAccessTokenOptions,
+): Promise<UserClaims> {
+  const { config, keys, logger } = options;
+  const payload = await verifyPersonToken(token, keys, config, config.audience, logger);
+  if (
+    options.expectedSubject !== undefined &&
+    payload.sub !== undefined &&
+    payload.sub !== options.expectedSubject
+  ) {
+    throw new TokenRejected('subject differs from the ID token');
+  }
+  const userId = checkPersonToken(payload, config, config.clientId);
 
   const roles = new Set(readStrings(payload, ['realm_access.roles']));
   const own = clientRoles(payload, config.clientId);
@@ -96,4 +124,28 @@ export async function readUserAccessToken(
     institutionId: readString(payload, config.claims.institutionId),
     institutionName: readString(payload, config.claims.institutionName),
   };
+}
+
+export interface PortalUserClaims {
+  userId: string;
+  institutionId: string | undefined;
+}
+
+/**
+ * readPortalUserToken: the person a State portal acts for on /me (T6.3). The portal's
+ * backend forwards the access token Autentica issued to the portal itself; it is
+ * checked like Avisa's own (signature, realm issuer, expiry, typ Bearer, a person, not
+ * a service account), except that azp must be the portal's Autentica client
+ * (systems.autentica_client_id) and the audience is not checked: Avisa's
+ * AUTENTICA_AUDIENCE describes Avisa's tokens, not the portal's. Roles are not read:
+ * on /me a person needs none, and a portal's roles mean nothing to Avisa.
+ */
+export async function readPortalUserToken(
+  token: string,
+  options: { config: AutenticaAuthConfig; keys: JWTVerifyGetKey; logger: Logger; clientId: string },
+): Promise<PortalUserClaims> {
+  const { config, keys, logger, clientId } = options;
+  const payload = await verifyPersonToken(token, keys, config, undefined, logger);
+  const userId = checkPersonToken(payload, config, clientId);
+  return { userId, institutionId: readString(payload, config.claims.institutionId) };
 }

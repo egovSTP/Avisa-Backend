@@ -61,7 +61,12 @@ import { startWebhookWorkers } from '../../src/queue/webhook-workers.js';
 import { createSimApp } from '../../tools/unitel-sim/app.js';
 import { DEFAULT_BEHAVIOUR } from '../../tools/unitel-sim/behaviour.js';
 import { BASE_PATH } from '../../tools/unitel-sim/contract.js';
-import { testApiKeyConfig, testAutenticaConfig, TEST_ROLES } from '../support/auth.js';
+import {
+  testApiKeyConfig,
+  testAutenticaConfig,
+  TEST_ROLES,
+  unusedKeySet,
+} from '../support/auth.js';
 import {
   DATABASE_SETUP_TIMEOUT_MS,
   startTestDatabase,
@@ -244,6 +249,7 @@ beforeAll(
       logger,
       readiness: [],
       authenticators: createAuthenticators({
+        keys: unusedKeySet(),
         config: {
           apiKey: testApiKeyConfig(),
           autentica: testAutenticaConfig(),

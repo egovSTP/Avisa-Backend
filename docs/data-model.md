@@ -463,7 +463,7 @@ LOCKED`) and `retention_purge_apply(ids, phone_hashes, email_hashes)` (touches o
 | Usage of an institution or a system over a period         | `usage_daily (institution_id, day)`, `(system_id, day)`                                          |
 | SMS usage of an institution, system or Sender ID          | `sms_usage_daily (institution_id, day)`, `(system_id, day)`, `(sms_sender_id, day)`              |
 | A person's inbox, newest first                            | `inbox_items (user_id, created_at DESC, id DESC)`                                                |
-| A person's unread count (index-only scan)                 | `inbox_items (user_id, read_at, deleted_at)`                                                     |
+| A person's unread count, by system (index-only scan)      | `inbox_items (user_id, read_at, deleted_at, system_id)`                                          |
 | A person's inbox from one system                          | `inbox_items (user_id, system_id, created_at DESC)`                                              |
 
 ## Phase 2 and later

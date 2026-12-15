@@ -140,7 +140,7 @@ function appAs(user: Partial<UserPrincipal>) {
     nodeEnv: 'test',
     logger,
     readiness: [],
-    authenticators: { pdi: pass, frontend: pass },
+    authenticators: { pdi: pass, frontend: pass, me: pass },
     features: [routes],
   });
 }

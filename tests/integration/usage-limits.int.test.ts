@@ -43,7 +43,12 @@ import { webhookSecretService } from '../../src/modules/webhooks/secret-service.
 import { parseMasterKey } from '../../src/modules/webhooks/secrets.js';
 import { createQueueRuntime, type QueueRuntime } from '../../src/queue/boss.js';
 import { pgBossDeliveryQueue } from '../../src/queue/delivery-queue.js';
-import { testApiKeyConfig, testAutenticaConfig, TEST_ROLES } from '../support/auth.js';
+import {
+  testApiKeyConfig,
+  testAutenticaConfig,
+  TEST_ROLES,
+  unusedKeySet,
+} from '../support/auth.js';
 import {
   memorySessionRepository,
   testLoginConfig,
@@ -121,6 +126,7 @@ async function startInstance(name: string): Promise<Instance> {
     logger: logs.logger,
     readiness: [],
     authenticators: createAuthenticators({
+      keys: unusedKeySet(),
       config: {
         apiKey: testApiKeyConfig(),
         autentica: testAutenticaConfig(),

@@ -13,6 +13,8 @@ import { createOidcClient } from './auth/oidc.js';
 import { apiDocsEnabled, loadEnvOrExit } from './config/env.js';
 import { createPool, databaseCheck } from './db/pool.js';
 import { createFeatures } from './features.js';
+import { pgMeInboxRepository } from './modules/inbox/me-repository.js';
+import { meInboxService } from './modules/inbox/service.js';
 import { pgApiKeyRepository } from './modules/api-keys/repository.js';
 import { pgSessionRepository } from './modules/auth/repository.js';
 import { authService, type AuthService } from './modules/auth/service.js';
@@ -72,6 +74,9 @@ if (
 // The Avisa-Frontend login (ADR 0006). Without its configuration, /auth and the
 // frontend access answer 503; the exposed API works the same.
 const login = authConfig.login;
+// Autentica's signing keys, fetched and cached once: the login callback and the
+// person's token a State portal forwards on /me (T6.3) are both checked against them.
+const autenticaKeys = remoteKeySet(authConfig.autenticaJwksUrl);
 const sessions = pgSessionRepository(pool, {
   idleMinutes: login?.idleMinutes ?? 30,
   absoluteMinutes: login?.absoluteMinutes ?? 600,
@@ -98,7 +103,7 @@ if (login === undefined) {
     login,
     autentica: authConfig.autentica,
     roles: authConfig.roles,
-    keys: remoteKeySet(authConfig.autenticaJwksUrl),
+    keys: autenticaKeys,
     logger,
   });
 }
@@ -106,6 +111,7 @@ const authenticators = createAuthenticators({
   config: authConfig,
   apiKeys: pgApiKeyRepository(pool),
   sessions,
+  keys: autenticaKeys,
   logger,
 });
 
@@ -150,6 +156,7 @@ if (institutionApi === null) {
 }
 const features = createFeatures({
   notifications,
+  inbox: meInboxService(pgMeInboxRepository(pool)),
   admin: {
     pool,
     roles: authConfig.roles,

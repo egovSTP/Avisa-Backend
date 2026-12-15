@@ -35,7 +35,12 @@ import { pgTemplateLookup } from '../../src/modules/templates/repository.js';
 import { templateService } from '../../src/modules/templates/service.js';
 import { createQueueRuntime, type QueueRuntime } from '../../src/queue/boss.js';
 import { pgBossDeliveryQueue, type DeliveryQueue } from '../../src/queue/delivery-queue.js';
-import { testApiKeyConfig, testAutenticaConfig, TEST_ROLES } from '../support/auth.js';
+import {
+  testApiKeyConfig,
+  testAutenticaConfig,
+  TEST_ROLES,
+  unusedKeySet,
+} from '../support/auth.js';
 import {
   DATABASE_SETUP_TIMEOUT_MS,
   startTestDatabase,
@@ -98,6 +103,7 @@ function buildApp(deps: NotificationServiceDeps = serviceDeps()): Express {
     logger: logs.logger,
     readiness: [],
     authenticators: createAuthenticators({
+      keys: unusedKeySet(),
       config: {
         apiKey: testApiKeyConfig(),
         autentica: testAutenticaConfig(),

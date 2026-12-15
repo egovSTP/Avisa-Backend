@@ -81,7 +81,9 @@ Through the admin API (`PATCH /admin/systems/{id}`, admins only; audited):
 ```
 
 - `autenticaClientId`: the clientId of the system's client in Autentica. Without it the
-  system cannot send to groups (400).
+  system cannot send to groups (400). The same client id lets the system's portal read
+  its users' inbox on `/me` (T6.3, ADR 0004): the person's token must have been issued to
+  it (`azp`). Without it, `/me` answers 403 to the system.
 - `groupInstitutionIds`: institutions **other than its own** whose groups the system may
   target. Empty by default: a system sends to groups of its own institution only. The list
   replaces the previous one; `[]` withdraws every grant.

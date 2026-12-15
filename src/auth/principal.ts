@@ -15,9 +15,11 @@ export interface SystemPrincipal {
   institutionId: string;
   /** Which of the system's keys was used (public prefix), for logs and audit. */
   apiKeyPrefix: string;
+  /** The system's portal client in Autentica, when it has one (T6.2, T6.3). */
+  autenticaClientId?: string;
 }
 
-/** A person using Avisa-Frontend, with their own Autentica token. */
+/** A person: on Avisa-Frontend with their session, or through a State portal on /me. */
 export interface UserPrincipal {
   kind: 'user';
   /** Autentica (Keycloak) subject. */
@@ -30,6 +32,13 @@ export interface UserPrincipal {
    * admin test send may go (T4.1). Never taken from a request.
    */
   email?: string | null;
+  /**
+   * Set when a State portal acts for the person (T6.3, ADR 0004): the portal's system,
+   * authenticated by its API key, and the person by the Autentica token issued to that
+   * system's client. The person then sees only what that system sent them. Absent for
+   * Avisa-Frontend's session.
+   */
+  portal?: { systemId: string; systemName: string };
 }
 
 export type Principal = SystemPrincipal | UserPrincipal;

@@ -47,6 +47,7 @@ export const GOVPAY: SystemRecord = {
   name: 'govpay',
   institutionId: 'inst-financas',
   status: 'active',
+  autenticaClientId: 'govpay-portal',
 };
 
 export function testApiKeyConfig(overrides: Partial<ApiKeyAuthConfig> = {}): ApiKeyAuthConfig {
@@ -122,6 +123,11 @@ export async function createSigner(kid = 'test-key'): Promise<TestSigner> {
 /** What a JWKS endpoint would serve for these signers. */
 export function jwksOf(...signers: TestSigner[]): JSONWebKeySet {
   return { keys: signers.map((signer) => signer.publicJwk) };
+}
+
+/** For apps whose tests never present a person's token: any lookup fails as unreachable. */
+export function unusedKeySet(): JWTVerifyGetKey {
+  return () => Promise.reject(new Error('no Autentica key set in this test'));
 }
 
 /** A key set in memory, in place of remoteKeySet(url). */
@@ -206,5 +212,5 @@ export function fakeAuthenticators(principal: Principal): Authenticators {
     req.principal = principal;
     next();
   };
-  return { pdi: pass, frontend: pass };
+  return { pdi: pass, frontend: pass, me: pass };
 }
