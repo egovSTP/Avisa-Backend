@@ -67,6 +67,9 @@ const deliveryLineSchema = z.object({
     .int()
     .nullable()
     .openapi({ description: 'Partes de SMS faturadas; null nos outros canais.' }),
+  recipients: z.int().nullable().openapi({
+    description: 'Só inapp: as pessoas que receberam a notificação na caixa (T6.2).',
+  }),
   sentAt: timestamp.nullable(),
   deliveredAt: timestamp.nullable(),
   failedAt: timestamp.nullable(),
@@ -89,6 +92,9 @@ const lineSchema = z
       phone: z.string().nullable().openapi({ description: 'Mascarado: 99***45.' }),
       email: z.string().nullable().openapi({ description: 'Mascarado: j***@example.org.' }),
       userId: z.boolean().openapi({ description: 'Tem destinatário na aplicação.' }),
+      group: z.object({ role: z.string(), institutionId: z.string() }).nullable().openapi({
+        description: 'Um grupo do Autentica (perfil e instituição); nunca os membros.',
+      }),
     }),
     test: z.boolean(),
     deliveries: z.array(deliveryLineSchema),

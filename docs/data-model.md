@@ -69,6 +69,8 @@ erDiagram
         int email_daily_limit
         int requests_per_minute_limit
         int recipient_hourly_limit
+        text autentica_client_id "Keycloak clientId (T6.2)"
+        text_array group_institution_ids "granted for groups"
     }
     system_api_keys {
         uuid id PK
@@ -137,6 +139,9 @@ erDiagram
         text recipient_email "masked after the purge"
         text recipient_email_hash "HMAC, set by the purge"
         text recipient_user_id
+        text recipient_group_client_id "group (T6.2), never members"
+        text recipient_group_role
+        text recipient_group_institution_id
         uuid template_version_id FK
         text callback_url
         boolean is_test "admin test send"
@@ -293,9 +298,9 @@ erDiagram
 | `email_senders`          | A mailbox Avisa sends from, with the name of its SMTP credential. Used as an institution's default or a system's override.                                                                                                                                                                                                                                                                                                                              |
 | `templates`              | A message template owned by one system, addressed by a key unique within that system; or, without a system, a ready-to-use base template (T3.3), read-only, copied into a system to be used (`based_on_template_id`). `high_priority` lets its e-mails use the reserved share of the hourly allowance (T3.2).                                                                                                                                           |
 | `template_versions`      | An immutable version of a template: declared variables (with examples) and content per channel. Its channels are those with content. A draft until `published_at` is set; drafts are never sent.                                                                                                                                                                                                                                                        |
-| `notifications`          | One accepted request: system, idempotency key and request hash, the caller's reference, recipient, template version, callback. `is_test`: a test send from the admin API, to the person who asked (`test_requested_by`), with no webhook.                                                                                                                                                                                                               |
+| `notifications`          | One accepted request: system, idempotency key and request hash, the caller's reference, recipient, template version, callback. `is_test`: a test send from the admin API, to the person who asked (`test_requested_by`), with no webhook. A group recipient (T6.2, inapp only) is stored as its Keycloak client, role and institution, never its members.                                                                                               |
 | `notification_contents`  | The personal content of a notification (variables, rendered text per channel). The retention purge (T4.3) nulls it and sets `purged_at`; the row stays.                                                                                                                                                                                                                                                                                                 |
-| `deliveries`             | One channel of one notification: status, sender used, provider reference, the serial Avisa gives the provider (Unitel's SerialNo), attempts and ambiguous attempts, last error, SMS parts, timestamps.                                                                                                                                                                                                                                                  |
+| `deliveries`             | One channel of one notification: status, sender used, provider reference, the serial Avisa gives the provider (Unitel's SerialNo), attempts and ambiguous attempts, last error, SMS parts, timestamps. `recipient_count` (inapp only): the people whose inbox got it (T6.2).                                                                                                                                                                            |
 | `delivery_events`        | Append-only history of every status change of a delivery, with the provider's raw status code; `applied = false` marks a late update that did not change the status. `kind = unconfirmed` records that the confirmation window ended with no proof (T2.3): the status stays, no webhook. `kind = replayed` records an operator's replay of a failed delivery, `failed → queued`, with who and why in `detail` (T4.4, ADR 0008). Never the message body. |
 | `system_webhook_secrets` | The secrets that sign a system's webhooks (T1.6, ADR 0005): encrypted with AES-256-GCM, a public prefix, expiry. Two sign at once during a rotation.                                                                                                                                                                                                                                                                                                    |
 | `webhook_dispatches`     | The webhook that reports one applied delivery event to its system, written with the event: status, attempts, last response code. Sent in order per notification.                                                                                                                                                                                                                                                                                        |
@@ -309,7 +314,7 @@ erDiagram
 | `sms_usage_daily`        | SMS (messages and parts) accepted by Unitel per day (UTC), system, institution and Sender ID (one Unitel account each), counted in the transaction that moves the delivery to `sent`.                                                                                                                                                                                                                                                                   |
 | `user_sessions`          | A person's Avisa-Frontend session (ADR 0006): SHA-256 of the cookie, identity and roles read at login, Keycloak `sid`, the ID token (logout hint only). No access or refresh token.                                                                                                                                                                                                                                                                     |
 | `admin_audit_log`        | Append-only: one row per admin write (T4.1), in the write's transaction: who (Autentica `sub` or `cli:<user>`, profile), what (`action`, target, institution), the changed fields (`diff`; never a secret or message body) and the request id.                                                                                                                                                                                                          |
-| `inbox_items`            | A person's in-app inbox (T6.1): one item per notification and person, written by the inapp channel in the transaction that marks its delivery `delivered`. A copy of the in-app content (title, body, link), the template's priority, read and deleted dates. The retention purge empties it (title `Notificação expirada`); the row stays.                                                                                                             |
+| `inbox_items`            | A person's in-app inbox (T6.1): one item per notification and person, written by the inapp channel in the transaction that marks its delivery `delivered`; for a group (T6.2), in chunks that commit before it (ADR 0010). A copy of the in-app content (title, body, link), the template's priority, read and deleted dates. The retention purge empties it (title `Notificação expirada`); the row stays.                                             |
 | `seen_logout_tokens`     | The `jti` of each accepted back-channel logout token, until it expires, so a replay is refused (ADR 0006).                                                                                                                                                                                                                                                                                                                                              |
 
 ## Rules the database enforces
@@ -324,6 +329,10 @@ migration, because Prisma cannot express them.
   foreign keys on `(template_version_id, system_id)` and `(template_id, system_id)` enforce this.
   A system's default SMS sender must be assigned to it: a foreign key to `system_sms_senders`.
 - **One delivery per channel:** `deliveries (notification_id, channel)` is unique.
+- **Group recipients (T6.2):** the three `recipient_group_*` columns are set together or not
+  at all, and a group stands alone (no phone, e-mail or user id). `recipient_count` is only
+  on inapp deliveries. `group_institution_ids` has no blanks and never the system's own
+  institution; `autentica_client_id` is visible ASCII.
 - **Delivery status:** each status has its timestamp (`sent` has `sent_at`, and so on). Sender and
   SMS-part columns are only filled on their own channel, and an SMS delivery has its sender
   (`NOT VALID`: checked on new and updated rows). A delivery event must change the status,

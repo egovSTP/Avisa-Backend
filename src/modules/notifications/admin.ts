@@ -40,6 +40,8 @@ export interface DeliveryLine {
   lastError: string | null;
   /** SMS parts billed; null for other channels and before the SMS is sent. */
   smsParts: number | null;
+  /** inapp only: the people reached (T6.2); null before delivery and for other channels. */
+  recipients: number | null;
   sentAt: Date | null;
   deliveredAt: Date | null;
   failedAt: Date | null;
@@ -52,7 +54,13 @@ export interface NotificationLine {
   reference: string | null;
   createdAt: Date;
   template: { key: string; version: number } | null;
-  recipient: { phone: string | null; email: string | null; userId: boolean };
+  recipient: {
+    phone: string | null;
+    email: string | null;
+    userId: boolean;
+    /** A group recipient (T6.2): the role and institution, never the members. */
+    group: { role: string; institutionId: string } | null;
+  };
   test: boolean;
   deliveries: DeliveryLine[];
 }
@@ -102,6 +110,8 @@ interface Row {
   recipient_phone: string | null;
   recipient_email: string | null;
   recipient_user_id: string | null;
+  recipient_group_role: string | null;
+  recipient_group_institution_id: string | null;
   is_test: boolean;
   deliveries: (Omit<DeliveryLine, 'sentAt' | 'deliveredAt' | 'failedAt' | 'updatedAt'> & {
     sentAt: string | null;
@@ -133,6 +143,10 @@ function toLine(row: Row): NotificationLine {
       email: row.recipient_email === null ? null : maskEmail(row.recipient_email),
       // The inbox's user id identifies a person too: only whether there is one.
       userId: row.recipient_user_id !== null,
+      group:
+        row.recipient_group_role === null || row.recipient_group_institution_id === null
+          ? null
+          : { role: row.recipient_group_role, institutionId: row.recipient_group_institution_id },
     },
     test: row.is_test,
     deliveries: row.deliveries.map((d) => ({
@@ -149,10 +163,12 @@ const SELECT = `
   SELECT n.id, n.system_id, y.name AS system_name, y.display_name AS system_display_name,
          y.institution_id, n.reference, n.created_at, t.key AS template_key,
          v.version AS template_version, n.recipient_phone, n.recipient_email,
-         n.recipient_user_id, n.is_test,
+         n.recipient_user_id, n.recipient_group_role, n.recipient_group_institution_id,
+         n.is_test,
          coalesce((SELECT json_agg(json_build_object(
                      'channel', d.channel, 'status', d.status, 'attempts', d.attempts,
-                     'lastError', d.last_error, 'smsParts', d.sms_parts, 'sentAt', d.sent_at,
+                     'lastError', d.last_error, 'smsParts', d.sms_parts,
+                     'recipients', d.recipient_count, 'sentAt', d.sent_at,
                      'deliveredAt', d.delivered_at, 'failedAt', d.failed_at,
                      'updatedAt', d.updated_at) ORDER BY d.channel)
                      FROM deliveries d WHERE d.notification_id = n.id), '[]'::json) AS deliveries

@@ -30,7 +30,31 @@ const logoUrl = z
   .max(2_048)
   .nullable();
 
+/** Each institution once, in a stable order (the audit diff compares lists). */
+const institutionIds = z
+  .array(z.string().trim().min(1, 'Indique o identificador.').max(200), {
+    error: 'Tem de ser uma lista de identificadores de instituições.',
+  })
+  .max(500, 'No máximo 500 instituições.')
+  .transform((ids) => [...new Set(ids)].sort());
+
 const writableFields = {
+  autenticaClientId: z
+    .string()
+    .trim()
+    .regex(/^[\x21-\x7E]{1,255}$/, 'Indique o clientId do Autentica, sem espaços.')
+    .nullable()
+    .openapi({
+      description:
+        'O clientId do cliente do sistema no Autentica (Keycloak). Os seus perfis (roles de ' +
+        'cliente) são os grupos a que o sistema pode enviar; null: não envia a grupos.',
+      example: 'govpay',
+    }),
+  groupInstitutionIds: institutionIds.openapi({
+    description:
+      'Instituições, além da sua, a cujos grupos o sistema pode enviar. Substitui a lista ' +
+      'anterior; [] retira todas as autorizações.',
+  }),
   displayName: z.string().trim().min(1, 'Indique um nome.').max(100, 'Até 100 caracteres.'),
   wso2ApplicationId: optionalText(200).openapi({
     description: 'A aplicação do sistema no PDI (WSO2), só como referência.',
@@ -75,6 +99,8 @@ export const createSystemBodySchema = z
     emailDailyLimit: writableFields.emailDailyLimit.optional(),
     requestsPerMinuteLimit: writableFields.requestsPerMinuteLimit.optional(),
     recipientHourlyLimit: writableFields.recipientHourlyLimit.optional(),
+    autenticaClientId: writableFields.autenticaClientId.optional(),
+    groupInstitutionIds: writableFields.groupInstitutionIds.optional(),
   })
   .openapi('CreateSystem');
 
@@ -98,6 +124,8 @@ export const updateSystemBodySchema = z
     emailDailyLimit: writableFields.emailDailyLimit.optional(),
     requestsPerMinuteLimit: writableFields.requestsPerMinuteLimit.optional(),
     recipientHourlyLimit: writableFields.recipientHourlyLimit.optional(),
+    autenticaClientId: writableFields.autenticaClientId.optional(),
+    groupInstitutionIds: writableFields.groupInstitutionIds.optional(),
   })
   .refine((body) => Object.keys(body).length > 0, { error: 'Indique pelo menos um campo.' })
   .openapi('UpdateSystem');
@@ -137,6 +165,8 @@ export const systemSchema = systemSummarySchema
     emailDailyLimit: z.int().nullable(),
     requestsPerMinuteLimit: z.int().nullable(),
     recipientHourlyLimit: z.int().nullable(),
+    autenticaClientId: z.string().nullable(),
+    groupInstitutionIds: z.array(z.string()),
     smsSenders: z.array(smsSenderRef),
     defaultSmsSender: smsSenderRef.nullable(),
     emailSenderOverride: emailSenderRef.nullable(),

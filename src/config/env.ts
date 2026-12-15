@@ -289,6 +289,35 @@ const retentionSchema = {
   RETENTION_PURGE_BATCH_SIZE: wholeNumber(1, 10_000).default(500),
 };
 
+/**
+ * Group recipients (T6.2): Avisa reads Autentica's realm through the Keycloak Admin REST
+ * API with its own confidential client (service account, read-only realm-management roles;
+ * docs/autentica-groups.md). The client id and secret go together: without them a request
+ * to a group is refused (400) and the worker fails any group delivery it meets.
+ */
+const groupsSchema = {
+  AUTENTICA_ADMIN_CLIENT_ID: z.string().min(1, 'is required').optional(),
+  AUTENTICA_ADMIN_CLIENT_SECRET: z.string().min(1, 'is required').optional(),
+  // Keycloak's base URL for the Admin API (no /realms, no /admin). Default: the server of
+  // AUTENTICA_ISSUER. The realm is always AUTENTICA_ISSUER's.
+  AUTENTICA_ADMIN_URL: httpUrl().optional(),
+  AUTENTICA_ADMIN_TIMEOUT_SECONDS: wholeNumber(1, 120).default(10),
+  // The Keycloak user attribute with the person's institution id: Autentica's
+  // INSTITUTION_CLAIM (mapped from AD company). Keep the two the same.
+  AUTENTICA_INSTITUTION_ATTRIBUTE: z
+    .string()
+    .regex(/^[A-Za-z0-9_.-]{1,100}$/, 'must be a Keycloak attribute name')
+    .default('institutionId'),
+  // How long the worker reuses the members of a (client, role, institution); 0: never.
+  GROUP_CACHE_SECONDS: wholeNumber(0, 3600).default(300),
+  // Inbox items written per transaction when a group notification fans out.
+  GROUP_FANOUT_CHUNK_SIZE: wholeNumber(1, 5000).default(250),
+};
+
+const GROUPS_GROUP = ['AUTENTICA_ADMIN_CLIENT_ID', 'AUTENTICA_ADMIN_CLIENT_SECRET'] as const;
+/** Autentica's own admin client: Avisa never signs in with it (T6.2). */
+const AUTENTICA_PORTAL_CLIENT = 'iam-portal-admin';
+
 const INSTITUTION_API_GROUP = [
   'INSTITUTION_API_KEY',
   'PDI_CONSUMER_KEY',
@@ -304,6 +333,7 @@ const envSchema = z
     ...adminSchema,
     ...limitsSchema,
     ...retentionSchema,
+    ...groupsSchema,
     NODE_ENV: z
       .enum(['development', 'test', 'production'], {
         error: 'must be one of: development, test, production',
@@ -371,6 +401,33 @@ const envSchema = z
         });
       }
     }
+    const groups = GROUPS_GROUP.filter((name) => env[name] !== undefined);
+    if (groups.length > 0 && groups.length < GROUPS_GROUP.length) {
+      for (const name of GROUPS_GROUP.filter((n) => env[n] === undefined)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [name],
+          message: `is required with ${groups.join(', ')} (group recipients)`,
+        });
+      }
+    }
+    if (env.AUTENTICA_ADMIN_CLIENT_ID === AUTENTICA_PORTAL_CLIENT) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['AUTENTICA_ADMIN_CLIENT_ID'],
+        message: `must be Avisa's own client, never Autentica's ${AUTENTICA_PORTAL_CLIENT}`,
+      });
+    }
+    if (
+      env.AUTENTICA_ADMIN_CLIENT_ID !== undefined &&
+      env.AUTENTICA_ADMIN_CLIENT_ID === env.AUTENTICA_CLIENT_ID
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['AUTENTICA_ADMIN_CLIENT_ID'],
+        message: 'must be a client of its own, not the login client AUTENTICA_CLIENT_ID',
+      });
+    }
     try {
       emailRateBudget({
         limitPerHour: env.EMAIL_RATE_LIMIT_PER_HOUR,
@@ -387,13 +444,14 @@ const envSchema = z
     }
     if (env.NODE_ENV !== 'production') return;
     // The session cookie is Secure, and the OIDC exchange carries the client secret; the
-    // Institutions API calls carry the PDI credentials.
+    // Institutions API calls carry the PDI credentials; the Admin API calls, Avisa's own.
     for (const name of [
       'FRONTEND_URL',
       'AUTENTICA_REDIRECT_URI',
       'AUTENTICA_ISSUER',
       'INSTITUTION_API_URL',
       'INSTITUTION_API_TOKEN_URL',
+      'AUTENTICA_ADMIN_URL',
     ] as const) {
       const value = env[name];
       if (value !== undefined && !value.startsWith('https://') && !isLoopback(value)) {

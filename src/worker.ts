@@ -33,6 +33,12 @@
  * are set, a pg-boss schedule (INSTITUTION_SYNC_CRON, UTC) refreshes the institutions
  * cache from the Institutions API.
  *
+ * Group recipients (T6.2): when AUTENTICA_ADMIN_CLIENT_ID and _SECRET are set, the inapp
+ * handler resolves a group's members through Autentica's Keycloak Admin API (read only,
+ * cached GROUP_CACHE_SECONDS) and writes their inbox items in chunks of
+ * GROUP_FANOUT_CHUNK_SIZE, each committed on a connection of its own. Without them a
+ * group delivery fails with GROUPS_NOT_CONFIGURED (the API refuses new ones).
+ *
  * Retention (T4.3): a pg-boss schedule (RETENTION_PURGE_CRON, UTC) purges the content of
  * notifications past their retention and masks their recipients, keeping a keyed hash
  * (RECIPIENT_HASH_KEY; without it nothing is purged and an alert is logged).
@@ -75,6 +81,11 @@ import { deliveryProcessor } from './modules/deliveries/processor.js';
 import { pgDeliveryRepository } from './modules/deliveries/repository.js';
 import { deliveryStateMachine } from './modules/deliveries/state-machine.js';
 import type { ReadinessCheck } from './modules/health/service.js';
+import {
+  keycloakAdminClient,
+  keycloakAdminConfigFromEnv,
+} from './modules/groups/keycloak-admin.js';
+import { groupResolver } from './modules/groups/resolver.js';
 import { inboxEventBus } from './modules/inbox/events.js';
 import { pgInboxRepository } from './modules/inbox/repository.js';
 import { workerHealthServer } from './modules/health/worker-server.js';
@@ -154,14 +165,33 @@ function loadOrExit<T>(load: () => T): T {
 
 const production = env.NODE_ENV === 'production';
 const handlers: ChannelHandlers = production ? {} : fakeChannelHandlers();
+const inboxEvents = inboxEventBus(logger);
+const keycloakAdmin = keycloakAdminConfigFromEnv(env);
+if (keycloakAdmin === null) {
+  logger.warn('AUTENTICA_ADMIN_CLIENT_ID is not set: group notifications cannot be delivered');
+} else {
+  logger.info('group recipients through the Keycloak Admin API', {
+    host: new URL(keycloakAdmin.baseUrl).host,
+    realm: keycloakAdmin.realm,
+    client: keycloakAdmin.clientId,
+  });
+}
+const groupMembers =
+  keycloakAdmin === null
+    ? undefined
+    : groupResolver({
+        api: keycloakAdminClient(keycloakAdmin),
+        institutionAttribute: env.AUTENTICA_INSTITUTION_ATTRIBUTE,
+        cacheTtlMs: env.GROUP_CACHE_SECONDS * 1_000,
+      });
 // The inbox is Avisa's own table, not a remote provider: real everywhere (T6.1).
 // inbox.created is published in this process; real time (T6.4) will listen to it.
-const inboxEvents = inboxEventBus(logger);
-handlers.inapp = inboxHandler({
+const inboxDeps = {
   repository: pgInboxRepository(),
   events: inboxEvents,
   linkDomains: env.INAPP_LINK_DOMAINS,
-});
+};
+handlers.inapp = inboxHandler(inboxDeps);
 let unitelClient: UnitelClient | undefined;
 const unitel: UnitelConfig | null = loadOrExit(() => parseUnitelConfig(process.env));
 if (unitel !== null) {
@@ -253,6 +283,9 @@ const connections =
   2 +
   // The /metrics reads (T4.4): one short query at a time, cached.
   1 +
+  // A group's fan-out (T6.2) commits its chunks on a second connection while the
+  // delivery's own is held: the in-app concurrency is counted twice.
+  (groupMembers === undefined ? 0 : env.DELIVERY_INAPP_CONCURRENCY) +
   2;
 const pool = createPool({
   databaseUrl: env.DATABASE_URL,
@@ -260,6 +293,13 @@ const pool = createPool({
   logger,
   max: connections,
 });
+if (groupMembers !== undefined) {
+  // Now that the pool exists: a group's fan-out commits its chunks on it (T6.2).
+  handlers.inapp = inboxHandler({
+    ...inboxDeps,
+    groups: { resolver: groupMembers, pool, chunkSize: env.GROUP_FANOUT_CHUNK_SIZE, logger },
+  });
+}
 const queue = createQueueRuntime({
   databaseUrl: env.DATABASE_URL,
   applicationName: 'avisa-worker-queue',

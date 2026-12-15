@@ -2,7 +2,12 @@ import { describe, expect, it, jest } from '@jest/globals';
 import type pg from 'pg';
 import type { Logger } from '../../logging/logger.js';
 import { inboxEventBus, type InboxItemCreated } from '../../modules/inbox/events.js';
-import type { InboxRepository, NewInboxItem } from '../../modules/inbox/repository.js';
+import type { GroupResolution, GroupResolver } from '../../modules/groups/resolver.js';
+import type {
+  InboxRepository,
+  NewInboxItem,
+  NewInboxItems,
+} from '../../modules/inbox/repository.js';
 import type { DeliveryToSend } from '../handler.js';
 import { INBOX_ERRORS, INBOX_PROVIDER_STATUS, inboxHandler } from './inbox-handler.js';
 
@@ -42,12 +47,50 @@ function delivery(overrides: Partial<DeliveryToSend> = {}): DeliveryToSend {
   };
 }
 
-function setup() {
+/** A pool whose connections record the statements of each chunk's transaction. */
+function fakePool() {
+  const statements: string[] = [];
+  const pool = {
+    connect: () =>
+      Promise.resolve({
+        query: (sql: string) => {
+          statements.push(sql);
+          return Promise.resolve({ rows: [] });
+        },
+        release: () => undefined,
+      }),
+  } as unknown as pg.Pool;
+  return { pool, statements };
+}
+
+function setup(
+  options: {
+    resolve?: () => Promise<GroupResolution>;
+    groups?: boolean;
+    /** Called as each chunk is written. */
+    onChunk?: () => void;
+  } = {},
+) {
   const stored: { client: pg.PoolClient; item: NewInboxItem }[] = [];
+  const chunks: NewInboxItems[] = [];
+  const counts: { deliveryId: string; count: number }[] = [];
+  const holders = new Set<string>();
   const repository: InboxRepository = {
     insert: (client, item) => {
       stored.push({ client, item });
       return Promise.resolve({ id: 'item-1', created: true });
+    },
+    insertMany: (_client, items) => {
+      chunks.push(items);
+      options.onChunk?.();
+      const created = items.userIds.filter((id) => !holders.has(id));
+      for (const id of created) holders.add(id);
+      return Promise.resolve(created.map((userId) => ({ id: `item-${userId}`, userId })));
+    },
+    countForNotification: () => Promise.resolve(holders.size),
+    recordRecipientCount: (_client, deliveryId, count) => {
+      counts.push({ deliveryId, count });
+      return Promise.resolve();
     },
   };
   const events = inboxEventBus(logger);
@@ -55,9 +98,27 @@ function setup() {
   events.subscribe((event) => {
     published.push(event);
   });
-  const handler = inboxHandler({ repository, events, linkDomains: ['gov.st'] });
-  return { handler, stored, published };
+  const { pool, statements } = fakePool();
+  const resolver: GroupResolver = {
+    resolve: options.resolve ?? (() => Promise.resolve({ kind: 'members', userIds: [] })),
+  };
+  const handler = inboxHandler({
+    repository,
+    events,
+    linkDomains: ['gov.st'],
+    ...(options.groups === false ? {} : { groups: { resolver, pool, chunkSize: 2, logger } }),
+  });
+  return { handler, stored, published, chunks, counts, holders, statements };
 }
+
+const toGroup = (): Partial<DeliveryToSend> => ({
+  recipient: {
+    phone: null,
+    email: null,
+    userId: null,
+    group: { clientId: 'govpay', role: 'gestor', institutionId: 'dgrn' },
+  },
+});
 
 describe('inboxHandler', () => {
   it('stores the item with the delivery transaction and answers delivered', async () => {
@@ -84,6 +145,14 @@ describe('inboxHandler', () => {
     expect(published).toEqual([]);
     result.afterCommit?.();
     expect(published).toEqual([{ type: 'inbox.created', userId: 'user-1', itemId: 'item-1' }]);
+  });
+
+  it('records one recipient for a person', async () => {
+    const { handler, counts } = setup();
+
+    await handler.send(delivery(), { signal, db });
+
+    expect(counts).toEqual([{ deliveryId: 'd-1', count: 1 }]);
   });
 
   it('fails a link that is not on the allowed domains, storing nothing', async () => {
@@ -113,5 +182,116 @@ describe('inboxHandler', () => {
     const { handler } = setup();
 
     await expect(handler.send(delivery(), { signal })).rejects.toThrow(/delivery transaction/);
+  });
+
+  describe('a group (T6.2)', () => {
+    const members =
+      (...userIds: string[]) =>
+      () =>
+        Promise.resolve<GroupResolution>({ kind: 'members', userIds });
+
+    it('writes one item per member in chunks that each commit, then delivers', async () => {
+      const { handler, chunks, published, counts, statements, stored } = setup({
+        resolve: members('u-1', 'u-2', 'u-3', 'u-4', 'u-5'),
+      });
+
+      const result = await handler.send(delivery({ ...toGroup(), highPriority: true }), {
+        signal,
+        db,
+      });
+
+      expect(result).toEqual({ outcome: 'delivered', providerStatus: INBOX_PROVIDER_STATUS });
+      expect(chunks.map((c) => c.userIds)).toEqual([['u-1', 'u-2'], ['u-3', 'u-4'], ['u-5']]);
+      expect(chunks[0]).toMatchObject({
+        notificationId: 'n-1',
+        systemId: 's-1',
+        title: 'Pagamento recebido',
+        body: 'Recebemos 1 500,00 STN.',
+        link: 'https://govpay.gov.st/ordens/GP-1',
+        priority: 'high',
+      });
+      expect(statements).toEqual(['BEGIN', 'COMMIT', 'BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
+      // Each chunk is announced once committed.
+      expect(published.map((e) => e.userId)).toEqual(['u-1', 'u-2', 'u-3', 'u-4', 'u-5']);
+      expect(counts).toEqual([{ deliveryId: 'd-1', count: 5 }]);
+      expect(stored).toEqual([]);
+    });
+
+    it('resumes: the people who already have their item are skipped', async () => {
+      const { handler, holders, published, counts } = setup({
+        resolve: members('u-1', 'u-2', 'u-3'),
+      });
+      holders.add('u-1');
+      holders.add('u-2');
+
+      await handler.send(delivery(toGroup()), { signal, db });
+
+      expect(published.map((e) => e.userId)).toEqual(['u-3']);
+      expect(counts).toEqual([{ deliveryId: 'd-1', count: 3 }]);
+    });
+
+    it('stops between chunks when aborted, keeping what is committed', async () => {
+      const controller = new AbortController();
+      const { handler, chunks, holders, statements, counts } = setup({
+        resolve: members('u-1', 'u-2', 'u-3', 'u-4'),
+        // The job expires while the first chunk is being written.
+        onChunk: () => {
+          controller.abort();
+        },
+      });
+
+      await expect(
+        handler.send(delivery(toGroup()), { signal: controller.signal, db }),
+      ).rejects.toThrow();
+      expect(chunks).toHaveLength(1);
+      expect(statements).toEqual(['BEGIN', 'COMMIT']);
+      expect([...holders]).toEqual(['u-1', 'u-2']);
+      expect(counts).toEqual([]);
+    });
+
+    it('fails an empty group with GROUP_EMPTY, never as delivered', async () => {
+      const { handler, counts, chunks } = setup({ resolve: members() });
+
+      expect(await handler.send(delivery(toGroup()), { signal, db })).toEqual({
+        outcome: 'failed',
+        errorCode: INBOX_ERRORS.groupEmpty,
+      });
+      expect(chunks).toEqual([]);
+      expect(counts).toEqual([{ deliveryId: 'd-1', count: 0 }]);
+    });
+
+    it('fails an unknown role or client', async () => {
+      const role = setup({ resolve: () => Promise.resolve({ kind: 'role-not-found' }) });
+      expect(await role.handler.send(delivery(toGroup()), { signal, db })).toEqual({
+        outcome: 'failed',
+        errorCode: 'GROUP_ROLE_NOT_FOUND',
+      });
+      const client = setup({ resolve: () => Promise.resolve({ kind: 'client-not-found' }) });
+      expect(await client.handler.send(delivery(toGroup()), { signal, db })).toEqual({
+        outcome: 'failed',
+        errorCode: 'GROUP_CLIENT_NOT_FOUND',
+      });
+    });
+
+    it('retries when Keycloak cannot be read', async () => {
+      const { handler, chunks } = setup({
+        resolve: () => Promise.reject(new Error('Keycloak Admin API: client lookup timed out')),
+      });
+
+      expect(await handler.send(delivery(toGroup()), { signal, db })).toEqual({
+        outcome: 'retry',
+        errorCode: INBOX_ERRORS.groupResolverUnavailable,
+      });
+      expect(chunks).toEqual([]);
+    });
+
+    it('fails when this worker cannot resolve groups', async () => {
+      const { handler } = setup({ groups: false });
+
+      expect(await handler.send(delivery(toGroup()), { signal, db })).toEqual({
+        outcome: 'failed',
+        errorCode: INBOX_ERRORS.groupsNotConfigured,
+      });
+    });
   });
 });
