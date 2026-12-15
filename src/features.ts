@@ -6,6 +6,8 @@
 import type { Feature } from './app.js';
 import { ServiceUnavailableError } from './http/errors.js';
 import { adminFeature, type AdminDeps } from './modules/admin/routes.js';
+import { meFeature } from './modules/inbox/routes.js';
+import type { MeInboxService } from './modules/inbox/service.js';
 import { notificationsFeature } from './modules/notifications/routes.js';
 import type { NotificationService } from './modules/notifications/service.js';
 
@@ -13,12 +15,15 @@ export interface FeatureDeps {
   notifications: NotificationService;
   /** The admin API (T4.1). Absent in tests that only drive the exposed API. */
   admin?: AdminDeps;
+  /** The /me API (T6.3). Absent in tests that do not drive it. */
+  inbox?: MeInboxService;
 }
 
 export function createFeatures(deps: FeatureDeps): readonly Feature[] {
   return [
     notificationsFeature(deps.notifications),
     ...(deps.admin === undefined ? [] : [adminFeature(deps.admin)]),
+    ...(deps.inbox === undefined ? [] : [meFeature(deps.inbox)]),
   ];
 }
 
@@ -55,5 +60,6 @@ export function documentationOnlyDeps(): FeatureDeps {
       limits: refusing(),
       recipientHashKey: null,
     },
+    inbox: refusing(),
   };
 }

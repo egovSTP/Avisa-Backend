@@ -15,6 +15,7 @@ import {
   testAutenticaConfig,
   fakeApiKeyLookup,
   type TestSigner,
+  unusedKeySet,
 } from '../../../tests/support/auth.js';
 import {
   AUTHORIZE_URL,
@@ -75,6 +76,7 @@ function app(options: { configured?: boolean } = {}) {
     logger,
     readiness: [],
     authenticators: createAuthenticators({
+      keys: unusedKeySet(),
       config: {
         apiKey: testApiKeyConfig(),
         autentica: testAutenticaConfig(),

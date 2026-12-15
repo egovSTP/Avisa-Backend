@@ -80,6 +80,19 @@ portal can then only act for users who signed in to it, never for a user id it n
 This is built with the inbox routes (T6.3, T8.3). Until then, `/me` serves only
 Avisa-Frontend.
 
+_Amended by T6.3 (2026-12-15)._ Built as the `me` access (`src/auth/me-auth.ts`): the
+API-key header decides the caller; without it, `/me` is the session access of ADR 0006.
+With it, the key is checked as on `/notifications`, then the person's token comes in
+`X-User-Token` and is checked for signature, realm issuer, expiry, `typ` Bearer, a
+person (not a service account), and `azp` equal to the system's
+`systems.autentica_client_id`: the column T6.2 added for groups, not a new one. The
+audience is not checked: `AUTENTICA_AUDIENCE` describes Avisa's own tokens. A system
+without that client id gets 403. The portal sees, counts, reads and removes only the
+items its own system sent; the person sees all of them in Avisa-Frontend. Browsers
+never call `/me` across origins: Avisa-Frontend goes through its own `/api` proxy, and
+portals call from their backend, so Avisa sends no CORS headers. `/me` is published on
+the PDI with T8.3.
+
 ## Consequences
 
 - CLAUDE.md rule 1 names both ways in. ADR 0003 still holds in that systems reach Avisa

@@ -58,7 +58,7 @@ function app(options: { config?: ApiKeyAuthConfig; lookup?: ApiKeyLookup } = {})
     nodeEnv: 'test',
     logger,
     readiness: [],
-    authenticators: { pdi: handler, frontend: handler },
+    authenticators: { pdi: handler, frontend: handler, me: handler },
     features: [echo],
   });
 }
@@ -139,6 +139,7 @@ describe('apiKeyAuth', () => {
       systemName: GOVPAY.name,
       institutionId: GOVPAY.institutionId,
       apiKeyPrefix: prefix,
+      autenticaClientId: 'govpay-portal',
     });
     expect(keys.used).toEqual([keyId]);
   });

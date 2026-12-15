@@ -14,6 +14,8 @@ export interface SystemRecord {
   name: string;
   institutionId: string;
   status: SystemStatus;
+  /** The clientId of the system's Keycloak client in Autentica (T6.2), if set. */
+  autenticaClientId: string | null;
 }
 
 /** A stored key found by its hash, with its system. */
@@ -64,6 +66,7 @@ interface SystemRow {
   name: string;
   institution_id: string;
   status: SystemStatus;
+  autentica_client_id: string | null;
 }
 
 interface KeyRow {
@@ -85,6 +88,7 @@ interface MatchRow {
   system_name: string;
   institution_id: string;
   status: SystemStatus;
+  autentica_client_id: string | null;
 }
 
 const KEY_COLUMNS = 'id, prefix, label, created_at, expires_at, last_used_at, revoked_at';
@@ -107,7 +111,8 @@ export function pgApiKeyRepository(pool: Queryable): ApiKeyRepository {
     async findByHash(hash) {
       const { rows } = await pool.query<MatchRow>(
         `SELECT k.id AS key_id, k.prefix, k.expires_at, k.revoked_at,
-                s.id AS system_id, s.name AS system_name, s.institution_id, s.status
+                s.id AS system_id, s.name AS system_name, s.institution_id, s.status,
+                s.autentica_client_id
            FROM system_api_keys k JOIN systems s ON s.id = k.system_id
           WHERE k.key_hash = $1`,
         [hash],
@@ -124,6 +129,7 @@ export function pgApiKeyRepository(pool: Queryable): ApiKeyRepository {
           name: row.system_name,
           institutionId: row.institution_id,
           status: row.status,
+          autenticaClientId: row.autentica_client_id,
         },
       };
     },
@@ -138,13 +144,19 @@ export function pgApiKeyRepository(pool: Queryable): ApiKeyRepository {
 
     async findSystemByName(name) {
       const { rows } = await pool.query<SystemRow>(
-        'SELECT id, name, institution_id, status FROM systems WHERE name = $1',
+        'SELECT id, name, institution_id, status, autentica_client_id FROM systems WHERE name = $1',
         [name],
       );
       const row = rows[0];
       return row === undefined
         ? null
-        : { id: row.id, name: row.name, institutionId: row.institution_id, status: row.status };
+        : {
+            id: row.id,
+            name: row.name,
+            institutionId: row.institution_id,
+            status: row.status,
+            autenticaClientId: row.autentica_client_id,
+          };
     },
 
     async insert(key) {

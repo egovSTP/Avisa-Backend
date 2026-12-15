@@ -94,6 +94,9 @@ export function apiKeyAuth(options: ApiKeyAuthOptions): RequestHandler {
       systemName: match.system.name,
       institutionId: match.system.institutionId,
       apiKeyPrefix: match.prefix,
+      ...(match.system.autenticaClientId === null
+        ? {}
+        : { autenticaClientId: match.system.autenticaClientId }),
     };
     req.principal = principal;
     next();

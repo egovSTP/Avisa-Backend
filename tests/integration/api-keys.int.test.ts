@@ -15,7 +15,12 @@ import {
 } from '../../src/modules/api-keys/repository.js';
 import { apiKeyService, type ApiKeyService } from '../../src/modules/api-keys/service.js';
 import { NotFoundError, ConflictError, ValidationError } from '../../src/http/errors.js';
-import { testApiKeyConfig, testAutenticaConfig, TEST_ROLES } from '../support/auth.js';
+import {
+  testApiKeyConfig,
+  testAutenticaConfig,
+  TEST_ROLES,
+  unusedKeySet,
+} from '../support/auth.js';
 import {
   DATABASE_SETUP_TIMEOUT_MS,
   startTestDatabase,
@@ -166,6 +171,7 @@ describe('the exposed API with keys from PostgreSQL', () => {
       logger,
       readiness: [],
       authenticators: createAuthenticators({
+        keys: unusedKeySet(),
         config: {
           apiKey: testApiKeyConfig(),
           autentica: testAutenticaConfig(),
