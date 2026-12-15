@@ -1,7 +1,7 @@
 /**
  * One run of a delivery job: one provider attempt for one delivery (ADR 0001).
  *
- *   1. Lock the delivery row (FOR UPDATE NOWAIT) in a transaction held for the whole
+ *   1. Lock the delivery row (FOR NO KEY UPDATE NOWAIT) in a transaction held for the whole
  *      run. A second worker on the same delivery (a job that expired and was retried
  *      while the first worker was still busy) is refused at once and retried later: a
  *      delivery is never handed to its provider by two workers at the same time. A

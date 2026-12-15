@@ -16,7 +16,7 @@ import type { Server as HttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
-import type { PgBoss } from 'pg-boss';
+import type { JobAttempt, PgBoss } from 'pg-boss';
 import type { SystemPrincipal } from '../../src/auth/principal.js';
 import { emailRateBudget, type EmailRateConfig } from '../../src/channels/email/rate-budget.js';
 import {
@@ -44,7 +44,11 @@ import { templateService } from '../../src/modules/templates/service.js';
 import { createQueueRuntime, type QueueRuntime } from '../../src/queue/boss.js';
 import { DELIVERY_QUEUES, pgBossDeliveryQueue } from '../../src/queue/delivery-queue.js';
 import { startDeliveryWorkers } from '../../src/queue/delivery-workers.js';
-import { startEmailWorker, type EmailWorker } from '../../src/queue/email-worker.js';
+import {
+  startEmailWorker,
+  type EmailWorker,
+  type EmailWorkerBoss,
+} from '../../src/queue/email-worker.js';
 import {
   DATABASE_SETUP_TIMEOUT_MS,
   startTestDatabase,
@@ -79,12 +83,23 @@ interface Send {
 const sends: Send[] = [];
 /** Per recipient address: the outcomes of successive calls; default: the fake's own. */
 const scripts = new Map<string, HandlerResult[]>();
+/**
+ * Per recipient address: the next send waits for this before it answers, ignoring the
+ * run's abort signal, as the SMTP handler does.
+ */
+const holds = new Map<string, Promise<void>>();
 
 function countingHandlers(worker: string) {
   return fakeChannelHandlers({
-    decide: (delivery, { call }) => {
+    decide: async (delivery, { call }) => {
       if (call === 'send') sends.push({ worker, deliveryId: delivery.deliveryId });
-      const step = scripts.get(delivery.recipient.email ?? '')?.shift();
+      const email = delivery.recipient.email ?? '';
+      const hold = call === 'send' ? holds.get(email) : undefined;
+      if (hold !== undefined) {
+        holds.delete(email);
+        await hold;
+      }
+      const step = scripts.get(email)?.shift();
       return step ?? defaultFakeResult(delivery);
     },
   });
@@ -164,8 +179,38 @@ function observed(gate: EmailRateGate, worker: string): EmailRateGate {
   };
 }
 
+interface Settle {
+  worker: string;
+  op: 'complete' | 'fail';
+  jobId: string;
+  retryCount: number;
+  affected: number;
+}
+/** Every complete() and fail() of the e-mail loops, from both instances, in order. */
+const settles: Settle[] = [];
+
+/** The instance's pg-boss, recording what each settle by attempt changed. */
+function recordingBoss(boss: PgBoss, worker: string): EmailWorkerBoss {
+  const record = (op: Settle['op'], attempt: JobAttempt, affected: number): void => {
+    settles.push({ worker, op, jobId: attempt.id, retryCount: attempt.retryCount, affected });
+  };
+  return {
+    complete: async (name: string, job: JobAttempt, data?: object | null, options?: object) => {
+      const result = await boss.complete(name, job, data, options);
+      record('complete', job, result.affected);
+      return result;
+    },
+    fail: async (name: string, job: JobAttempt, data?: unknown, options?: object) => {
+      const result = await boss.fail(name, job, data, options);
+      record('fail', job, result.affected);
+      return result;
+    },
+    send: boss.send.bind(boss),
+  };
+}
+
 /** One gate and one e-mail worker (three loops) per instance, all on this budget. */
-function startEmailWorkers(rate: EmailRateConfig): void {
+function startEmailWorkers(rate: EmailRateConfig, jobExpireSeconds = 30): void {
   const budget = emailRateBudget(rate);
   for (const instance of instances) {
     const gate = observed(
@@ -175,13 +220,13 @@ function startEmailWorkers(rate: EmailRateConfig): void {
     gates.push(gate);
     emailWorkers.push(
       startEmailWorker({
-        boss: instance.boss,
+        boss: recordingBoss(instance.boss, instance.name),
         pool: instance.pool,
         gate,
         processor: instance.processor,
         config: {
           concurrency: 3,
-          jobExpireSeconds: 30,
+          jobExpireSeconds,
           cooldownMinutes: COOLDOWN_MINUTES,
           pollingIntervalSeconds: 0.1,
           // Short, so a loop that waits on a cooldown sees it shortened quickly.
@@ -276,7 +321,9 @@ afterAll(async () => {
 beforeEach(async () => {
   sends.length = 0;
   reservations.length = 0;
+  settles.length = 0;
   scripts.clear();
+  holds.clear();
   await instances[0]?.boss.deleteAllJobs(QUEUE);
   await pool.query('DELETE FROM email_send_slots');
   await pool.query('UPDATE email_rate_buckets SET cooldown_until = NULL');
@@ -292,11 +339,12 @@ let nextRecipient = 0;
 
 /** Accepts one e-mail notification; returns its delivery id. */
 async function submitEmail(
-  options: { urgent?: boolean; script?: HandlerResult[] } = {},
+  options: { urgent?: boolean; script?: HandlerResult[]; hold?: Promise<void> } = {},
 ): Promise<string> {
   nextRecipient += 1;
   const email = `pessoa-${String(nextRecipient)}@example.org`;
   if (options.script !== undefined) scripts.set(email, [...options.script]);
+  if (options.hold !== undefined) holds.set(email, options.hold);
   const { notification } = await submitService.submit(
     principal,
     randomUUID(),
@@ -542,8 +590,79 @@ describe('e-mail rate limit: the provider refuses for its own cap', () => {
   });
 });
 
+describe('e-mail rate limit: a run that outlives its expiry', () => {
+  it('is aborted, and its late settle leaves the re-fetched attempt alone', async () => {
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      const id = await submitEmail({ hold: held });
+      // The e-mail job of that delivery, by its own id (looked up, not assumed).
+      const [queued] = await jobs([id]);
+      if (queued === undefined) throw new Error('the e-mail job was not enqueued');
+      const jobId = queued.id;
+      // Expires after 3 s; pg-boss's supervisor (every second here) then retries it.
+      const expiring = await admin.query(
+        'UPDATE pgboss.job SET expire_seconds = 3 WHERE name = $1 AND id = $2',
+        [QUEUE, jobId],
+      );
+      expect(expiring.rowCount).toBe(1);
+
+      startEmailWorkers({ limitPerHour: 10, safetyMargin: 1, priorityReserve: 0 }, 3);
+      await waitForSends(1);
+      const first = sends[0]?.worker;
+
+      // Expired, retried, and taken again (by any loop) while the first run still holds on.
+      let seen: JobRow | undefined;
+      try {
+        await waitFor('the expired job to be re-fetched', async () => {
+          [seen] = await jobs([id]);
+          if (seen === undefined) return undefined;
+          return seen.retry_count >= 2 || (seen.retry_count >= 1 && seen.state === 'active')
+            ? seen
+            : undefined;
+        });
+      } catch (error) {
+        throw new Error(
+          `${(error as Error).message}; last seen: ${JSON.stringify(seen)}; settles: ${JSON.stringify(settles)}`,
+          { cause: error },
+        );
+      }
+      expect(settles.some((settle) => settle.retryCount === 0)).toBe(false);
+
+      // The first run finally returns: it sent, so its loop completes its own attempt,
+      // which pg-boss has already moved on from.
+      release();
+      const late = await waitFor('the first run to settle', () =>
+        settles.find((settle) => settle.jobId === jobId && settle.retryCount === 0),
+      );
+      expect(late).toMatchObject({ worker: first, op: 'complete', affected: 0 });
+
+      // The retry carries the delivery on: it finds it sent and completes, sending nothing.
+      const [done] = await waitFor('the retried attempt to complete', async () => {
+        const rows = await jobs([id]);
+        return rows[0]?.state === 'completed' ? rows : undefined;
+      });
+      expect(done?.retry_count).toBeGreaterThanOrEqual(1);
+      const completedBy = settles.filter(
+        (settle) => settle.jobId === jobId && settle.op === 'complete' && settle.affected === 1,
+      );
+      expect(completedBy).toHaveLength(1);
+      expect(completedBy[0]?.retryCount).toBe(done?.retry_count);
+      await stopEmailWorkers();
+
+      expect(sends.filter((send) => send.deliveryId === id)).toHaveLength(1);
+      expect((await deliveries([id]))[0]).toMatchObject({ status: 'sent', attempts: 1 });
+    } finally {
+      // Never leave a run held: stop() would wait for it for ever.
+      release();
+    }
+  }, 120_000);
+});
+
 describe('e-mail rate limit: metrics', () => {
-  it('serves GET /metrics/email-rate from the worker health server', async () => {
+  it('serves GET /health/email-rate from the worker health server', async () => {
     startEmailWorkers({ limitPerHour: 10, safetyMargin: 1, priorityReserve: 0.2 });
     await submitEmails(2);
     await waitForSends(2);
@@ -558,7 +677,7 @@ describe('e-mail rate limit: metrics', () => {
     });
     health.listen(0, '127.0.0.1');
     await once(health, 'listening');
-    const url = `http://127.0.0.1:${String((health.address() as AddressInfo).port)}/metrics/email-rate`;
+    const url = `http://127.0.0.1:${String((health.address() as AddressInfo).port)}/health/email-rate`;
     try {
       const response = await fetch(url);
       expect(response.status).toBe(200);
@@ -575,7 +694,10 @@ describe('e-mail rate limit: metrics', () => {
       const until = await gate.cooldown(COOLDOWN_MINUTES);
       const cooling = await fetch(url);
       expect(cooling.status).toBe(200);
-      expect(await cooling.json()).toMatchObject({ coolingDownUntil: until.toISOString() });
+      const coolingStatus = (await cooling.json()) as { secondsToNextSlot: number };
+      expect(coolingStatus).toMatchObject({ coolingDownUntil: until.toISOString() });
+      // The cooldown, not the window, says when the next e-mail may go.
+      expect(coolingStatus.secondsToNextSlot).toBeGreaterThan(COOLDOWN_MINUTES * 60 - 30);
     } finally {
       health.close();
     }
