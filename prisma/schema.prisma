@@ -118,37 +118,42 @@ model Institution {
 /// A State system allowed to send. It calls the exposed API through the PDI with one of
 /// its API keys (system_api_keys, ADR 0004).
 model System {
-  id                    String           @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  id                     String           @id @default(dbgenerated("uuidv7()")) @db.Uuid
   /// Stable lower-case slug, e.g. govpay. Used in logs and metrics.
-  name                  String           @unique
+  name                   String           @unique
   /// Shown to people, and used as the e-mail sender name ("GovPay <noreply@avisa.gov.st>").
-  displayName           String           @map("display_name")
-  institutionId         String           @map("institution_id")
-  institution           Institution      @relation(fields: [institutionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  displayName            String           @map("display_name")
+  institutionId          String           @map("institution_id")
+  institution            Institution      @relation(fields: [institutionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   /// The system's application on the PDI (WSO2), for reference and support. Not used to
   /// authenticate: the API key does that.
-  wso2ApplicationId     String?          @unique @map("wso2_application_id")
+  wso2ApplicationId      String?          @unique @map("wso2_application_id")
   /// That application's OAuth client id (consumer key), for reference.
-  wso2ClientId          String?          @unique @map("wso2_client_id")
-  status                SystemStatus     @default(active)
+  wso2ClientId           String?          @unique @map("wso2_client_id")
+  status                 SystemStatus     @default(active)
   /// Where delivery status changes are posted, unless the notification gives its own.
-  webhookUrl            String?          @map("webhook_url")
+  webhookUrl             String?          @map("webhook_url")
   /// Must be one of the system's assigned SMS senders (composite foreign key).
-  defaultSmsSenderId    String?          @map("default_sms_sender_id") @db.Uuid
-  defaultSmsSender      SystemSmsSender? @relation("SystemDefaultSmsSender", fields: [id, defaultSmsSenderId], references: [systemId, smsSenderId], onDelete: Restrict, onUpdate: Restrict)
+  defaultSmsSenderId     String?          @map("default_sms_sender_id") @db.Uuid
+  defaultSmsSender       SystemSmsSender? @relation("SystemDefaultSmsSender", fields: [id, defaultSmsSenderId], references: [systemId, smsSenderId], onDelete: Restrict, onUpdate: Restrict)
   /// Overrides the institution's default e-mail sender (e.g. govpay@avisa.gov.st).
-  emailSenderOverrideId String?          @map("email_sender_override_id") @db.Uuid
-  emailSenderOverride   EmailSender?     @relation("SystemEmailSenderOverride", fields: [emailSenderOverrideId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  emailSenderOverrideId  String?          @map("email_sender_override_id") @db.Uuid
+  emailSenderOverride    EmailSender?     @relation("SystemEmailSenderOverride", fields: [emailSenderOverrideId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   /// Optional Reply-To of the system's e-mails. Lower case.
-  emailReplyTo          String?          @map("email_reply_to")
+  emailReplyTo           String?          @map("email_reply_to")
   /// Optional logo in the e-mail layout's header (T3.3). https only (CHECK).
-  emailLogoUrl          String?          @map("email_logo_url")
-  /// SMS parts per day (UTC); null means no limit.
-  smsDailyLimit         Int?             @map("sms_daily_limit")
-  /// E-mails per day (UTC); null means no limit.
-  emailDailyLimit       Int?             @map("email_daily_limit")
-  createdAt             DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt             DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  emailLogoUrl           String?          @map("email_logo_url")
+  /// Limits (T4.2), checked when a notification is requested; null means the default
+  /// from the configuration (LIMIT_*). SMS parts per day (UTC).
+  smsDailyLimit          Int?             @map("sms_daily_limit")
+  /// E-mails per day (UTC).
+  emailDailyLimit        Int?             @map("email_daily_limit")
+  /// Notifications accepted per minute (sliding).
+  requestsPerMinuteLimit Int?             @map("requests_per_minute_limit")
+  /// Notifications to one recipient (phone, e-mail or user id) per hour (sliding).
+  recipientHourlyLimit   Int?             @map("recipient_hourly_limit")
+  createdAt              DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   smsSenders     SystemSmsSender[]     @relation("SystemSmsSenders")
   apiKeys        SystemApiKey[]
@@ -157,6 +162,7 @@ model System {
   notifications  Notification[]
   usage          UsageDaily[]
   smsUsage       SmsUsageDaily[]
+  pendingUsage   UsagePending?
 
   @@index([institutionId])
   @@index([emailSenderOverrideId])
@@ -369,6 +375,10 @@ model Notification {
   @@index([systemId, createdAt(sort: Desc)])
   @@index([templateVersionId, systemId])
   @@index([testRequestedBy, createdAt])
+  // The per-recipient limit (T4.2).
+  @@index([systemId, recipientPhone, createdAt])
+  @@index([systemId, recipientEmail, createdAt])
+  @@index([systemId, recipientUserId, createdAt])
   @@map("notifications")
 }
 
@@ -570,6 +580,19 @@ model WebhookAttempt {
 
   @@unique([dispatchId, attempt])
   @@map("webhook_attempts")
+}
+
+/// Per system, the SMS parts and e-mails accepted but still queued, so not yet in the
+/// daily counters (T4.2). Kept by the usage_pending_track trigger on deliveries (hand-written
+/// SQL); avisa_app only reads it.
+model UsagePending {
+  systemId  String   @id @map("system_id") @db.Uuid
+  system    System   @relation(fields: [systemId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  smsParts  Int      @default(0) @map("sms_parts")
+  emails    Int      @default(0)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("usage_pending")
 }
 
 /// E-mail usage per system per day (UTC), for limits and for billing each institution.

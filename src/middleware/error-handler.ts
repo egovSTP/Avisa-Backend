@@ -2,7 +2,7 @@
  * The last two middlewares: unknown routes become 404, and every error becomes an
  * RFC 9457 problem+json response.
  *
- * - AppError: its own status, title and detail.
+ * - AppError: its own status, title and detail, and its headers (Retry-After).
  * - A ZodError that escaped a handler: 400 with the failing fields.
  * - Body parser errors: invalid JSON 400, too large 413, unsupported encoding 415.
  * - Anything else: 500, logged with its stack. The stack is in the response only
@@ -83,6 +83,7 @@ export function errorHandler(options: ErrorHandlerOptions): ErrorRequestHandler 
         ...(known instanceof ValidationError ? { fields: known.errors.map((e) => e.pointer) } : {}),
       });
       problem = problemFromAppError(known, req.path, requestId);
+      res.set(known.headers);
     } else {
       logger.error('request failed', { error });
       problem = problemFromAppError(

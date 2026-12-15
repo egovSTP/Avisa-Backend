@@ -39,6 +39,8 @@ export interface SystemFields {
   emailLogoUrl: string | null;
   smsDailyLimit: number | null;
   emailDailyLimit: number | null;
+  requestsPerMinuteLimit: number | null;
+  recipientHourlyLimit: number | null;
 }
 
 export interface SystemSummary {
@@ -83,6 +85,8 @@ interface FullRow extends SummaryRow {
   email_logo_url: string | null;
   sms_daily_limit: number | null;
   email_daily_limit: number | null;
+  requests_per_minute_limit: number | null;
+  recipient_hourly_limit: number | null;
   sms_senders: SmsSenderRef[];
 }
 
@@ -146,6 +150,7 @@ export async function findSystem(
             y.default_sms_sender_id, y.email_sender_override_id,
             o.address AS override_address, o.active AS override_active,
             y.email_reply_to, y.email_logo_url, y.sms_daily_limit, y.email_daily_limit,
+            y.requests_per_minute_limit, y.recipient_hourly_limit,
             coalesce((SELECT json_agg(json_build_object('id', s.id, 'name', s.name,
                                                         'active', s.active) ORDER BY s.name)
                         FROM system_sms_senders a JOIN sms_senders s ON s.id = a.sms_sender_id
@@ -173,6 +178,8 @@ export async function findSystem(
     emailLogoUrl: row.email_logo_url,
     smsDailyLimit: row.sms_daily_limit,
     emailDailyLimit: row.email_daily_limit,
+    requestsPerMinuteLimit: row.requests_per_minute_limit,
+    recipientHourlyLimit: row.recipient_hourly_limit,
     smsSenders,
     defaultSmsSender: smsSenders.find((s) => s.id === row.default_sms_sender_id) ?? null,
     emailSenderOverride:
@@ -215,10 +222,13 @@ export async function lockSystemFields(
     email_logo_url: string | null;
     sms_daily_limit: number | null;
     email_daily_limit: number | null;
+    requests_per_minute_limit: number | null;
+    recipient_hourly_limit: number | null;
   }>(
     `SELECT id, name, display_name, institution_id, status, wso2_application_id, wso2_client_id,
             webhook_url, default_sms_sender_id, email_sender_override_id, email_reply_to,
-            email_logo_url, sms_daily_limit, email_daily_limit
+            email_logo_url, sms_daily_limit, email_daily_limit, requests_per_minute_limit,
+            recipient_hourly_limit
        FROM systems WHERE id = $1 FOR UPDATE`,
     [id],
   );
@@ -239,6 +249,8 @@ export async function lockSystemFields(
     emailLogoUrl: row.email_logo_url,
     smsDailyLimit: row.sms_daily_limit,
     emailDailyLimit: row.email_daily_limit,
+    requestsPerMinuteLimit: row.requests_per_minute_limit,
+    recipientHourlyLimit: row.recipient_hourly_limit,
   };
 }
 
@@ -256,4 +268,6 @@ export const SYSTEM_COLUMNS: Readonly<Record<keyof SystemFields, string>> = {
   emailLogoUrl: 'email_logo_url',
   smsDailyLimit: 'sms_daily_limit',
   emailDailyLimit: 'email_daily_limit',
+  requestsPerMinuteLimit: 'requests_per_minute_limit',
+  recipientHourlyLimit: 'recipient_hourly_limit',
 };

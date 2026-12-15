@@ -33,6 +33,7 @@ const TABLES = [
   'template_versions',
   'templates',
   'usage_daily',
+  'usage_pending',
   'user_sessions',
   'webhook_attempts',
   'webhook_dispatches',
@@ -65,6 +66,8 @@ const APP_PRIVILEGES: Record<(typeof TABLES)[number] | '_prisma_migrations', Pri
   system_webhook_secrets: ['SELECT', 'INSERT', 'UPDATE'],
   settings: ['SELECT', 'UPDATE'],
   usage_daily: ['SELECT', 'INSERT', 'UPDATE'],
+  // Written only by the usage_pending_track trigger (SECURITY DEFINER).
+  usage_pending: ['SELECT'],
   user_sessions: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
   seen_logout_tokens: ['SELECT', 'INSERT', 'DELETE'],
 };

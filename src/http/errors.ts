@@ -18,6 +18,8 @@ export interface AppErrorOptions {
   cause?: unknown;
   /** Extra members of the problem object, e.g. { checks } for readiness. */
   extensions?: Record<string, unknown>;
+  /** Response headers sent with the problem, e.g. Retry-After on a 429. */
+  headers?: Record<string, string>;
 }
 
 export abstract class AppError extends Error {
@@ -30,12 +32,14 @@ export abstract class AppError extends Error {
   /** Explanation of this occurrence, in pt-PT; shown to the caller. */
   readonly detail: string | undefined;
   readonly extensions: Record<string, unknown>;
+  readonly headers: Readonly<Record<string, string>>;
 
   constructor(detail?: string, options: AppErrorOptions = {}) {
     super(detail, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = new.target.name;
     this.detail = detail;
     this.extensions = options.extensions ?? {};
+    this.headers = options.headers ?? {};
   }
 
   get type(): string {
@@ -86,6 +90,12 @@ export class ConflictError extends AppError {
   override readonly status = 409;
   override readonly code = 'conflict';
   override readonly title = 'Conflito com o estado atual';
+}
+
+export class NotAcceptableError extends AppError {
+  override readonly status = 406;
+  override readonly code = 'not-acceptable';
+  override readonly title = 'Formato de resposta não disponível';
 }
 
 export class PayloadTooLargeError extends AppError {

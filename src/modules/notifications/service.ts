@@ -16,6 +16,10 @@
  *      An e-mail address on the suppression list (T3.3) is not sent to: its delivery is
  *      failed in the same transaction (queued -> failed, EMAIL_SUPPRESSED, with its
  *      webhook) and not enqueued. The other channels go ahead; the answer is still 202.
+ *      The system's limits (T4.2, usage/limits.ts) are checked in the same transaction,
+ *      under a lock per system, once the rows are written and before the jobs: over a
+ *      limit, 429 and everything rolls back. A repeat (step 1, or a concurrent request
+ *      with the same key) never reaches them, so it never counts.
  *
  * The system is always the authenticated one (principal), never one from the request.
  */
@@ -37,6 +41,7 @@ import type { DeliveryStateMachine, TransitionResult } from '../deliveries/state
 import { effectiveEmailSender, type SenderLookup } from '../senders/repository.js';
 import { EMAIL_SUPPRESSED, type SuppressionLookup } from '../suppressions/repository.js';
 import type { TemplateLookup } from '../templates/repository.js';
+import type { LimitWarning, UsageLimits } from '../usage/limits.js';
 import {
   templateChannels,
   type RenderedContent,
@@ -69,6 +74,11 @@ export interface NotificationServiceDeps {
   smsMaxParts?: number;
   /** Counts `queued` per channel (T4.4). */
   metrics?: DeliveryMetrics;
+  /**
+   * The limits per system (T4.2), on every request of a system (not on admin test sends,
+   * which have their own). Always given in production; tests leave it out to send freely.
+   */
+  limits?: UsageLimits;
 }
 
 export interface SubmitResult {
@@ -371,6 +381,8 @@ export function notificationService(deps: NotificationServiceDeps): Notification
     testRequestedBy: string | null;
     /** Runs first in the transaction (the test-send limit). */
     beforeInsert?: (client: pg.PoolClient) => Promise<void>;
+    /** Check the system's limits (T4.2): a system's own request. */
+    limited: boolean;
   }
 
   /**
@@ -384,18 +396,26 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       recipient.email !== null &&
       (await deps.suppressions.isSuppressed(recipient.email));
     const failedAtOnce: TransitionResult[] = [];
+    const limits = input.limited ? deps.limits : undefined;
+    let warnings: LimitWarning[] = [];
+    // Only the recipients of the requested channels are kept.
+    const kept = {
+      phone: channels.includes('sms') ? recipient.phone : null,
+      email: channels.includes('email') ? recipient.email : null,
+      userId: channels.includes('inapp') ? recipient.userId : null,
+    };
 
     const stored = await withTransaction(deps.pool, async (client) => {
+      await limits?.lock(client, input.systemId);
       await input.beforeInsert?.(client);
       const notificationId = await notifications.insertNotification(client, {
         systemId: input.systemId,
         idempotencyKey: input.idempotencyKey,
         requestHash: input.hash,
         reference: input.reference,
-        // Only the recipients of the requested channels are kept.
-        recipientPhone: channels.includes('sms') ? recipient.phone : null,
-        recipientEmail: channels.includes('email') ? recipient.email : null,
-        recipientUserId: channels.includes('inapp') ? recipient.userId : null,
+        recipientPhone: kept.phone,
+        recipientEmail: kept.email,
+        recipientUserId: kept.userId,
         templateVersionId: accepted.templateVersionId,
         callbackUrl: input.callbackUrl,
         testRequestedBy: input.testRequestedBy,
@@ -429,6 +449,16 @@ export function notificationService(deps: NotificationServiceDeps): Notification
         failedAtOnce.push(result);
         delivery.status = 'failed';
       }
+      if (limits !== undefined) {
+        const queued = deliveries.filter((delivery) => delivery.status === 'queued');
+        warnings = await limits.check(client, {
+          systemId: input.systemId,
+          notificationId,
+          recipient: kept,
+          smsParts: queued.some((d) => d.channel === 'sms') ? (accepted.smsParts ?? 1) : 0,
+          emails: queued.filter((d) => d.channel === 'email').length,
+        });
+      }
       // Called even with no job: it refuses (503) while the queue is down, as for any request.
       await queue.enqueue(
         client,
@@ -446,6 +476,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
 
     for (const delivery of stored.deliveries) deps.metrics?.increment(delivery.channel, 'queued');
     deps.stateMachine.publish(failedAtOnce);
+    limits?.report({ id: input.systemId, name: input.systemName }, warnings);
     return { ...stored, suppressed };
   }
 
@@ -474,6 +505,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
         callbackUrl: request.callbackUrl ?? null,
         accepted,
         testRequestedBy: null,
+        limited: true,
       });
 
       if (stored === null) {
@@ -531,6 +563,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
         },
         testRequestedBy: test.requestedBy,
         beforeInsert: test.beforeInsert,
+        limited: false,
       });
       if (stored === null) throw new Error('a fresh idempotency key was already used');
       logger.info('notification accepted', {

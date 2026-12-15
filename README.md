@@ -276,7 +276,32 @@ curl -X POST "$AVISA/notifications" -H "X-API-Key: $KEY" -H "Idempotency-Key: go
 - SMS usage is counted in `sms_usage_daily` per UTC day, system, institution and Sender
   ID (one Unitel account each), in the transaction that moves the delivery to `sent`:
   messages and parts. A failed or retried SMS is not counted; a delivered one is not
-  counted twice.
+  counted twice. E-mails are counted the same way in `usage_daily.emails`, when the SMTP
+  server accepts them.
+
+**Limits per system** (T4.2, [src/modules/usage/limits.ts](src/modules/usage/limits.ts)).
+`POST /notifications` checks four limits in the transaction that stores the notification,
+after writing it and before enqueueing it. Over one, it answers 429 problem+json with
+`Retry-After`, and `limit` names which one (`requests-per-minute`,
+`messages-per-recipient-per-hour`, `sms-parts-per-day`, `emails-per-day`). The whole
+transaction rolls back: nothing is stored and nothing counts.
+
+- Each limit is the system's own (admin API: `requestsPerMinuteLimit`,
+  `recipientHourlyLimit`, `smsDailyLimit`, `emailDailyLimit`), or `LIMIT_*` from the
+  configuration when null.
+- The two windows slide (the last 60 s, the last hour) and are counted from
+  `notifications`. A repeated request (same idempotency key) writes no row, so it never
+  counts, even at the limit. Per recipient, any one of phone, e-mail or user id matching
+  counts.
+- The daily limits (UTC) add what was sent today (`sms_usage_daily` over all the system's
+  senders, `usage_daily.emails`) to what is still queued (`usage_pending`, kept by a
+  trigger on `deliveries`). Without the queued part, a burst would pass before the
+  workers sent the first. A daily limit applies only to a request that uses its channel.
+- Several API instances: each request takes a PostgreSQL advisory lock for its system
+  first, so a system's requests decide one at a time. Other systems are not held up.
+- Reaching 80% and 100% of a daily limit logs a warning, `alert: "usage-limit"`, with
+  `limit`, `percent`, `used` and `max`, for monitoring (T4.4).
+- Admin test sends have their own limit and do not count here.
 
 **Templates** ([src/modules/templates](src/modules/templates)). A template version is
 immutable: its declared variables and its content per channel (SMS text; e-mail subject,
@@ -501,16 +526,17 @@ session cookie. Two profiles, from the Autentica roles `AUTH_ROLE_ADMIN` and
   and manages its templates. Senders, limits, keys and secrets are admin-only (403).
   Every query is scoped in SQL, not only in the route.
 
-| Routes under `/admin`                                     | What for                                                       |
-| --------------------------------------------------------- | -------------------------------------------------------------- |
-| `GET /me`                                                 | Profile, institution, whether test sends are possible          |
-| `/institutions` (`POST /institutions/sync`)               | The cached Institutions API; its default e-mail sender         |
-| `/systems`, `/systems/{id}/sms-senders/{smsSenderId}`     | Systems, their senders, limits and effective e-mail sender     |
-| `/systems/{id}/api-keys`, `/systems/{id}/webhook-secrets` | Issue (shown once), list, revoke, rotate (with a grace period) |
-| `/sms-senders`, `/email-senders`, `/settings/...`         | Senders and Avisa's default e-mail sender                      |
-| `/templates`, `/base-templates`                           | Drafts, versions, publish, preview, test send, copy a base     |
-| `POST /email-suppressions/search` and `/remove`           | The suppression list                                           |
-| `POST /notifications/search`, `GET /notifications/{id}`   | Search (no content; recipients masked) and events              |
+| Routes under `/admin`                                     | What for                                                        |
+| --------------------------------------------------------- | --------------------------------------------------------------- |
+| `GET /me`                                                 | Profile, institution, whether test sends are possible           |
+| `/institutions` (`POST /institutions/sync`)               | The cached Institutions API; its default e-mail sender          |
+| `/systems`, `/systems/{id}/sms-senders/{smsSenderId}`     | Systems, their senders, limits and effective e-mail sender      |
+| `/systems/{id}/api-keys`, `/systems/{id}/webhook-secrets` | Issue (shown once), list, revoke, rotate (with a grace period)  |
+| `/sms-senders`, `/email-senders`, `/settings/...`         | Senders and Avisa's default e-mail sender                       |
+| `/templates`, `/base-templates`                           | Drafts, versions, publish, preview, test send, copy a base      |
+| `POST /email-suppressions/search` and `/remove`           | The suppression list                                            |
+| `POST /notifications/search`, `GET /notifications/{id}`   | Search (no content; recipients masked) and events               |
+| `GET /usage?from&to&groupBy=institution\|system\|sender`  | Usage report (SMS, parts, e-mails); CSV with `Accept: text/csv` |
 
 Every write adds a row to `admin_audit_log` in its own transaction. Recipient and
 suppressed addresses travel in request bodies, never in URLs. A test send goes only to

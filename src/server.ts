@@ -20,6 +20,7 @@ import { deliveryMetrics } from './modules/deliveries/metrics.js';
 import { deliveryStateMachine } from './modules/deliveries/state-machine.js';
 import { pgNotificationRepository } from './modules/notifications/repository.js';
 import { notificationService } from './modules/notifications/service.js';
+import { limitDefaultsFromEnv, usageLimits } from './modules/usage/limits.js';
 import {
   institutionApiClient,
   institutionApiConfigFromEnv,
@@ -130,6 +131,7 @@ const notifications = notificationService({
   contentRetentionDays: env.CONTENT_RETENTION_DAYS,
   smsMaxParts: env.SMS_MAX_PARTS,
   metrics,
+  limits: usageLimits({ defaults: limitDefaultsFromEnv(env), logger }),
 });
 
 // The admin API (T4.1), behind the Avisa-Frontend session.

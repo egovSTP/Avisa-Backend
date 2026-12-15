@@ -217,6 +217,21 @@ const adminSchema = {
   ADMIN_TEST_SEND_DAILY_LIMIT: wholeNumber(0, 1000).default(10),
 };
 
+/**
+ * Default limits per system (T4.2), for every system whose own limit (set through the
+ * admin API) is null. Checked when a notification is requested; over a limit, 429.
+ */
+const limitsSchema = {
+  // Notifications accepted per minute (sliding window).
+  LIMIT_REQUESTS_PER_MINUTE: wholeNumber(1, 1_000_000).default(600),
+  // SMS parts per day (UTC): sent (sms_usage_daily, every sender) plus still queued.
+  LIMIT_SMS_PARTS_PER_DAY: wholeNumber(1, 10_000_000).default(2000),
+  // E-mails per day (UTC): sent (usage_daily) plus still queued.
+  LIMIT_EMAILS_PER_DAY: wholeNumber(1, 10_000_000).default(5000),
+  // Notifications from one system to one recipient per hour (sliding window).
+  LIMIT_MESSAGES_PER_RECIPIENT_PER_HOUR: wholeNumber(1, 100_000).default(10),
+};
+
 const INSTITUTION_API_GROUP = [
   'INSTITUTION_API_KEY',
   'PDI_CONSUMER_KEY',
@@ -229,6 +244,7 @@ const envSchema = z
     ...deliverySchema,
     ...webhookSchema,
     ...adminSchema,
+    ...limitsSchema,
     NODE_ENV: z
       .enum(['development', 'test', 'production'], {
         error: 'must be one of: development, test, production',

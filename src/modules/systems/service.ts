@@ -177,13 +177,16 @@ export function systemService(deps: SystemServiceDeps) {
             emailLogoUrl: input.emailLogoUrl ?? null,
             smsDailyLimit: input.smsDailyLimit ?? null,
             emailDailyLimit: input.emailDailyLimit ?? null,
+            requestsPerMinuteLimit: input.requestsPerMinuteLimit ?? null,
+            recipientHourlyLimit: input.recipientHourlyLimit ?? null,
           };
           const { rows } = await client.query<{ id: string }>(
             `INSERT INTO systems (name, display_name, institution_id, wso2_application_id,
                                   wso2_client_id, webhook_url, email_sender_override_id,
                                   email_reply_to, email_logo_url, sms_daily_limit,
-                                  email_daily_limit)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+                                  email_daily_limit, requests_per_minute_limit,
+                                  recipient_hourly_limit)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id`,
             Object.values(values),
           );
           const id = rows[0]?.id;

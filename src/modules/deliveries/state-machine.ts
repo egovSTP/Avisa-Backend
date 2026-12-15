@@ -19,9 +19,10 @@
  * is written. Any other change (a late report that would move it backwards, or out of a
  * final status) is recorded as an event with applied = false and changes nothing.
  *
- * An SMS leaving queued for sent (or straight for delivered) is when the provider accepted
- * it, and when Unitel bills it: its usage (sms_usage_daily) is counted in the same
- * transaction, once, since a delivery leaves queued only once.
+ * An SMS or an e-mail leaving queued for sent (or straight for delivered) is when the
+ * provider accepted it, and when Unitel bills an SMS: its usage (sms_usage_daily,
+ * usage_daily.emails) is counted in the same transaction, once, since a delivery leaves
+ * queued only once. The daily limits (T4.2) read these counters.
  *
  * Applied changes are published on the DeliveryEventBus and counted, after the commit.
  * Work that must commit with the change (recording its webhook, T1.6) goes in
@@ -32,7 +33,7 @@ import { withTransaction } from '../../db/transaction.js';
 import type { Logger } from '../../logging/logger.js';
 import type { DeliveryChannel } from '../../queue/delivery-queue.js';
 import type { DeliveryStatus } from '../notifications/schemas.js';
-import { countSmsAccepted } from '../usage/repository.js';
+import { countEmailAccepted, countSmsAccepted } from '../usage/repository.js';
 import type { DeliveryEventBus, DeliveryStatusChanged } from './events.js';
 import type { DeliveryMetrics } from './metrics.js';
 
@@ -219,6 +220,12 @@ export function deliveryStateMachine(deps: StateMachineDeps): DeliveryStateMachi
             deliveryId: change.deliveryId,
           });
         }
+      }
+      if (current.channel === 'email' && from === 'queued' && change.to !== 'failed') {
+        await countEmailAccepted(client, {
+          deliveryId: change.deliveryId,
+          occurredAt: change.occurredAt ?? null,
+        });
       }
       const applied: DeliveryStatusChanged = {
         eventId: event.id,

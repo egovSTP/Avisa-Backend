@@ -100,6 +100,10 @@ describe('parseEnv', () => {
       INSTITUTION_SYNC_CRON: '0 2 * * *',
       EMAIL_SENDER_ALLOWED_DOMAINS: ['avisa.gov.st'],
       ADMIN_TEST_SEND_DAILY_LIMIT: 10,
+      LIMIT_REQUESTS_PER_MINUTE: 600,
+      LIMIT_SMS_PARTS_PER_DAY: 2000,
+      LIMIT_EMAILS_PER_DAY: 5000,
+      LIMIT_MESSAGES_PER_RECIPIENT_PER_HOUR: 10,
     });
   });
 

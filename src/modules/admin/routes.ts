@@ -15,6 +15,7 @@
  *   /admin/templates, /admin/base-templates
  *   /admin/email-suppressions    search, remove
  *   /admin/notifications         search, view with events
+ *   /admin/usage                 usage report, JSON or CSV (T4.2)
  */
 import type pg from 'pg';
 import type { Feature } from '../../app.js';
@@ -30,6 +31,7 @@ import { registerSystemRoutes } from '../systems/routes.js';
 import type { SystemService } from '../systems/service.js';
 import type { TemplateAdminService } from '../templates/admin.js';
 import { registerTemplateRoutes } from '../templates/routes.js';
+import { registerUsageRoutes } from '../usage/routes.js';
 import { ALL_INSTITUTIONS, actorOf, requireDashboardProfile } from './access.js';
 import { ADMIN_SECURITY, ADMIN_TAG, adminProblems } from './openapi.js';
 import { adminMeSchema } from './schemas.js';
@@ -100,6 +102,7 @@ export function adminFeature(deps: AdminDeps): Feature {
       registerTemplateRoutes(router, openapi, deps.templates);
       registerSuppressionRoutes(router, openapi, { pool: deps.pool });
       registerAdminNotificationRoutes(router, openapi, { pool: deps.pool });
+      registerUsageRoutes(router, openapi, { pool: deps.pool });
     },
   };
 }

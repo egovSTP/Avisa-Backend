@@ -42,8 +42,22 @@ const writableFields = {
   }),
   emailReplyTo: emailAddress.nullable(),
   emailLogoUrl: logoUrl.openapi({ description: 'Logótipo no cabeçalho dos e-mails (https).' }),
-  smsDailyLimit: limit.openapi({ description: 'Partes de SMS por dia (UTC); null sem limite.' }),
-  emailDailyLimit: limit.openapi({ description: 'E-mails por dia (UTC); null sem limite.' }),
+  smsDailyLimit: limit.openapi({
+    description:
+      'Partes de SMS por dia (UTC), enviadas ou em fila, somando todos os remetentes; ' +
+      'null usa o limite predefinido do Avisa.',
+  }),
+  emailDailyLimit: limit.openapi({
+    description: 'E-mails por dia (UTC), enviados ou em fila; null usa o predefinido.',
+  }),
+  requestsPerMinuteLimit: limit.openapi({
+    description: 'Notificações aceites por minuto; null usa o predefinido.',
+  }),
+  recipientHourlyLimit: limit.openapi({
+    description:
+      'Notificações para o mesmo destinatário (telemóvel, e-mail ou utilizador) por hora; ' +
+      'null usa o predefinido.',
+  }),
 };
 
 export const createSystemBodySchema = z
@@ -59,6 +73,8 @@ export const createSystemBodySchema = z
     emailLogoUrl: writableFields.emailLogoUrl.optional(),
     smsDailyLimit: writableFields.smsDailyLimit.optional(),
     emailDailyLimit: writableFields.emailDailyLimit.optional(),
+    requestsPerMinuteLimit: writableFields.requestsPerMinuteLimit.optional(),
+    recipientHourlyLimit: writableFields.recipientHourlyLimit.optional(),
   })
   .openapi('CreateSystem');
 
@@ -80,6 +96,8 @@ export const updateSystemBodySchema = z
     emailLogoUrl: writableFields.emailLogoUrl.optional(),
     smsDailyLimit: writableFields.smsDailyLimit.optional(),
     emailDailyLimit: writableFields.emailDailyLimit.optional(),
+    requestsPerMinuteLimit: writableFields.requestsPerMinuteLimit.optional(),
+    recipientHourlyLimit: writableFields.recipientHourlyLimit.optional(),
   })
   .refine((body) => Object.keys(body).length > 0, { error: 'Indique pelo menos um campo.' })
   .openapi('UpdateSystem');
@@ -117,6 +135,8 @@ export const systemSchema = systemSummarySchema
     emailLogoUrl: z.string().nullable(),
     smsDailyLimit: z.int().nullable(),
     emailDailyLimit: z.int().nullable(),
+    requestsPerMinuteLimit: z.int().nullable(),
+    recipientHourlyLimit: z.int().nullable(),
     smsSenders: z.array(smsSenderRef),
     defaultSmsSender: smsSenderRef.nullable(),
     emailSenderOverride: emailSenderRef.nullable(),
