@@ -13,6 +13,7 @@
 import type { PgBoss } from 'pg-boss';
 import type { Logger } from '../logging/logger.js';
 import type { InstitutionSync } from '../modules/institutions/sync.js';
+import { safeJobHandler } from './job-errors.js';
 
 export const INSTITUTION_SYNC_QUEUE = 'institutions-sync';
 
@@ -32,15 +33,19 @@ export async function startInstitutionSync(
   }
   await boss.updateQueue(INSTITUTION_SYNC_QUEUE, { retryLimit: 0, expireInSeconds: 600 });
   await boss.schedule(INSTITUTION_SYNC_QUEUE, cron, null, { tz: 'UTC' });
-  await boss.work(INSTITUTION_SYNC_QUEUE, { batchSize: 1 }, async () => {
-    try {
-      await sync.run(null);
-    } catch (error) {
-      // Already logged with its reason by sync.ts when it is the API; the job ends
-      // failed either way and the next run tries again.
-      logger.error('institutions sync failed', { alert: 'institutions-sync', error });
-      throw error;
-    }
-  });
+  await boss.work(
+    INSTITUTION_SYNC_QUEUE,
+    { batchSize: 1 },
+    safeJobHandler(async () => {
+      try {
+        await sync.run(null);
+      } catch (error) {
+        // Already logged with its reason by sync.ts when it is the API; the job ends
+        // failed either way and the next run tries again.
+        logger.error('institutions sync failed', { alert: 'institutions-sync', error });
+        throw error;
+      }
+    }),
+  );
   logger.info('institutions sync scheduled', { queue: INSTITUTION_SYNC_QUEUE, cron });
 }

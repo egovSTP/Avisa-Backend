@@ -11,6 +11,7 @@
 import type { JobWithMetadata, PgBoss, WorkOptions } from 'pg-boss';
 import type { Logger } from '../logging/logger.js';
 import type { WebhookProcessor } from '../modules/webhooks/processor.js';
+import { safeJobHandler } from './job-errors.js';
 import { WEBHOOK_DEAD_LETTER_QUEUE, WEBHOOK_QUEUE, type WebhookJob } from './webhook-queue.js';
 
 export interface WebhookWorkerConfig {
@@ -53,20 +54,20 @@ export async function startWebhookWorkers(
   await boss.work<WebhookJob, undefined, WorkWithMetadata>(
     WEBHOOK_QUEUE,
     { includeMetadata: true, batchSize: 1, localConcurrency: config.concurrency, ...polling },
-    async (jobs: JobWithMetadata<WebhookJob>[]) => {
+    safeJobHandler(async (jobs: JobWithMetadata<WebhookJob>[]) => {
       for (const job of jobs) {
         await processor.process(job);
       }
-    },
+    }),
   );
   await boss.work<WebhookJob>(
     WEBHOOK_DEAD_LETTER_QUEUE,
     { batchSize: 1, ...polling },
-    async (jobs) => {
+    safeJobHandler(async (jobs) => {
       for (const job of jobs) {
         await processor.processDeadLetter(job);
       }
-    },
+    }),
   );
   logger.info('webhook worker started', {
     queue: WEBHOOK_QUEUE,

@@ -12,7 +12,8 @@ export const PG_LOCK_NOT_AVAILABLE = '55P03';
 
 export interface LockedDelivery extends DeliveryToSend {
   status: DeliveryStatus;
-  /** False once the retention purge has deleted the content. */
+  /** False when the notification has no content row. The retention purge (T4.3) keeps the
+   * row and nulls its columns, which hasContentFor() in the processor sees. */
   hasContent: boolean;
 }
 

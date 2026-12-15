@@ -307,7 +307,7 @@ describe('pg-boss schema', () => {
     expect(rows.map((row) => Number(row.version))).toEqual([needed]);
   });
 
-  it('has one delivery queue per channel, the webhook queue, their dead letter queues and the institutions sync', async () => {
+  it('has one delivery queue per channel, the webhook queue, their dead letter queues and the scheduled jobs', async () => {
     const { rows } = await app.query<{ name: string }>(
       'SELECT name FROM pgboss.queue ORDER BY name',
     );
@@ -318,6 +318,7 @@ describe('pg-boss schema', () => {
       'deliver-inapp',
       'deliver-sms',
       'institutions-sync',
+      'retention-purge',
       'webhook',
       'webhook-dead',
     ]);

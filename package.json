@@ -23,6 +23,7 @@
     "templates:base-sql": "tsx scripts/base-templates-sql.ts",
     "email:preview": "tsx scripts/preview-email-templates.ts",
     "webhook-secrets": "tsx src/cli/webhook-secrets.ts",
+    "recipients:lookup": "tsx src/cli/recipient-lookup.ts",
     "senders:seed": "tsx src/cli/seed-sms-senders.ts",
     "pgboss:sql": "tsx scripts/pgboss-sql.ts",
     "sms:test": "tsx scripts/send-test-sms.ts",
