@@ -94,6 +94,12 @@ The counters sit under `/health` on the worker's internal health port
 exempts from authentication. They carry no ids, recipients or content. T4.4 folds them into
 `/metrics`. The platform must not expose the worker port publicly.
 
+**Delivery row lock.** A run holds its delivery row `FOR NO KEY UPDATE NOWAIT`, not
+`FOR UPDATE`. Two runs still exclude each other, but a send slot (whose foreign key points
+at the delivery) can be inserted while a run holds the row. With `FOR UPDATE`, a run that
+outlives its expiry blocked the retry's slot insert while that insert held the gate's
+advisory lock, stalling every e-mail reservation. Do not go back to `FOR UPDATE`.
+
 **Rolling deploys.** Workers from before this change still run `boss.work()` on
 `deliver-email`, ungated, and would send past the budget beside the new loops. Stop the old
 workers before the new ones start.

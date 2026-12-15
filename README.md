@@ -293,7 +293,7 @@ limit, exponential back-off with jitter (`DELIVERY_RETRY_DELAY_SECONDS`, capped 
 `DELIVERY_RETRY_DELAY_MAX_SECONDS`) and expiry (`DELIVERY_JOB_EXPIRE_SECONDS`) with
 `updateQueue`; the schema is never changed at run time. For each job it:
 
-- locks the delivery row (`FOR UPDATE NOWAIT`) for the whole provider call, so two
+- locks the delivery row (`FOR NO KEY UPDATE NOWAIT`) for the whole provider call, so two
   workers can never send the same delivery; a second one gets the job back for later;
 - skips it unless it is still `queued`;
 - if an earlier attempt already got a provider reference, asks the handler to poll it

@@ -591,7 +591,7 @@ describe('e-mail rate limit: the provider refuses for its own cap', () => {
 });
 
 describe('e-mail rate limit: a run that outlives its expiry', () => {
-  it('is aborted, and its late settle leaves the re-fetched attempt alone', async () => {
+  it('is retried after its expiry, and its late settle leaves the re-fetched attempt alone', async () => {
     let release: () => void = () => undefined;
     const held = new Promise<void>((resolve) => {
       release = resolve;
