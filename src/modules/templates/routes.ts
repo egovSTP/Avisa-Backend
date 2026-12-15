@@ -183,7 +183,13 @@ const baseTemplateSchema = z
     description: z.string().nullable(),
     version: z.int(),
     variables: z.unknown(),
+    channel: z
+      .enum(['email', 'sms', 'inapp'])
+      .openapi({ description: 'O canal do modelo: cada modelo base tem conteúdo para um só.' }),
     emailSubject: z.string().nullable(),
+    smsText: z.string().nullable(),
+    inappTitle: z.string().nullable(),
+    inappBody: z.string().nullable(),
   })
   .openapi('BaseTemplate');
 
@@ -379,6 +385,31 @@ export function registerTemplateRoutes(
   router.get('/base-templates', async (_req, res) => {
     res.json(await templates.listBase());
   });
+
+  openapi.registerPath({
+    ...common,
+    method: 'get',
+    path: '/admin/base-templates/{key}/preview',
+    summary: 'Pré-visualizar um modelo pronto a usar',
+    description:
+      'Com os valores de exemplo, como chegaria: SMS em GSM-7 com as partes, email no ' +
+      'layout comum (com o nome e o logótipo de systemId, se indicado), cartão na aplicação.',
+    request: { params: baseParamsSchema, query: templateQuerySchema },
+    responses: {
+      200: json(previewSchema, 'A pré-visualização.'),
+      ...adminProblems(),
+      404: problemResponse('O modelo base ou o sistema não existe.'),
+    },
+  });
+  router.get(
+    '/base-templates/:key/preview',
+    validate({ params: baseParamsSchema, query: templateQuerySchema }),
+    async (req, res) => {
+      res.json(
+        await templates.previewBase(scopeOf(actorOf(res)), req.params.key, req.query.systemId),
+      );
+    },
+  );
 
   openapi.registerPath({
     ...common,

@@ -19,7 +19,12 @@ export interface BaseTemplateSummary {
   /** The base's latest version. */
   version: number;
   variables: unknown;
+  /** The channel it is for (each base template has content for one): its gallery tab. */
+  channel: 'email' | 'sms' | 'inapp';
   emailSubject: string | null;
+  smsText: string | null;
+  inappTitle: string | null;
+  inappBody: string | null;
 }
 
 export interface CopiedTemplate {
@@ -43,8 +48,12 @@ export async function listBaseTemplates(db: Queryable): Promise<BaseTemplateSumm
     version: number;
     variables: unknown;
     email_subject: string | null;
+    sms_text: string | null;
+    inapp_title: string | null;
+    inapp_body: string | null;
   }>(
-    `SELECT DISTINCT ON (t.key) t.id, t.key, t.description, v.version, v.variables, v.email_subject
+    `SELECT DISTINCT ON (t.key) t.id, t.key, t.description, v.version, v.variables,
+            v.email_subject, v.sms_text, v.inapp_title, v.inapp_body
        FROM templates t JOIN template_versions v ON v.template_id = t.id
       WHERE t.system_id IS NULL AND t.active AND v.published_at IS NOT NULL
       ORDER BY t.key, v.version DESC`,
@@ -55,7 +64,11 @@ export async function listBaseTemplates(db: Queryable): Promise<BaseTemplateSumm
     description: row.description,
     version: row.version,
     variables: row.variables,
+    channel: row.email_subject !== null ? 'email' : row.sms_text !== null ? 'sms' : 'inapp',
     emailSubject: row.email_subject,
+    smsText: row.sms_text,
+    inappTitle: row.inapp_title,
+    inappBody: row.inapp_body,
   }));
 }
 

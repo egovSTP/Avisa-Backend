@@ -334,7 +334,12 @@ text and HTML; in-app title, body and an optional link).
   never used for notifications, by number or as "the latest".
 - **Ready-to-use e-mail templates** (T3.3): `aviso-simples` (title and message),
   `pedido-de-acao` (message, deadline, a button) and `comprovativo` (message, a table of
-  details, an optional button). They are base templates, without a system
+  details, an optional button). **SMS and in-app** (T5.3), one channel each: `sms-aviso`,
+  `sms-pedido-de-pagamento`, `sms-comprovativo`, `sms-codigo-verificacao` (one part with
+  the examples) and `app-informacao`, `app-acao-necessaria`, `app-confirmacao`,
+  `app-alerta` (no link: an in-app link needs the institution's own fixed address, so the
+  copy adds it). `GET /admin/base-templates` gives each one's `channel` and texts, for the
+  gallery's tabs. They are base templates, without a system
   (`templates.system_id IS NULL`), created by a migration from
   [base-templates.ts](src/modules/templates/base-templates.ts) (`npm run templates:base-sql`
   writes that SQL) and read-only for `avisa_app` (row-level security). They are never sent

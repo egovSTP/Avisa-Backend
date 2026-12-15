@@ -244,6 +244,9 @@ function definitionErrors(problems: { field: string; detail: string }[]): FieldE
   }));
 }
 
+/** The e-mail layout's name in a base template's preview when no system is chosen. */
+const BASE_PREVIEW_SYSTEM_NAME = 'A sua instituição';
+
 export interface TemplateAdminDeps {
   pool: pg.Pool;
   notifications: Pick<NotificationService, 'submitTest'>;
@@ -680,6 +683,42 @@ export function templateAdminService(deps: TemplateAdminDeps) {
 
     async listBase(): Promise<BaseTemplateSummary[]> {
       return listBaseTemplates(pool);
+    },
+
+    /**
+     * A base template rendered with its examples, as it would reach the device: the
+     * gallery's preview (T5.3). The e-mail is laid out with the given system's name and
+     * logo (one the caller may see), else with a neutral name.
+     */
+    async previewBase(scope: Scope, key: string, systemId?: string): Promise<Preview> {
+      const { rows } = await pool.query<VersionRow>(
+        `SELECT ${VERSION_COLUMNS}
+           FROM templates t JOIN template_versions v ON v.template_id = t.id
+          WHERE t.system_id IS NULL AND t.key = $1 AND t.active AND v.published_at IS NOT NULL
+          ORDER BY v.version DESC LIMIT 1`,
+        [key],
+      );
+      const row = rows[0];
+      if (row === undefined) {
+        throw new NotFoundError(`Não existe nenhum modelo pronto a usar «${key}».`);
+      }
+      const { content, channels, variables } = await render(toDefinition(row), undefined);
+      const preview: Preview = { channels, variables };
+      if (content.sms !== undefined) preview.sms = content.sms;
+      if (content.inapp !== undefined) preview.inapp = content.inapp;
+      if (content.email !== undefined) {
+        const system =
+          systemId === undefined
+            ? null
+            : await systemLayout((await systemInScope(pool, scope, systemId, null)).id);
+        preview.email = layOutEmail({
+          systemName: system?.display_name ?? BASE_PREVIEW_SYSTEM_NAME,
+          logoUrl: system?.email_logo_url ?? null,
+          hasReplyTo: system !== null && system.email_reply_to !== null,
+          ...content.email,
+        });
+      }
+      return preview;
     },
 
     /** Copies a base template into a system the caller may write to: a draft, version 1. */

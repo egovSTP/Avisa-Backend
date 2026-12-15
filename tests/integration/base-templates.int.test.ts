@@ -1,12 +1,13 @@
 /**
- * The ready-to-use e-mail templates (T3.3) in a real PostgreSQL set up as in production:
+ * The ready-to-use templates (T3.3 e-mail; T5.3 SMS and in-app) in a real PostgreSQL set up as in production:
  *
  * - the migration created them exactly as src/modules/templates/base-templates.ts defines
  *   them (npm run templates:base-sql writes the SQL);
  * - they are read-only for avisa_app, and cannot be sent as they are;
  * - a copy into a system is a draft with based_on set, used only once published, and
  *   later changes to the base do not reach it;
- * - the copy renders, in the common layout, with the base's example values.
+ * - each renders with the base's example values: e-mail in the common layout, SMS in one
+ *   part.
  */
 import pg from 'pg';
 import { buildEmail } from '../../src/channels/email/message.js';
@@ -123,8 +124,25 @@ describe('the base templates', () => {
 
   it('are listed for every institution', async () => {
     const listed = await listBaseTemplates(app);
-    expect(listed.map((t) => t.key)).toEqual(['aviso-simples', 'comprovativo', 'pedido-de-acao']);
-    expect(listed[0]).toMatchObject({ version: 1, emailSubject: '{{titulo}}' });
+    expect(listed.map((t) => [t.key, t.channel])).toEqual(
+      [...BASE_TEMPLATES].sort((a, b) => (a.key < b.key ? -1 : 1)).map((t) => [t.key, t.channel]),
+    );
+    expect(listed.find((t) => t.key === 'aviso-simples')).toMatchObject({
+      version: 1,
+      channel: 'email',
+      emailSubject: '{{titulo}}',
+      smsText: null,
+    });
+    expect(listed.find((t) => t.key === 'sms-aviso')).toMatchObject({
+      channel: 'sms',
+      emailSubject: null,
+      smsText: '{{instituicao}}: {{mensagem}} Mais info: {{mais_info}}',
+    });
+    expect(listed.find((t) => t.key === 'app-informacao')).toMatchObject({
+      channel: 'inapp',
+      inappTitle: '{{titulo}}',
+      inappBody: '{{mensagem}}',
+    });
   });
 
   it('are read-only for avisa_app', async () => {
@@ -294,20 +312,54 @@ describe('copying a base template into a system', () => {
   });
 });
 
+const EMAIL_BASES = BASE_TEMPLATES.filter((t) => t.channel === 'email');
+const OTHER_BASES = BASE_TEMPLATES.filter((t) => t.channel !== 'email');
+
+function asVersion(base: (typeof BASE_TEMPLATES)[number]) {
+  return {
+    ...base.definition,
+    id: `t-${base.key}`,
+    templateId: base.key,
+    key: base.key,
+    highPriority: false,
+    active: true,
+    version: 1,
+  };
+}
+
+describe('rendering an SMS or in-app base template', () => {
+  it.each(OTHER_BASES.map((t) => [t.key, t] as const))(
+    '%s renders with its examples, only for its channel',
+    async (_key, base) => {
+      const content = await templateService().render(
+        asVersion(base),
+        exampleValues(base.definition) as TemplateVariables,
+        [base.channel],
+      );
+      const definition = base.definition;
+      const channelsWithContent = [
+        definition.smsText !== null && 'sms',
+        definition.emailSubject !== null && 'email',
+        definition.inappBody !== null && 'inapp',
+      ].filter(Boolean);
+      expect(channelsWithContent).toEqual([base.channel]);
+      if (base.channel === 'sms') {
+        expect(content.sms?.parts).toBe(1);
+        expect(content.sms?.text).not.toMatch(/\{\{/);
+      } else {
+        expect(content.inapp?.body).not.toMatch(/\{\{/);
+        expect(content.inapp?.title).not.toMatch(/\{\{/);
+      }
+    },
+  );
+});
+
 describe('rendering a base template in the layout', () => {
-  it.each(BASE_TEMPLATES.map((t) => [t.key, t] as const))(
+  it.each(EMAIL_BASES.map((t) => [t.key, t] as const))(
     '%s renders with its examples, inside the layout',
     async (_key, base) => {
       const content = await templateService().render(
-        {
-          ...base.definition,
-          id: `t-${base.key}`,
-          templateId: base.key,
-          key: base.key,
-          highPriority: false,
-          active: true,
-          version: 1,
-        },
+        asVersion(base),
         exampleValues(base.definition) as TemplateVariables,
         ['email'],
       );

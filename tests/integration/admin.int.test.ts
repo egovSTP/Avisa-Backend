@@ -667,6 +667,42 @@ describe('templates', () => {
     });
   });
 
+  it('previews a base template as it would reach the device, in a system it may see', async () => {
+    const sms = await as(cookies.finManager, 'get', '/admin/base-templates/sms-aviso/preview');
+    expect(sms.status).toBe(200);
+    expect(sms.body).toMatchObject({ channels: ['sms'], sms: { parts: 1 } });
+    expect((sms.body as { sms: { text: string } }).sms.text).toMatch(/^MinFinancas: /);
+
+    const inapp = await as(cookies.finManager, 'get', '/admin/base-templates/app-alerta/preview');
+    expect(inapp.body).toMatchObject({ channels: ['inapp'], inapp: { title: 'SMS não entregue' } });
+
+    const neutral = await as(
+      cookies.finManager,
+      'get',
+      '/admin/base-templates/aviso-simples/preview',
+    );
+    expect(neutral.status).toBe(200);
+    expect((neutral.body as { email: { html: string } }).email.html).toContain('A sua instituição');
+
+    const own = await as(
+      cookies.finManager,
+      'get',
+      `/admin/base-templates/aviso-simples/preview?systemId=${ids.govpay}`,
+    );
+    expect(own.status).toBe(200);
+    expect((own.body as { email: { html: string } }).email.html).not.toContain('A sua instituição');
+
+    const other = await as(
+      cookies.finManager,
+      'get',
+      `/admin/base-templates/aviso-simples/preview?systemId=${ids.sihs}`,
+    );
+    expect(other.status).toBe(404);
+    expect(
+      (await as(cookies.finManager, 'get', '/admin/base-templates/nao-existe/preview')).status,
+    ).toBe(404);
+  });
+
   it('refuses a version whose sample values do not render', async () => {
     const res = await as(cookies.finManager, 'post', `/admin/templates/${templateId}/versions`, {
       definition: { ...definition, variables: [{ name: 'nome', type: 'number', example: 'x' }] },
