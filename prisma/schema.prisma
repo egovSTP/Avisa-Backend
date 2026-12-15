@@ -164,6 +164,7 @@ model System {
   notifications  Notification[]
   usage          UsageDaily[]
   smsUsage       SmsUsageDaily[]
+  inboxItems     InboxItem[]
   pendingUsage   UsagePending?
 
   @@index([institutionId])
@@ -379,6 +380,7 @@ model Notification {
   content    NotificationContent?
   deliveries Delivery[]
   webhooks   WebhookDispatch[]
+  inboxItems InboxItem[]
 
   @@unique([systemId, idempotencyKey])
   @@index([systemId, createdAt(sort: Desc)])
@@ -759,4 +761,44 @@ model AdminAuditLog {
   @@index([targetType, targetId])
   @@index([institutionId, occurredAt(sort: Desc)])
   @@map("admin_audit_log")
+}
+
+/// One entry in a person's in-app inbox (T6.1): written by the inapp channel when its
+/// delivery is stored, which is when that delivery is delivered. One per notification and
+/// person (a group notification, T6.2, has one per member). The content is a copy of the
+/// notification's in-app content and is purged with it (T4.3): title becomes the
+/// placeholder "Notificação expirada", body and link are nulled.
+/// avisa_app may update only read_at and deleted_at (column privileges).
+model InboxItem {
+  id             String       @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  /// The person's Autentica id (the token's sub).
+  userId         String       @map("user_id")
+  notificationId String       @map("notification_id") @db.Uuid
+  notification   Notification @relation(fields: [notificationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  systemId       String       @map("system_id") @db.Uuid
+  system         System       @relation(fields: [systemId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  /// Null for a notification sent as raw text (no title).
+  title          String?
+  /// Null only once purged (CHECK).
+  body           String?
+  /// https, on INAPP_LINK_DOMAINS when stored.
+  link           String?
+  /// normal or high (CHECK): the template's high-priority flag.
+  priority       String       @default("normal")
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  readAt         DateTime?    @map("read_at") @db.Timestamptz(6)
+  /// Removed by the person from their inbox (T6.3); the row stays.
+  deletedAt      DateTime?    @map("deleted_at") @db.Timestamptz(6)
+  /// When the retention purge emptied it; null until then.
+  purgedAt       DateTime?    @map("purged_at") @db.Timestamptz(6)
+
+  @@unique([notificationId, userId])
+  /// A person's inbox, newest first.
+  @@index([userId, createdAt(sort: Desc), id(sort: Desc)])
+  /// The unread count: an index-only scan on (user_id, read_at IS NULL, deleted_at IS NULL).
+  @@index([userId, readAt, deletedAt])
+  /// A person's inbox filtered by system.
+  @@index([userId, systemId, createdAt(sort: Desc)])
+  @@index([systemId])
+  @@map("inbox_items")
 }

@@ -26,9 +26,16 @@
  * - On the last attempt, an ambiguous answer or one with a providerRef is not turned into
  *   'failed' (the message may have gone): it is left for a delivery report.
  *
+ * The inbox (in-app) is not a remote provider: its handler writes the inbox item with the
+ * delivery's own transaction (SendOptions.db) and answers 'delivered', so the item and the
+ * transition commit together (T6.1). What must wait for the commit (the inbox.created
+ * event) goes in HandlerResult.afterCommit.
+ *
  * Unitel: src/channels/sms/unitel-handler.ts. SMTP: src/channels/email/smtp-handler.ts.
- * Fakes in src/channels/fake.ts until T3.3 (inbox), and when a provider is not configured.
+ * Inbox: src/channels/inapp/inbox-handler.ts. Fakes in src/channels/fake.ts, for tests and
+ * when a provider is not configured.
  */
+import type pg from 'pg';
 import type { DeliveryChannel } from '../queue/delivery-queue.js';
 
 /** What a handler needs to send one delivery. Personal data: never log it. */
@@ -54,6 +61,8 @@ export interface DeliveryToSend {
   providerSerial: string;
   /** Earlier attempts whose outcome was ambiguous (the provider may have the message). */
   ambiguousAttempts: number;
+  /** The notification's template is flagged high priority (false for raw text). */
+  highPriority: boolean;
   recipient: { phone: string | null; email: string | null; userId: string | null };
   smsSenderId: string | null;
   /** The SMS Sender ID itself (sms_senders.name), e.g. GOV.ST. */
@@ -90,11 +99,21 @@ export interface HandlerResult {
   parts?: number;
   /** With 'retry' only: the provider may have taken this attempt (see the top of the file). */
   ambiguous?: boolean;
+  /**
+   * Runs once the outcome is committed, and only if its transition was applied: what must
+   * not be seen before the commit (the inbox.created event). Must not throw.
+   */
+  afterCommit?: () => void;
 }
 
 export interface SendOptions {
   /** Aborted when pg-boss gives up on the job (expiry): stop and return. */
   signal: AbortSignal;
+  /**
+   * The delivery's transaction, which holds its lock and records the outcome: what a
+   * handler writes with it commits or rolls back with the transition. Set by the processor.
+   */
+  db?: pg.PoolClient;
 }
 
 export interface ChannelHandler {

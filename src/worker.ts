@@ -57,6 +57,7 @@ import { smtpEmailHandler } from './channels/email/smtp-handler.js';
 import { smtpTransports, type SmtpTransports } from './channels/email/transports.js';
 import { fakeChannelHandlers } from './channels/fake.js';
 import type { ChannelHandlers } from './channels/handler.js';
+import { inboxHandler } from './channels/inapp/inbox-handler.js';
 import { createUnitelClient, type UnitelClient } from './channels/sms/unitel-client.js';
 import { unitelSmsHandler } from './channels/sms/unitel-handler.js';
 import { parseBounceConfig, type BounceConfig } from './config/bounces.js';
@@ -74,6 +75,8 @@ import { deliveryProcessor } from './modules/deliveries/processor.js';
 import { pgDeliveryRepository } from './modules/deliveries/repository.js';
 import { deliveryStateMachine } from './modules/deliveries/state-machine.js';
 import type { ReadinessCheck } from './modules/health/service.js';
+import { inboxEventBus } from './modules/inbox/events.js';
+import { pgInboxRepository } from './modules/inbox/repository.js';
 import { workerHealthServer } from './modules/health/worker-server.js';
 import { webhookProcessor } from './modules/webhooks/processor.js';
 import { webhookRecorder } from './modules/webhooks/recorder.js';
@@ -151,6 +154,14 @@ function loadOrExit<T>(load: () => T): T {
 
 const production = env.NODE_ENV === 'production';
 const handlers: ChannelHandlers = production ? {} : fakeChannelHandlers();
+// The inbox is Avisa's own table, not a remote provider: real everywhere (T6.1).
+// inbox.created is published in this process; real time (T6.4) will listen to it.
+const inboxEvents = inboxEventBus(logger);
+handlers.inapp = inboxHandler({
+  repository: pgInboxRepository(),
+  events: inboxEvents,
+  linkDomains: env.INAPP_LINK_DOMAINS,
+});
 let unitelClient: UnitelClient | undefined;
 const unitel: UnitelConfig | null = loadOrExit(() => parseUnitelConfig(process.env));
 if (unitel !== null) {
@@ -188,7 +199,10 @@ if (smtp !== null) {
   logger.error('SMTP_HOST is not set: e-mail jobs wait in their queue');
 }
 const fakes = (Object.keys(handlers) as DeliveryChannel[]).filter(
-  (channel) => (channel !== 'sms' || unitel === null) && (channel !== 'email' || smtp === null),
+  (channel) =>
+    channel !== 'inapp' &&
+    (channel !== 'sms' || unitel === null) &&
+    (channel !== 'email' || smtp === null),
 );
 if (production) {
   logger.warn(
@@ -279,7 +293,7 @@ const processor = deliveryProcessor({
   metrics,
   logger,
   maxAttempts,
-  // Only SMS waits for proof: SMTP gives none, in-app is delivered at once.
+  // Only SMS waits for proof: SMTP gives none, in-app is delivered once stored.
   confirmationWindowMs: { sms: env.DELIVERY_CONFIRMATION_WINDOW_HOURS * 3_600_000 },
 });
 const confirmation = deliveryConfirmation({ pool, stateMachine, logger });

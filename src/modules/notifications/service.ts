@@ -39,6 +39,7 @@ import type { Logger } from '../../logging/logger.js';
 import type { DeliveryQueue } from '../../queue/delivery-queue.js';
 import type { DeliveryMetrics } from '../deliveries/metrics.js';
 import type { DeliveryStateMachine, TransitionResult } from '../deliveries/state-machine.js';
+import { DEFAULT_INAPP_LINK_DOMAINS, isAllowedInappLink } from '../inbox/links.js';
 import { effectiveEmailSender, type SenderLookup } from '../senders/repository.js';
 import { EMAIL_SUPPRESSED, type SuppressionLookup } from '../suppressions/repository.js';
 import type { TemplateLookup } from '../templates/repository.js';
@@ -80,6 +81,8 @@ export interface NotificationServiceDeps {
    * which have their own). Always given in production; tests leave it out to send freely.
    */
   limits?: UsageLimits;
+  /** INAPP_LINK_DOMAINS: where an in-app link may point (T6.1); default gov.st. */
+  inappLinkDomains?: readonly string[];
 }
 
 export interface SubmitResult {
@@ -170,6 +173,7 @@ function toView(record: NotificationRecord): NotificationView {
 export function notificationService(deps: NotificationServiceDeps): NotificationService {
   const { notifications, senders, templates, templateService, queue, logger } = deps;
   const smsMaxParts = deps.smsMaxParts ?? DEFAULT_SMS_MAX_PARTS;
+  const inappLinkDomains = deps.inappLinkDomains ?? DEFAULT_INAPP_LINK_DOMAINS;
 
   /** 400 for an SMS text (already GSM-7) longer than smsMaxParts. */
   function checkSmsLength(text: string, pointer: string, source: string): void {
@@ -330,6 +334,16 @@ export function notificationService(deps: NotificationServiceDeps): Notification
           '/template',
           `O texto SMS do modelo «${key}», com estas variáveis,`,
         );
+      }
+      const link = rendered.inapp?.link ?? null;
+      if (link !== null && !isAllowedInappLink(link, inappLinkDomains)) {
+        throw new ValidationError([
+          fieldError(
+            '/template',
+            `O link da notificação na aplicação do modelo «${key}», com estas variáveis, tem ` +
+              `de ser um endereço https num destes domínios: ${inappLinkDomains.join(', ')}.`,
+          ),
+        ]);
       }
     } else {
       if (errors.length > 0) throw new ValidationError(errors);

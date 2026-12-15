@@ -26,6 +26,7 @@ interface LockedRow {
   provider_reference: string | null;
   provider_serial: string;
   ambiguous_attempts: number;
+  high_priority: boolean;
   sms_sender_id: string | null;
   sms_sender_name: string | null;
   email_sender_id: string | null;
@@ -79,6 +80,7 @@ export function pgDeliveryRepository(): DeliveryRepository {
       const { rows } = await client.query<LockedRow>(
         `SELECT d.id, d.notification_id, d.channel, d.status, d.attempts, d.provider_reference,
                 d.provider_serial::text AS provider_serial, d.ambiguous_attempts,
+                COALESCE(t.high_priority, false) AS high_priority,
                 d.sms_sender_id, s.name AS sms_sender_name, d.email_sender_id,
                 e.address AS email_sender_address, e.credential_ref AS email_sender_credential_ref,
                 n.system_id, y.display_name AS system_display_name,
@@ -93,6 +95,8 @@ export function pgDeliveryRepository(): DeliveryRepository {
            LEFT JOIN email_senders e ON e.id = d.email_sender_id
            LEFT JOIN notification_contents c ON c.notification_id = d.notification_id
            LEFT JOIN sms_senders s ON s.id = d.sms_sender_id
+           LEFT JOIN template_versions v ON v.id = n.template_version_id
+           LEFT JOIN templates t ON t.id = v.template_id
           WHERE d.id = $1
             -- NO KEY UPDATE: still one run per delivery, but a row that references the
             -- delivery (an e-mail send slot, T3.2) can be inserted meanwhile. FOR UPDATE
@@ -115,6 +119,7 @@ export function pgDeliveryRepository(): DeliveryRepository {
         providerReference: row.provider_reference,
         providerSerial: row.provider_serial,
         ambiguousAttempts: row.ambiguous_attempts,
+        highPriority: row.high_priority,
         recipient: {
           phone: row.recipient_phone,
           email: row.recipient_email,

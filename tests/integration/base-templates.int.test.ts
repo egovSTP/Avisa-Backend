@@ -375,6 +375,7 @@ describe('rendering a base template in the layout', () => {
         providerReference: null,
         providerSerial: '1',
         ambiguousAttempts: 0,
+        highPriority: false,
         recipient: { phone: null, email: 'joana@example.org', userId: null },
         smsSenderId: null,
         smsSenderName: null,

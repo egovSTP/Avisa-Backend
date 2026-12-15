@@ -134,6 +134,15 @@ const deliverySchema = {
   DELIVERY_SMS_MAX_ATTEMPTS: wholeNumber(1, 20).default(5),
   DELIVERY_EMAIL_MAX_ATTEMPTS: wholeNumber(1, 20).default(5),
   DELIVERY_INAPP_MAX_ATTEMPTS: wholeNumber(1, 20).default(3),
+  // Domains an in-app link may point to (T6.1): each allows itself and its subdomains.
+  INAPP_LINK_DOMAINS: csv()
+    .refine(
+      (domains) =>
+        domains.length > 0 && domains.every((d) => /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(d)),
+      { error: 'must be a comma-separated list of domain names' },
+    )
+    .transform((domains) => domains.map((domain) => domain.toLowerCase()))
+    .default(['gov.st']),
   DELIVERY_RETRY_DELAY_SECONDS: wholeNumber(1, 3600).default(30),
   DELIVERY_RETRY_DELAY_MAX_SECONDS: wholeNumber(1, 86_400).default(3600),
   DELIVERY_JOB_EXPIRE_SECONDS: wholeNumber(10, 3600).default(300),

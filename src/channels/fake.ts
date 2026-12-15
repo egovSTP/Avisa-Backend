@@ -1,6 +1,6 @@
 /**
- * Fake channel handlers: they send nothing. For development and tests until the real
- * ones exist (T2.1 Unitel, T2.4 SMTP, T3.1 inbox). The worker refuses them in production
+ * Fake channel handlers: they send nothing. For tests, and in development for a provider
+ * that is not configured (the inbox, T6.1, is always real). The worker refuses them in production
  * (src/worker.ts): a fake 'sent' is exactly the success Avisa must never report without
  * the provider saying so.
  *
