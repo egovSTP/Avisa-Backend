@@ -105,6 +105,7 @@ describe('parseEnv', () => {
       RETENTION_PURGE_CRON: '30 3 * * *',
       RETENTION_PURGE_BATCH_SIZE: 500,
       EMAIL_SENDER_ALLOWED_DOMAINS: ['avisa.gov.st'],
+      INAPP_LINK_DOMAINS: ['gov.st'],
       ADMIN_TEST_SEND_DAILY_LIMIT: 10,
       LIMIT_REQUESTS_PER_MINUTE: 600,
       LIMIT_SMS_PARTS_PER_DAY: 2000,

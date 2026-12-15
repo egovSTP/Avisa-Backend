@@ -146,6 +146,7 @@ function delivery(overrides: Partial<DeliveryToSend> = {}): DeliveryToSend {
     providerReference: null,
     providerSerial: String(nextSerial),
     ambiguousAttempts: 0,
+    highPriority: false,
     recipient: { phone: '+2399912345', email: null, userId: null },
     smsSenderId: randomUUID(),
     smsSenderName: 'GOV.ST',

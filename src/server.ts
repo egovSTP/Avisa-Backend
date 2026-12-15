@@ -133,6 +133,7 @@ const notifications = notificationService({
   logger,
   contentRetentionDays: env.CONTENT_RETENTION_DAYS,
   smsMaxParts: env.SMS_MAX_PARTS,
+  inappLinkDomains: env.INAPP_LINK_DOMAINS,
   metrics,
   limits: usageLimits({ defaults: limitDefaultsFromEnv(env), logger }),
 });

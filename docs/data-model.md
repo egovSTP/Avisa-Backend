@@ -28,6 +28,8 @@ erDiagram
     deliveries ||--|{ delivery_events : "history"
     deliveries ||--o{ email_send_slots : "takes"
     delivery_events ||--o| webhook_dispatches : "reported by"
+    notifications ||--o{ inbox_items : "in-app, one per person"
+    systems ||--o{ inbox_items : "from"
     notifications ||--o{ webhook_dispatches : "in order of"
     webhook_dispatches ||--o{ webhook_attempts : "calls"
     systems ||--o{ usage_daily : "counted in"
@@ -153,6 +155,20 @@ erDiagram
         text inapp_link
         timestamptz purge_after
         timestamptz purged_at "content nulled"
+    }
+    inbox_items {
+        uuid id PK
+        text user_id "Autentica sub"
+        uuid notification_id FK "unique with user_id"
+        uuid system_id FK
+        text title
+        text body "null once purged"
+        text link "https, INAPP_LINK_DOMAINS"
+        text priority "normal | high"
+        timestamptz created_at
+        timestamptz read_at
+        timestamptz deleted_at
+        timestamptz purged_at
     }
     deliveries {
         uuid id PK
@@ -293,6 +309,7 @@ erDiagram
 | `sms_usage_daily`        | SMS (messages and parts) accepted by Unitel per day (UTC), system, institution and Sender ID (one Unitel account each), counted in the transaction that moves the delivery to `sent`.                                                                                                                                                                                                                                                                   |
 | `user_sessions`          | A person's Avisa-Frontend session (ADR 0006): SHA-256 of the cookie, identity and roles read at login, Keycloak `sid`, the ID token (logout hint only). No access or refresh token.                                                                                                                                                                                                                                                                     |
 | `admin_audit_log`        | Append-only: one row per admin write (T4.1), in the write's transaction: who (Autentica `sub` or `cli:<user>`, profile), what (`action`, target, institution), the changed fields (`diff`; never a secret or message body) and the request id.                                                                                                                                                                                                          |
+| `inbox_items`            | A person's in-app inbox (T6.1): one item per notification and person, written by the inapp channel in the transaction that marks its delivery `delivered`. A copy of the in-app content (title, body, link), the template's priority, read and deleted dates. The retention purge empties it (title `Notificação expirada`); the row stays.                                                                                                             |
 | `seen_logout_tokens`     | The `jti` of each accepted back-channel logout token, until it expires, so a replay is refused (ADR 0006).                                                                                                                                                                                                                                                                                                                                              |
 
 ## Rules the database enforces
@@ -364,6 +381,8 @@ table needs:
 | `notification_contents`, `email_send_slots`                            | SELECT, INSERT, DELETE         |
 | `email_rate_buckets`                                                   | SELECT, INSERT, UPDATE         |
 | `retention_purge_due()`, `retention_purge_apply()` (SECURITY DEFINER)  | EXECUTE                        |
+| `inbox_items`                                                          | SELECT, INSERT                 |
+| `inbox_items` (columns `read_at`, `deleted_at` only)                   | UPDATE                         |
 | `user_sessions`                                                        | SELECT, INSERT, UPDATE, DELETE |
 | `seen_logout_tokens`                                                   | SELECT, INSERT, DELETE         |
 | `deliveries`, `webhook_dispatches`, `usage_daily`, `sms_usage_daily`   | SELECT, INSERT, UPDATE         |
@@ -403,6 +422,10 @@ subject request) is in [data-protection.md](data-protection.md). In the schema:
 LOCKED`) and `retention_purge_apply(ids, phone_hashes, email_hashes)` (touches only rows
   that are due). The hash key stays in the worker.
 - `recipient_user_id` (an Autentica id, opaque) stays: the person's inbox needs it.
+- `inbox_items` holds a copy of the in-app content. `retention_purge_apply` purges it with
+  its notification's content: title `Notificação expirada`, body and link nulled,
+  `purged_at` set; read state and dates stay. It first locks the notification's in-app
+  deliveries still queued, so an item being written meanwhile is purged too.
 - `email_suppressions` keeps the suppressed address, to refuse it, until an admin removes it.
 - `last_error`, `detail` and `provider_status` hold codes and short reasons, never a message
   body or a recipient. SMTP credentials are stored only as references (the name of a vault
@@ -430,12 +453,15 @@ LOCKED`) and `retention_purge_apply(ids, phone_hashes, email_hashes)` (touches o
 | A recipient's notifications after the purge (by hash)     | `notifications (recipient_phone_hash)`, `(recipient_email_hash)`                                 |
 | Usage of an institution or a system over a period         | `usage_daily (institution_id, day)`, `(system_id, day)`                                          |
 | SMS usage of an institution, system or Sender ID          | `sms_usage_daily (institution_id, day)`, `(system_id, day)`, `(sms_sender_id, day)`              |
+| A person's inbox, newest first                            | `inbox_items (user_id, created_at DESC, id DESC)`                                                |
+| A person's unread count (index-only scan)                 | `inbox_items (user_id, read_at, deleted_at)`                                                     |
+| A person's inbox from one system                          | `inbox_items (user_id, system_id, created_at DESC)`                                              |
 
 ## Phase 2 and later
 
-- `channel` already includes `inapp` and `push`. `notifications.recipient_user_id` and the
-  `inapp_*` content columns exist. The inbox tables (read state per user, groups of
-  recipients) come in Phase 2. The device registrations for `push` come in Phase 3.
+- `channel` already includes `inapp` and `push`. The inbox (`inbox_items`) exists since
+  T6.1; groups of recipients come with T6.2. The device registrations for `push` come in
+  Phase 3.
 
 ## Changing the schema
 

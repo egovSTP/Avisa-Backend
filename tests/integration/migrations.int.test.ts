@@ -21,6 +21,7 @@ const TABLES = [
   'email_send_slots',
   'email_senders',
   'email_suppressions',
+  'inbox_items',
   'institutions',
   'notification_contents',
   'notifications',
@@ -57,6 +58,8 @@ const APP_PRIVILEGES: Record<(typeof TABLES)[number] | '_prisma_migrations', Pri
   email_senders: ['SELECT', 'INSERT', 'UPDATE'],
   email_bounces: ['SELECT', 'INSERT'],
   email_suppressions: ['SELECT', 'INSERT', 'UPDATE'],
+  // Plus UPDATE on read_at and deleted_at only (column privileges): the content stays as stored.
+  inbox_items: ['SELECT', 'INSERT'],
   templates: ['SELECT', 'INSERT', 'UPDATE'],
   template_versions: ['SELECT', 'INSERT'],
   notifications: ['SELECT', 'INSERT'],

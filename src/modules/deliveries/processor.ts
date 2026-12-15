@@ -9,6 +9,8 @@
  *   2. Nothing to do unless it is still queued: a repeated job is harmless.
  *   3. An earlier attempt already got a provider reference: poll instead of sending
  *      again (T2.3). Otherwise send.
+ *      The handler gets the transaction (SendOptions.db): the inbox (T6.1) writes its item
+ *      with it, so the item commits with its 'delivered'.
  *   4. The outcome goes through the state machine in the same transaction. 'retry'
  *      keeps it queued and throws after the commit, so pg-boss runs the job again after
  *      its back-off (exponential, with jitter). On the last attempt 'retry' becomes
@@ -147,13 +149,14 @@ export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
     kind: 'send' | 'poll',
     delivery: DeliveryToSend,
     signal: AbortSignal,
+    db: pg.PoolClient,
   ): Promise<HandlerResult> {
     try {
-      if (kind === 'send') return await handler.send(delivery, { signal });
+      if (kind === 'send') return await handler.send(delivery, { signal, db });
       if (handler.poll === undefined) {
         throw new Error(`the ${delivery.channel} handler cannot poll`);
       }
-      return await handler.poll(delivery, { signal });
+      return await handler.poll(delivery, { signal, db });
     } catch (error) {
       logger.warn('channel handler failed', {
         deliveryId: delivery.deliveryId,
@@ -176,6 +179,7 @@ export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
       const results: TransitionResult[] = [];
       let retryCode: string | undefined;
       let throttledCode: string | undefined;
+      let afterCommit: (() => void) | undefined;
 
       const outcome = await withTransaction(deps.pool, async (client): Promise<RunOutcome> => {
         let delivery: LockedDelivery | null;
@@ -215,14 +219,14 @@ export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
           }
           countAttempt = false;
           job.onProviderCall?.();
-          result = await call(handler, 'poll', delivery, job.signal);
+          result = await call(handler, 'poll', delivery, job.signal, client);
         } else if (!delivery.hasContent || !hasContentFor(delivery)) {
           countAttempt = false;
           result = { outcome: 'failed', errorCode: WORKER_ERRORS.contentPurged };
         } else {
           countAttempt = true;
           job.onProviderCall?.();
-          result = await call(handler, 'send', delivery, job.signal);
+          result = await call(handler, 'send', delivery, job.signal, client);
         }
 
         if (result.outcome === 'throttled') {
@@ -296,10 +300,19 @@ export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
           confirmBy,
         });
         results.push(transition);
-        return transition.kind === 'applied' ? to : 'skipped';
+        if (transition.kind !== 'applied') return 'skipped';
+        afterCommit = result.afterCommit;
+        return to;
       });
 
       stateMachine.publish(results);
+      if (afterCommit !== undefined) {
+        try {
+          afterCommit();
+        } catch (error) {
+          logger.error('after-commit step of a delivery failed', { deliveryId, channel, error });
+        }
+      }
       if (throttledCode !== undefined) {
         logger.info('delivery held back by the provider rate limit', {
           deliveryId,

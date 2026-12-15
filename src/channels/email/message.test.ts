@@ -26,6 +26,7 @@ function delivery(overrides: Partial<DeliveryToSend> = {}): DeliveryToSend {
     providerReference: null,
     providerSerial: '1',
     ambiguousAttempts: 0,
+    highPriority: false,
     recipient: { phone: null, email: 'joana@example.org', userId: null },
     smsSenderId: null,
     smsSenderName: null,
