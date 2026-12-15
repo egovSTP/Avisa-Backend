@@ -1,7 +1,7 @@
 /**
  * One run of a delivery job: one provider attempt for one delivery (ADR 0001).
  *
- *   1. Lock the delivery row (FOR UPDATE NOWAIT) in a transaction held for the whole
+ *   1. Lock the delivery row (FOR NO KEY UPDATE NOWAIT) in a transaction held for the whole
  *      run. A second worker on the same delivery (a job that expired and was retried
  *      while the first worker was still busy) is refused at once and retried later: a
  *      delivery is never handed to its provider by two workers at the same time. A
@@ -16,6 +16,11 @@
  *      message (an ambiguous answer, or one with a reference): that one is left queued
  *      with AWAITING_DELIVERY_REPORT. An ambiguous answer is counted in
  *      ambiguous_attempts, which the handler reads before sending again.
+ *      'throttled' (e-mail refused for the provider's hourly cap, T3.2) is about the
+ *      provider, not the message: no attempt is counted and no transition is made (the
+ *      delivery stays queued, only its last error code is recorded), and
+ *      DeliveryThrottledError is thrown after the commit, so the e-mail loop cools the
+ *      gate down and reschedules the job. It is never 'failed', even on the last run.
  *
  * The attempt counter only counts attempts that finished: a run cut short by a crash
  * rolls back. pg-boss counts every run (job.retryCount), so a delivery whose worker keeps
@@ -48,6 +53,19 @@ export interface DeliveryJobRun {
   /** Runs allowed after the first (pg-boss). */
   retryLimit: number;
   signal: AbortSignal;
+  /**
+   * Called right before the handler is asked to send or poll, so the caller knows whether
+   * this run reached the provider. Not called when the run does nothing or waits.
+   */
+  onProviderCall?: () => void;
+}
+
+/** Thrown after the commit when the provider refused for its rate cap: run again later. */
+export class DeliveryThrottledError extends Error {
+  override readonly name = 'DeliveryThrottledError';
+  constructor(readonly errorCode: string) {
+    super(`delivery throttled by the provider: ${errorCode}`);
+  }
 }
 
 /** Thrown after the commit so pg-boss runs the job again after its back-off. */
@@ -157,6 +175,7 @@ export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
       const confirmBy = windowMs === undefined ? null : new Date(Date.now() + windowMs);
       const results: TransitionResult[] = [];
       let retryCode: string | undefined;
+      let throttledCode: string | undefined;
 
       const outcome = await withTransaction(deps.pool, async (client): Promise<RunOutcome> => {
         let delivery: LockedDelivery | null;
@@ -195,15 +214,29 @@ export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
             return 'unconfirmed';
           }
           countAttempt = false;
+          job.onProviderCall?.();
           result = await call(handler, 'poll', delivery, job.signal);
         } else if (!delivery.hasContent || !hasContentFor(delivery)) {
           countAttempt = false;
           result = { outcome: 'failed', errorCode: WORKER_ERRORS.contentPurged };
         } else {
           countAttempt = true;
+          job.onProviderCall?.();
           result = await call(handler, 'send', delivery, job.signal);
         }
 
+        if (result.outcome === 'throttled') {
+          // The provider's own cap, not this message: stays queued, no attempt counted, and
+          // never failed, even on the last run.
+          const errorCode = result.errorCode ?? WORKER_ERRORS.providerError;
+          await repository.recordRetry(client, deliveryId, {
+            errorCode,
+            providerRef: null,
+            countAttempt: false,
+          });
+          throttledCode = errorCode;
+          return 'skipped';
+        }
         if (result.outcome === 'retry') {
           const errorCode = result.errorCode ?? WORKER_ERRORS.providerError;
           const attempts = delivery.attempts + (countAttempt ? 1 : 0);
@@ -267,6 +300,14 @@ export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
       });
 
       stateMachine.publish(results);
+      if (throttledCode !== undefined) {
+        logger.info('delivery held back by the provider rate limit', {
+          deliveryId,
+          channel,
+          errorCode: throttledCode,
+        });
+        throw new DeliveryThrottledError(throttledCode);
+      }
       if (retryCode !== undefined) {
         metrics.increment(channel, 'retries');
         logger.info('delivery attempt will be retried', {

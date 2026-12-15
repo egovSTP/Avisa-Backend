@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { z } from 'zod';
+import { emailRateBudget } from '../channels/email/rate-budget.js';
 
 /**
  * Environment configuration, validated once at start-up.
@@ -184,6 +185,29 @@ const webhookSchema = {
     .optional(),
 };
 
+const safetyMarginMessage = 'must be a number above 0 and at most 1';
+const priorityReserveMessage = 'must be a number from 0 up to, but not including, 1';
+
+/**
+ * The hourly e-mail rate (T3.2): the provider's cap per hour, the share of it Avisa uses,
+ * the share of that kept for high-priority e-mail, and the pause after the provider
+ * refuses for being over its cap.
+ */
+const emailRateSchema = {
+  EMAIL_RATE_LIMIT_PER_HOUR: wholeNumber(1, 100_000).default(400),
+  EMAIL_RATE_SAFETY_MARGIN: z.coerce
+    .number({ error: safetyMarginMessage })
+    .gt(0, safetyMarginMessage)
+    .max(1, safetyMarginMessage)
+    .default(0.8),
+  EMAIL_RATE_PRIORITY_RESERVE: z.coerce
+    .number({ error: priorityReserveMessage })
+    .min(0, priorityReserveMessage)
+    .lt(1, priorityReserveMessage)
+    .default(0.2),
+  EMAIL_RATE_COOLDOWN_MINUTES: wholeNumber(1, 1440).default(15),
+};
+
 /** Five cron fields (minute hour day month weekday), as pg-boss schedule() takes them. */
 const cronExpression = z
   .string()
@@ -267,6 +291,7 @@ const envSchema = z
     ...authSchema,
     ...deliverySchema,
     ...webhookSchema,
+    ...emailRateSchema,
     ...adminSchema,
     ...limitsSchema,
     ...retentionSchema,
@@ -329,6 +354,20 @@ const envSchema = z
           message: `is required with ${institutionApi.join(', ')} (the Institutions API)`,
         });
       }
+    }
+    try {
+      emailRateBudget({
+        limitPerHour: env.EMAIL_RATE_LIMIT_PER_HOUR,
+        safetyMargin: env.EMAIL_RATE_SAFETY_MARGIN,
+        priorityReserve: env.EMAIL_RATE_PRIORITY_RESERVE,
+      });
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      ctx.addIssue({
+        code: 'custom',
+        path: ['EMAIL_RATE_LIMIT_PER_HOUR'],
+        message: error.message,
+      });
     }
     if (env.NODE_ENV !== 'production') return;
     // The session cookie is Secure, and the OIDC exchange carries the client secret; the

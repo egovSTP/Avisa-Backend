@@ -14,6 +14,7 @@ function version(fields: Partial<TemplateVersionRecord> = {}): TemplateVersionRe
     templateId: 't1',
     key: 'recibo',
     active: true,
+    highPriority: false,
     version: 1,
     variables: [
       { name: 'nome', type: 'string' },

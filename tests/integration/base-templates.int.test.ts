@@ -304,6 +304,7 @@ describe('rendering a base template in the layout', () => {
           id: `t-${base.key}`,
           templateId: base.key,
           key: base.key,
+          highPriority: false,
           active: true,
           version: 1,
         },

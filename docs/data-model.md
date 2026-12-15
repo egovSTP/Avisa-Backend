@@ -26,6 +26,7 @@ erDiagram
     sms_senders |o--o{ deliveries : "sent from"
     email_senders |o--o{ deliveries : "sent from"
     deliveries ||--|{ delivery_events : "history"
+    deliveries ||--o{ email_send_slots : "takes"
     delivery_events ||--o| webhook_dispatches : "reported by"
     notifications ||--o{ webhook_dispatches : "in order of"
     webhook_dispatches ||--o{ webhook_attempts : "calls"
@@ -106,6 +107,7 @@ erDiagram
         text key "unique per system, nulls equal"
         boolean active
         uuid based_on_template_id FK "base it was copied from"
+        boolean high_priority
     }
     template_versions {
         uuid id PK
@@ -198,6 +200,17 @@ erDiagram
         smallint response_status
         text error
     }
+    email_send_slots {
+        bigint id PK
+        text bucket
+        timestamptz taken_at
+        uuid delivery_id FK
+        uuid job_id
+    }
+    email_rate_buckets {
+        text bucket PK
+        timestamptz cooldown_until
+    }
     email_bounces {
         bigint id PK
         uuid delivery_id FK
@@ -262,7 +275,7 @@ erDiagram
 | `system_sms_senders`     | Which SMS senders each system may use (many-to-many). A system's default SMS sender must be one of them.                                                                                                                                                                                                         |
 | `settings`               | One row of Avisa-wide settings changed by the admin API: the default e-mail sender (`noreply@avisa.gov.st` to start).                                                                                                                                                                                            |
 | `email_senders`          | A mailbox Avisa sends from, with the name of its SMTP credential. Used as an institution's default or a system's override.                                                                                                                                                                                       |
-| `templates`              | A message template owned by one system, addressed by a key unique within that system; or, without a system, a ready-to-use base template (T3.3), read-only, copied into a system to be used (`based_on_template_id`).                                                                                            |
+| `templates`              | A message template owned by one system, addressed by a key unique within that system; or, without a system, a ready-to-use base template (T3.3), read-only, copied into a system to be used (`based_on_template_id`). `high_priority` lets its e-mails use the reserved share of the hourly allowance (T3.2).    |
 | `template_versions`      | An immutable version of a template: declared variables (with examples) and content per channel. Its channels are those with content. A draft until `published_at` is set; drafts are never sent.                                                                                                                 |
 | `notifications`          | One accepted request: system, idempotency key and request hash, the caller's reference, recipient, template version, callback. `is_test`: a test send from the admin API, to the person who asked (`test_requested_by`), with no webhook.                                                                        |
 | `notification_contents`  | The personal content of a notification (variables, rendered text per channel). The retention purge (T4.3) nulls it and sets `purged_at`; the row stays.                                                                                                                                                          |
@@ -273,6 +286,8 @@ erDiagram
 | `webhook_attempts`       | Append-only: one row per HTTP call of a webhook, with its response status or error code. Never the response body.                                                                                                                                                                                                |
 | `email_bounces`          | Append-only: each DSN (bounce report, RFC 3464) the bounce job matched to an e-mail delivery (T3.3): recipient address, action, status, the remote server's words with addresses masked, and a hash of the report so it is recorded once.                                                                        |
 | `email_suppressions`     | Addresses Avisa no longer sends e-mail to (T3.3), one row per address: why (5.1.x, or repeated hard bounces), the bounce, and its removal by an admin (`removed_at`, `removed_by`).                                                                                                                              |
+| `email_send_slots`       | One row per e-mail send attempt that took a slot of a bucket's hourly allowance (T3.2); counted over a sliding hour by `taken_at`, deleted when released. Removed with its delivery.                                                                                                                             |
+| `email_rate_buckets`     | The cooldown (`cooldown_until`) of one e-mail bucket, set when the provider refuses for rate reasons.                                                                                                                                                                                                            |
 | `usage_daily`            | E-mails accepted by the SMTP server per system and institution per day (UTC), for limits and billing, counted in the transaction that moves the delivery to `sent`.                                                                                                                                              |
 | `usage_pending`          | Per system, the SMS parts and e-mails accepted but still `queued`, which the daily limits add to the day's counters (T4.2). Kept by the trigger `usage_pending_track` on `deliveries`; `avisa_app` only reads it.                                                                                                |
 | `sms_usage_daily`        | SMS (messages and parts) accepted by Unitel per day (UTC), system, institution and Sender ID (one Unitel account each), counted in the transaction that moves the delivery to `sent`.                                                                                                                            |
@@ -346,7 +361,8 @@ table needs:
 | `template_versions` (column `published_at` only)                       | UPDATE                         |
 | `webhook_attempts`, `email_bounces`, `admin_audit_log`                 | SELECT, INSERT                 |
 | `email_suppressions`                                                   | SELECT, INSERT, UPDATE         |
-| `notification_contents`                                                | SELECT, INSERT, DELETE         |
+| `notification_contents`, `email_send_slots`                            | SELECT, INSERT, DELETE         |
+| `email_rate_buckets`                                                   | SELECT, INSERT, UPDATE         |
 | `retention_purge_due()`, `retention_purge_apply()` (SECURITY DEFINER)  | EXECUTE                        |
 | `user_sessions`                                                        | SELECT, INSERT, UPDATE, DELETE |
 | `seen_logout_tokens`                                                   | SELECT, INSERT, DELETE         |
@@ -358,7 +374,8 @@ The `pgboss` schema (the job queue, ADR 0002) is installed by a migration as wel
 pg-boss's own SQL (`npm run pgboss:sql`). `avisa_app` has USAGE on it, data privileges on its
 tables and EXECUTE on its functions, from the default privileges.
 Its queues, also created by migrations, are `deliver-sms`, `deliver-email` and
-`deliver-inapp` (one job per delivery, the job id is the delivery id) and their dead
+`deliver-inapp` (one job per delivery, the job id is the delivery id, except the successor of
+an e-mail job refused for the hourly cap, which has a fresh id: T3.2) and their dead
 letter queue `deliver-dead`, and `webhook` (one job per webhook dispatch, the job id is the
 dispatch id) with its dead letter queue `webhook-dead`, `institutions-sync` (the daily
 Institutions API refresh, scheduled by the worker with `INSTITUTION_SYNC_CRON`) and

@@ -11,6 +11,9 @@
  *   expireInSeconds a run still active after this is given up (its worker died or hung):
  *                   pg-boss retries it, or dead-letters it after the last run.
  *   deadLetter      deliver-dead.
+ *
+ * A channel in fetchLoopChannels gets the same settings but no work() worker: its own
+ * loop fetches its jobs (e-mail, through the hourly rate gate: see email-worker.ts).
  */
 import type { JobWithMetadata, PgBoss, WorkOptions } from 'pg-boss';
 import type { Logger } from '../logging/logger.js';
@@ -29,6 +32,8 @@ export interface DeliveryWorkerConfig {
   jobExpireSeconds: number;
   /** How often an idle worker looks for jobs. Default: pg-boss's (2 s). */
   pollingIntervalSeconds?: number;
+  /** Channels whose queue is configured here but worked by a fetch loop of their own. */
+  fetchLoopChannels?: readonly DeliveryChannel[];
 }
 
 /** Runs with job metadata (retryCount, retryLimit), so the last run is known. */
@@ -37,6 +42,7 @@ type WorkWithMetadata = WorkOptions & { includeMetadata: true };
 /** Spare runs beyond one per attempt; see the file comment. */
 export const SPARE_RUNS = 2;
 
+/** Returns the channels whose queue is set up, fetch-loop channels included. */
 export async function startDeliveryWorkers(
   boss: PgBoss,
   processor: DeliveryProcessor,
@@ -62,6 +68,14 @@ export async function startDeliveryWorkers(
       expireInSeconds: config.jobExpireSeconds,
       deadLetter: DEAD_LETTER_QUEUE,
     });
+    if (config.fetchLoopChannels?.includes(channel) === true) {
+      started.push(channel);
+      logger.info('delivery queue configured for its fetch loop', {
+        queue,
+        maxAttempts: settings.maxAttempts,
+      });
+      continue;
+    }
     await boss.work<DeliveryJob, undefined, WorkWithMetadata>(
       queue,
       { includeMetadata: true, batchSize: 1, localConcurrency: settings.concurrency, ...polling },

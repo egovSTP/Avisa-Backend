@@ -8,7 +8,9 @@
  *
  * One queue per channel (installed by the migration 20261211130000_pgboss_queue). The
  * job id is the delivery id, so the same delivery cannot be enqueued twice, and the job
- * carries ids only: never a recipient or content (T4.3).
+ * carries ids only: never a recipient or content (T4.3). One exception: an e-mail job the
+ * provider refused for its hourly cap is completed and replaced by a successor with a
+ * fresh id (email-worker.ts), since the delivery id is taken by the completed job.
  */
 import type pg from 'pg';
 import { ServiceUnavailableError } from '../http/errors.js';
@@ -29,9 +31,17 @@ export interface DeliveryJob {
   channel: DeliveryChannel;
 }
 
+/**
+ * A job to enqueue. The priority is a pg-boss send option, never part of the stored
+ * payload; left out, the queue default (0) applies.
+ */
+export interface QueuedDeliveryJob extends DeliveryJob {
+  priority?: number;
+}
+
 export interface DeliveryQueue {
   /** Writes one job per delivery with this client; nothing is visible until it commits. */
-  enqueue(client: pg.PoolClient, jobs: readonly DeliveryJob[]): Promise<void>;
+  enqueue(client: pg.PoolClient, jobs: readonly QueuedDeliveryJob[]): Promise<void>;
 }
 
 export function pgBossDeliveryQueue(runtime: QueueRuntime): DeliveryQueue {
@@ -47,8 +57,12 @@ export function pgBossDeliveryQueue(runtime: QueueRuntime): DeliveryQueue {
       const db = {
         executeSql: (text: string, values?: unknown[]) => client.query(text, values),
       };
-      for (const job of jobs) {
-        const id = await boss.send(DELIVERY_QUEUES[job.channel], job, { id: job.deliveryId, db });
+      for (const { priority, ...job } of jobs) {
+        const id = await boss.send(DELIVERY_QUEUES[job.channel], job, {
+          id: job.deliveryId,
+          db,
+          ...(priority === undefined ? {} : { priority }),
+        });
         if (id === null) {
           throw new Error(`pg-boss did not enqueue delivery ${job.deliveryId}`);
         }

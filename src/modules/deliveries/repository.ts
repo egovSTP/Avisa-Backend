@@ -7,7 +7,7 @@ import type { DeliveryToSend } from '../../channels/handler.js';
 import type { DeliveryChannel } from '../../queue/delivery-queue.js';
 import type { DeliveryStatus } from '../notifications/schemas.js';
 
-/** PostgreSQL: lock_not_available, raised by FOR UPDATE NOWAIT. */
+/** PostgreSQL: lock_not_available, raised by FOR NO KEY UPDATE NOWAIT. */
 export const PG_LOCK_NOT_AVAILABLE = '55P03';
 
 export interface LockedDelivery extends DeliveryToSend {
@@ -94,7 +94,10 @@ export function pgDeliveryRepository(): DeliveryRepository {
            LEFT JOIN notification_contents c ON c.notification_id = d.notification_id
            LEFT JOIN sms_senders s ON s.id = d.sms_sender_id
           WHERE d.id = $1
-            FOR UPDATE OF d NOWAIT`,
+            -- NO KEY UPDATE: still one run per delivery, but a row that references the
+            -- delivery (an e-mail send slot, T3.2) can be inserted meanwhile. FOR UPDATE
+            -- would block that foreign-key check, and with it the e-mail rate gate.
+            FOR NO KEY UPDATE OF d NOWAIT`,
         [deliveryId],
       );
       const row = rows[0];

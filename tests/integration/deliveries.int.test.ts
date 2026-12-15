@@ -22,6 +22,7 @@ import {
 import { deliveryMetrics } from '../../src/modules/deliveries/metrics.js';
 import {
   DeliveryBusyError,
+  DeliveryThrottledError,
   deliveryProcessor,
   type DeliveryProcessor,
 } from '../../src/modules/deliveries/processor.js';
@@ -99,7 +100,7 @@ const handlers = fakeChannelHandlers({
       ...(ambiguousSeen.get(delivery.deliveryId) ?? []),
       delivery.ambiguousAttempts,
     ]);
-    const script = scripts.get(delivery.recipient.phone ?? '');
+    const script = scripts.get(delivery.recipient.phone ?? delivery.recipient.email ?? '');
     const step = script?.shift();
     if (step === undefined) return defaultFakeResult(delivery);
     if (step === 'throw') throw new Error('provider exploded');
@@ -241,10 +242,11 @@ function newPhone(): string {
 async function submit(
   channels: NotificationRequest['channels'] = ['sms'],
   phone = newPhone(),
+  email = 'joana@example.org',
 ): Promise<{ notificationId: string; phone: string }> {
   const request: NotificationRequest = {
     channels,
-    recipient: { phone, email: 'joana@example.org', userId: 'user-1' },
+    recipient: { phone, email, userId: 'user-1' },
     text: {
       sms: 'O seu pagamento foi recebido.',
       emailSubject: 'Pagamento recebido',
@@ -581,6 +583,121 @@ describe('delivery workers', () => {
 
   afterAll(async () => {
     await stopWorkers();
+  });
+});
+
+describe('a throttled run and the provider-call hook', () => {
+  // No worker runs here: the test calls the processor itself, so nothing else touches the job.
+  let processor: DeliveryProcessor;
+  let workerPool: pg.Pool;
+
+  beforeAll(() => {
+    workerPool = createPool({
+      databaseUrl: appUrl,
+      applicationName: 'avisa-test-throttle',
+      logger,
+    });
+    processor = deliveryProcessor({
+      pool: workerPool,
+      repository: pgDeliveryRepository(),
+      stateMachine: deliveryStateMachine({ pool: workerPool, events: bus, metrics, logger }),
+      handlers,
+      metrics,
+      logger,
+      maxAttempts: { sms: MAX_ATTEMPTS, email: MAX_ATTEMPTS, inapp: MAX_ATTEMPTS },
+    });
+  });
+
+  afterAll(async () => {
+    await workerPool.end();
+  });
+
+  async function queuedEmail(steps: Step[] = []) {
+    // An e-mail delivery carries no phone: the script is keyed by its address instead.
+    const email = `${randomUUID()}@example.org`;
+    scripts.set(email, steps);
+    const { notificationId } = await submit(['email'], newPhone(), email);
+    const row = await only(notificationId);
+    const job = (retryCount: number, onProviderCall?: () => void) => ({
+      id: row.id,
+      data: { deliveryId: row.id, notificationId, channel: 'email' } satisfies DeliveryJob,
+      retryCount,
+      retryLimit: 4,
+      signal: new AbortController().signal,
+      ...(onProviderCall === undefined ? {} : { onProviderCall }),
+    });
+    return { row, notificationId, job };
+  }
+
+  it.each([0, 4])(
+    'keeps a throttled delivery queued, with no attempt counted (run %i of 4)',
+    async (retryCount) => {
+      const { row, notificationId, job } = await queuedEmail([
+        { outcome: 'throttled', errorCode: 'SMTP_RATE_LIMITED' },
+      ]);
+      const retriesBefore = metrics.snapshot().email.retries;
+      const publishedBefore = published.length;
+
+      const run = processor.process(job(retryCount));
+      await expect(run).rejects.toBeInstanceOf(DeliveryThrottledError);
+      await expect(run).rejects.toMatchObject({ errorCode: 'SMTP_RATE_LIMITED' });
+
+      expect(await only(notificationId)).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+        last_error: 'SMTP_RATE_LIMITED',
+      });
+      expect((await eventsOf(row.id)).map((e) => e.to_status)).toEqual(['queued']);
+      expect(published.length).toBe(publishedBefore);
+      expect(metrics.snapshot().email.retries).toBe(retriesBefore);
+    },
+  );
+
+  it('calls onProviderCall once for a queued delivery', async () => {
+    const { job } = await queuedEmail();
+    let providerCalls = 0;
+    const onProviderCall = () => {
+      providerCalls += 1;
+    };
+
+    await expect(processor.process(job(0, onProviderCall))).resolves.toBe('sent');
+
+    expect(providerCalls).toBe(1);
+  });
+
+  it('does not call onProviderCall for a delivery that is already sent', async () => {
+    const { job } = await queuedEmail();
+    await processor.process(job(0));
+    let providerCalls = 0;
+    const onProviderCall = () => {
+      providerCalls += 1;
+    };
+
+    await expect(processor.process(job(1, onProviderCall))).resolves.toBe('skipped');
+
+    expect(providerCalls).toBe(0);
+  });
+
+  it('does not call onProviderCall when another worker holds the delivery', async () => {
+    const { row, job } = await queuedEmail();
+    const holder = await workerPool.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT id FROM deliveries WHERE id = $1 FOR UPDATE', [row.id]);
+      let providerCalls = 0;
+      const onProviderCall = () => {
+        providerCalls += 1;
+      };
+
+      await expect(processor.process(job(1, onProviderCall))).rejects.toBeInstanceOf(
+        DeliveryBusyError,
+      );
+
+      expect(providerCalls).toBe(0);
+    } finally {
+      await holder.query('ROLLBACK');
+      holder.release();
+    }
   });
 });
 

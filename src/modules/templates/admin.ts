@@ -270,6 +270,8 @@ export function templateAdminService(deps: TemplateAdminDeps) {
       templateId: '',
       key: '',
       active: true,
+      // Rendering only: the priority plays no part.
+      highPriority: false,
       version: 0,
     };
     const channels = channelsOf(definition);

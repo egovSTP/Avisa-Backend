@@ -45,7 +45,15 @@ const links: string[] = [];
 for (const { key, description, definition, base } of templates) {
   if (definition.emailSubject === null) continue;
   const content = await service.render(
-    { ...definition, id: `preview-${key}`, templateId: key, key, active: true, version: 1 },
+    {
+      ...definition,
+      id: `preview-${key}`,
+      templateId: key,
+      key,
+      active: true,
+      highPriority: false,
+      version: 1,
+    },
     exampleValues(definition) as TemplateVariables,
     ['email'],
   );

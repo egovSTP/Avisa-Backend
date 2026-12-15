@@ -17,6 +17,13 @@
  * report success, so they are refused in production: there, a channel without a real
  * handler is not worked, and its jobs wait in the queue.
  *
+ * E-mail is sent at most EMAIL_RATE_LIMIT_PER_HOUR × EMAIL_RATE_SAFETY_MARGIN per hour,
+ * summed over every worker instance (T3.2, ADR 0007): the deliver-email queue has no
+ * pg-boss work() worker but its own fetch loops (src/queue/email-worker.ts), which take a
+ * job only when the rate gate (src/channels/email/rate-gate.ts) grants a send slot. Every
+ * 5 minutes a check warns (alert email-backlog) if the e-mails waiting have stayed above
+ * the hourly budget for a full hour.
+ *
  * Bounces (T3.3): when BOUNCE_IMAP_HOST is set, the bounce job reads the bounces mailbox
  * every BOUNCE_POLL_INTERVAL_SECONDS (one worker at a time: an advisory lock) and fails
  * the e-mails that bounced; hard bounces suppress the address. Without it e-mail stays
@@ -32,13 +39,20 @@
  *
  * Health: /health/live and /health/ready on WORKER_HEALTH_PORT (database, queue, and the
  * SMTP login when e-mail is real). The SMTP login is also checked once at start; a failure
- * is logged as an alert and makes the worker not ready, but does not stop SMS.
+ * is logged as an alert and makes the worker not ready, but does not stop SMS. With e-mail
+ * worked, /health/email-rate reports the hourly rate.
  *
- * On SIGTERM (or SIGINT): pg-boss stops taking jobs and waits for those running, then the
- * database pool closes and the process exits 0.
+ * On SIGTERM (or SIGINT): every queue stops taking jobs at once (pg-boss's work() workers
+ * through offWork, the e-mail loops through their stop()); the e-mail loops' running jobs
+ * are waited for, at most 15 s, then pg-boss waits for its own (at most 10 s), then the
+ * database pool closes and the process exits 0. The e-mail loops are waited for before
+ * pg-boss stops: settling their jobs needs pg-boss and the pool.
  */
+import { startEmailBacklogCheck, type EmailBacklogCheck } from './channels/email/backlog-check.js';
 import { imapBounceMailbox } from './channels/email/bounce-mailbox.js';
 import { smtpCheck } from './channels/email/health.js';
+import { emailRateBudget } from './channels/email/rate-budget.js';
+import { emailRateGate, type EmailRateGate } from './channels/email/rate-gate.js';
 import { smtpEmailHandler } from './channels/email/smtp-handler.js';
 import { smtpTransports, type SmtpTransports } from './channels/email/transports.js';
 import { fakeChannelHandlers } from './channels/fake.js';
@@ -77,11 +91,16 @@ import {
 import { institutionSync } from './modules/institutions/sync.js';
 import type { DeliveryChannel } from './queue/delivery-queue.js';
 import { startDeliveryWorkers, type DeliveryWorkerConfig } from './queue/delivery-workers.js';
+import { startEmailWorker, type EmailWorker } from './queue/email-worker.js';
 import { startRetentionPurge } from './queue/retention-purge-worker.js';
 import { pgBossWebhookQueue } from './queue/webhook-queue.js';
 import { startWebhookWorkers } from './queue/webhook-workers.js';
+import { stopFetching } from './queue/worker-shutdown.js';
 
-/** pg-boss waits this long for running jobs on shutdown; below the usual 30 s grace. */
+/**
+ * The shutdown's budget, below the usual 30 s grace: up to 15 s for the e-mail loops
+ * (EMAIL_STOP_TIMEOUT_MS), then up to 10 s for pg-boss's own workers (boss.ts).
+ */
 const SHUTDOWN_TIMEOUT_MS = 25_000;
 /** How often the worker records the unconfirmed deliveries now due (T2.3). */
 const CONFIRMATION_SWEEP_INTERVAL_MS = 5 * 60_000;
@@ -106,6 +125,8 @@ function workerConfig(e: Env, channels: readonly DeliveryChannel[]): DeliveryWor
     retryDelaySeconds: e.DELIVERY_RETRY_DELAY_SECONDS,
     retryDelayMaxSeconds: e.DELIVERY_RETRY_DELAY_MAX_SECONDS,
     jobExpireSeconds: e.DELIVERY_JOB_EXPIRE_SECONDS,
+    // E-mail jobs are taken only through the hourly rate gate, by the e-mail fetch loops.
+    fetchLoopChannels: ['email'],
   };
 }
 
@@ -179,16 +200,34 @@ if (production) {
   });
 }
 const channels = Object.keys(handlers) as DeliveryChannel[];
+const emailWorked = channels.includes('email');
+// Validated with the environment: the configuration leaves room for one e-mail at least.
+const emailBudget = emailRateBudget({
+  limitPerHour: env.EMAIL_RATE_LIMIT_PER_HOUR,
+  safetyMargin: env.EMAIL_RATE_SAFETY_MARGIN,
+  priorityReserve: env.EMAIL_RATE_PRIORITY_RESERVE,
+});
+if (emailWorked) {
+  logger.info('hourly e-mail rate', {
+    limitPerHour: env.EMAIL_RATE_LIMIT_PER_HOUR,
+    effective: emailBudget.effective,
+    normalCap: emailBudget.normalCap,
+    cooldownMinutes: env.EMAIL_RATE_COOLDOWN_MINUTES,
+  });
+}
 const bounces: BounceConfig | null = loadOrExit(() => parseBounceConfig(process.env, env.NODE_ENV));
 if (bounces === null && smtp !== null) {
   logger.warn('BOUNCE_IMAP_HOST is not set: bounces are not read and e-mails stay sent');
 }
 
 // Every job holds one connection for its run (the delivery's row lock), plus a few spare.
+// Each e-mail loop also takes one for its reservations (and for a throttled job's
+// reschedule) while other loops' jobs run: the e-mail concurrency is counted twice.
 const config = workerConfig(env, channels);
 const webhooksEnabled = env.WEBHOOK_SECRETS_KEY !== undefined;
 const connections =
   Object.values(config.channels).reduce((sum, c) => sum + c.concurrency, 0) +
+  (emailWorked ? env.DELIVERY_EMAIL_CONCURRENCY : 0) +
   (webhooksEnabled ? env.WEBHOOK_CONCURRENCY : 0) +
   // The bounce job: its advisory lock, and the transaction of the bounce it handles.
   (bounces === null ? 0 : 2) +
@@ -294,11 +333,24 @@ if (smtpReadiness !== undefined) {
     },
   );
 }
+/** Set once pg-boss has started and the e-mail loops run. */
+let emailGate: EmailRateGate | undefined;
+let emailWorker: EmailWorker | undefined;
+let emailBacklog: EmailBacklogCheck | undefined;
+
 const health = workerHealthServer({
   logger,
   readiness,
   isShuttingDown: () => shuttingDown,
   timeoutMs: WORKER_CHECK_TIMEOUT_MS,
+  ...(emailWorked
+    ? {
+        emailRate: () =>
+          emailGate === undefined
+            ? Promise.reject(new Error('the e-mail rate gate has not started yet'))
+            : emailGate.status(),
+      }
+    : {}),
 });
 health.on('error', (error) => {
   logger.error('cannot serve the worker health endpoints', { port: env.WORKER_HEALTH_PORT, error });
@@ -367,11 +419,30 @@ queue
         logger,
       );
     }
+    if (emailWorked && !shuttingDown) {
+      const gate = emailRateGate({ pool, boss, budget: emailBudget, logger });
+      emailGate = gate;
+      emailWorker = startEmailWorker({
+        boss,
+        pool,
+        gate,
+        processor,
+        config: {
+          concurrency: env.DELIVERY_EMAIL_CONCURRENCY,
+          jobExpireSeconds: env.DELIVERY_JOB_EXPIRE_SECONDS,
+          cooldownMinutes: env.EMAIL_RATE_COOLDOWN_MINUTES,
+        },
+        logger,
+      });
+      emailBacklog = startEmailBacklogCheck({ status: () => gate.status(), logger });
+    }
     await startInstitutionSync(boss, institutions, env.INSTITUTION_SYNC_CRON, logger);
     await startRetentionPurge(boss, purge, env.RETENTION_PURGE_CRON, logger);
     return started;
   })
   .then((started) => {
+    if (shuttingDown) return;
+    // Logged once every worker, the e-mail loops included, has been started.
     logger.info('workers ready', { channels: started, webhooks: webhooks !== undefined });
   })
   .catch((error: unknown) => {
@@ -401,7 +472,12 @@ async function shutdown(reason: string, code = 0): Promise<void> {
   deadline.unref();
   clearInterval(confirmationSweep);
   try {
-    await bounceReader?.stop();
+    emailBacklog?.stop();
+    // Every queue stops fetching now, not only once the e-mail runs are over. The e-mail
+    // loops are waited for before pg-boss and the pool close: they settle their jobs with both.
+    // The bounce job stops meanwhile; it also needs the pool.
+    const boss = queue.isStarted ? await queue.started() : undefined;
+    await Promise.all([stopFetching({ boss, emailWorker, logger }), bounceReader?.stop()]);
     await queue.stop();
     health.close();
     unitelClient?.close();

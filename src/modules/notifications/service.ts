@@ -25,6 +25,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
+import { HIGH_PRIORITY } from '../../channels/email/rate-budget.js';
 import { gsm7Capacity, smsParts, smsSize, toGsm7 } from '../../channels/sms/gsm7.js';
 import type { SystemPrincipal } from '../../auth/principal.js';
 import { withTransaction } from '../../db/transaction.js';
@@ -120,6 +121,8 @@ interface Plan {
   templateVersionId: string | null;
   smsSenderId: string | null;
   emailSenderId: string | null;
+  /** The template is flagged high priority: its e-mail job jumps the queue. */
+  highPriority: boolean;
   /** The SMS text's parts (GSM-7), when sms is requested. */
   smsParts: number | null;
   content: Omit<NewContent, 'retentionDays'>;
@@ -289,6 +292,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
 
     let rendered: RenderedContent;
     let templateVersionId: string | null = null;
+    let highPriority = false;
     if (request.template !== undefined) {
       const { key, version } = request.template;
       const template = await templates.findVersion(systemId, key, version);
@@ -318,6 +322,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       }
       if (errors.length > 0 || template === null) throw new ValidationError(errors);
       templateVersionId = template.id;
+      highPriority = template.highPriority;
       rendered = await templateService.render(template, request.variables ?? {}, [...channels]);
       if (rendered.sms !== undefined) {
         checkSmsLength(
@@ -353,6 +358,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       templateVersionId,
       smsSenderId,
       emailSenderId,
+      highPriority,
       smsParts: rendered.sms?.parts ?? null,
       content: {
         variables: request.template === undefined ? null : { ...(request.variables ?? {}) },
@@ -468,6 +474,10 @@ export function notificationService(deps: NotificationServiceDeps): Notification
             deliveryId: delivery.id,
             notificationId,
             channel: delivery.channel,
+            // Only the e-mail job jumps the queue; the rate gate lives on that channel.
+            ...(delivery.channel === 'email' && accepted.highPriority
+              ? { priority: HIGH_PRIORITY }
+              : {}),
           })),
       );
       return { notificationId, deliveries };
@@ -549,6 +559,8 @@ export function notificationService(deps: NotificationServiceDeps): Notification
           templateVersionId: test.templateVersionId,
           smsSenderId: null,
           emailSenderId,
+          // A test send from the admin panel keeps normal priority.
+          highPriority: false,
           smsParts: null,
           content: {
             variables: { ...test.variables },

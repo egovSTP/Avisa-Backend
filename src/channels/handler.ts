@@ -8,6 +8,13 @@
  * delivery, 'failed' for a refusal that will not change on a retry, 'retry' for anything
  * that might (throttling, 5xx, timeouts). An exception counts as 'retry'.
  *
+ * 'throttled' is a refusal for the provider's own rate cap (SiteGround's hourly e-mail
+ * limit): the message is fine, the provider is full. The worker leaves the delivery queued
+ * with no attempt counted, records the error code, and throws DeliveryThrottledError so the
+ * job runs again later; it never turns into 'failed', even on the last run. Only the e-mail
+ * loop of T3.2 treats it specially: the sms and in-app workers would see the thrown error
+ * as an ordinary retry (acceptable, their handlers never return it).
+ *
  * Ambiguous answers (the provider may have taken the message, e.g. a timeout after the
  * request was sent) are 'retry' with `ambiguous: true`, so the worker never resends
  * blindly:
@@ -69,7 +76,7 @@ export interface DeliveryToSend {
   };
 }
 
-export type HandlerOutcome = 'sent' | 'delivered' | 'retry' | 'failed';
+export type HandlerOutcome = 'sent' | 'delivered' | 'retry' | 'failed' | 'throttled';
 
 export interface HandlerResult {
   outcome: HandlerOutcome;

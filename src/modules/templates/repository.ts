@@ -14,6 +14,8 @@ export interface TemplateVersionRecord {
   key: string;
   /** Inactive templates are refused for new notifications. */
   active: boolean;
+  /** The template's e-mail jobs jump the queue (T3.2). */
+  highPriority: boolean;
   version: number;
   /** As declared, e.g. [{"name": "valor", "type": "money"}]; see variables.ts. */
   variables: unknown;
@@ -40,6 +42,7 @@ interface VersionRow {
   template_id: string;
   key: string;
   active: boolean;
+  high_priority: boolean;
   version: number;
   variables: unknown;
   sms_text: string | null;
@@ -55,7 +58,7 @@ export function pgTemplateLookup(db: Queryable): TemplateLookup {
   return {
     async findVersion(systemId, key, version) {
       const { rows } = await db.query<VersionRow>(
-        `SELECT v.id, v.template_id, t.key, t.active, v.version, v.variables,
+        `SELECT v.id, v.template_id, t.key, t.active, t.high_priority, v.version, v.variables,
                 v.sms_text, v.email_subject, v.email_text, v.email_html, v.inapp_title, v.inapp_body,
                 v.inapp_link
            FROM templates t
@@ -73,6 +76,7 @@ export function pgTemplateLookup(db: Queryable): TemplateLookup {
         templateId: row.template_id,
         key: row.key,
         active: row.active,
+        highPriority: row.high_priority,
         version: row.version,
         variables: row.variables,
         smsText: row.sms_text,
