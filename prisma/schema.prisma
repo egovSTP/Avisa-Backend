@@ -50,6 +50,33 @@ enum DeliveryStatus {
   @@map("delivery_status")
 }
 
+/// What a delivery event records (T2.3).
+enum DeliveryEventKind {
+  status_change // the status changed (or a late report was refused: applied = false)
+  unconfirmed // the confirmation window ended with no final status; the status stays
+
+  @@map("delivery_event_kind")
+}
+
+/// What a DSN (RFC 3464) said the receiving server did with the message (T3.3).
+enum BounceAction {
+  failed // not delivered, and the server gave up: the delivery fails
+  delayed // not delivered yet, still trying: recorded, the status stays
+  delivered // proof of delivery (rare: Avisa does not ask for it)
+  relayed // passed on to a system that sends no DSN: recorded only
+  expanded // delivered to a list: recorded only
+
+  @@map("bounce_action")
+}
+
+/// Why an address is suppressed (T3.3).
+enum SuppressionReason {
+  invalid_address // a 5.1.x bounce: the mailbox or domain does not exist
+  repeated_hard_bounces // other 5.x.x bounces, BOUNCE_SUPPRESS_AFTER of them in the window
+
+  @@map("suppression_reason")
+}
+
 enum WebhookStatus {
   pending // not yet acknowledged; nextAttemptAt says when to try again
   succeeded // the system answered 2xx
@@ -58,14 +85,21 @@ enum WebhookStatus {
   @@map("webhook_status")
 }
 
-/// Read-only cache of the Institutions API, plus Avisa's own settings for it.
+/// Read-only cache of the Institutions API (T4.1), plus Avisa's own settings for it.
+/// Refreshed by the institutions-sync job and on demand by an admin; never created or
+/// edited by hand. The API lists active institutions only: one that leaves the list is
+/// kept, with status inactive.
 model Institution {
-  /// The institution's id in the Institutions API.
+  /// The institution's id in the Institutions API (Autentica's InstitutionId claim).
   id                   String       @id
   name                 String
+  /// Not given by the Institutions API (1.0.0); kept for a later source.
   acronym              String?
-  /// As reported by the Institutions API; Avisa does not interpret it.
+  /// As reported by the Institutions API (active), or inactive once it is no longer listed.
   status               String
+  /// Código da Unidade de Gestão (codeUG).
+  codeUg               String?      @map("code_ug")
+  ministryName         String?      @map("ministry_name")
   syncedAt             DateTime     @map("synced_at") @db.Timestamptz(6)
   /// Avisa setting: e-mail sender for this institution's systems, unless a system overrides it.
   defaultEmailSenderId String?      @map("default_email_sender_id") @db.Uuid
@@ -84,35 +118,42 @@ model Institution {
 /// A State system allowed to send. It calls the exposed API through the PDI with one of
 /// its API keys (system_api_keys, ADR 0004).
 model System {
-  id                    String           @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  id                     String           @id @default(dbgenerated("uuidv7()")) @db.Uuid
   /// Stable lower-case slug, e.g. govpay. Used in logs and metrics.
-  name                  String           @unique
+  name                   String           @unique
   /// Shown to people, and used as the e-mail sender name ("GovPay <noreply@avisa.gov.st>").
-  displayName           String           @map("display_name")
-  institutionId         String           @map("institution_id")
-  institution           Institution      @relation(fields: [institutionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  displayName            String           @map("display_name")
+  institutionId          String           @map("institution_id")
+  institution            Institution      @relation(fields: [institutionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   /// The system's application on the PDI (WSO2), for reference and support. Not used to
   /// authenticate: the API key does that.
-  wso2ApplicationId     String?          @unique @map("wso2_application_id")
+  wso2ApplicationId      String?          @unique @map("wso2_application_id")
   /// That application's OAuth client id (consumer key), for reference.
-  wso2ClientId          String?          @unique @map("wso2_client_id")
-  status                SystemStatus     @default(active)
+  wso2ClientId           String?          @unique @map("wso2_client_id")
+  status                 SystemStatus     @default(active)
   /// Where delivery status changes are posted, unless the notification gives its own.
-  webhookUrl            String?          @map("webhook_url")
+  webhookUrl             String?          @map("webhook_url")
   /// Must be one of the system's assigned SMS senders (composite foreign key).
-  defaultSmsSenderId    String?          @map("default_sms_sender_id") @db.Uuid
-  defaultSmsSender      SystemSmsSender? @relation("SystemDefaultSmsSender", fields: [id, defaultSmsSenderId], references: [systemId, smsSenderId], onDelete: Restrict, onUpdate: Restrict)
+  defaultSmsSenderId     String?          @map("default_sms_sender_id") @db.Uuid
+  defaultSmsSender       SystemSmsSender? @relation("SystemDefaultSmsSender", fields: [id, defaultSmsSenderId], references: [systemId, smsSenderId], onDelete: Restrict, onUpdate: Restrict)
   /// Overrides the institution's default e-mail sender (e.g. govpay@avisa.gov.st).
-  emailSenderOverrideId String?          @map("email_sender_override_id") @db.Uuid
-  emailSenderOverride   EmailSender?     @relation("SystemEmailSenderOverride", fields: [emailSenderOverrideId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  emailSenderOverrideId  String?          @map("email_sender_override_id") @db.Uuid
+  emailSenderOverride    EmailSender?     @relation("SystemEmailSenderOverride", fields: [emailSenderOverrideId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   /// Optional Reply-To of the system's e-mails. Lower case.
-  emailReplyTo          String?          @map("email_reply_to")
-  /// SMS parts per day (UTC); null means no limit.
-  smsDailyLimit         Int?             @map("sms_daily_limit")
-  /// E-mails per day (UTC); null means no limit.
-  emailDailyLimit       Int?             @map("email_daily_limit")
-  createdAt             DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt             DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  emailReplyTo           String?          @map("email_reply_to")
+  /// Optional logo in the e-mail layout's header (T3.3). https only (CHECK).
+  emailLogoUrl           String?          @map("email_logo_url")
+  /// Limits (T4.2), checked when a notification is requested; null means the default
+  /// from the configuration (LIMIT_*). SMS parts per day (UTC).
+  smsDailyLimit          Int?             @map("sms_daily_limit")
+  /// E-mails per day (UTC).
+  emailDailyLimit        Int?             @map("email_daily_limit")
+  /// Notifications accepted per minute (sliding).
+  requestsPerMinuteLimit Int?             @map("requests_per_minute_limit")
+  /// Notifications to one recipient (phone, e-mail or user id) per hour (sliding).
+  recipientHourlyLimit   Int?             @map("recipient_hourly_limit")
+  createdAt              DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   smsSenders     SystemSmsSender[]     @relation("SystemSmsSenders")
   apiKeys        SystemApiKey[]
@@ -121,6 +162,7 @@ model System {
   notifications  Notification[]
   usage          UsageDaily[]
   smsUsage       SmsUsageDaily[]
+  pendingUsage   UsagePending?
 
   @@index([institutionId])
   @@index([emailSenderOverrideId])
@@ -223,50 +265,70 @@ model EmailSender {
   @@map("email_senders")
 }
 
-/// A message template owned by one system, addressed by its key.
+/// A message template owned by one system, addressed by its key; or, without a system,
+/// a base template (T3.3): ready to use, read-only for avisa_app (row-level security),
+/// copied into a system to be used.
+/// Hand-written: (system_id, key) unique with NULLS NOT DISTINCT (one base template per
+/// key); a base template has no based_on; based_on is a base template; system_id never
+/// changes (trigger templates_check_owner).
 model Template {
-  id           String   @id @default(dbgenerated("uuidv7()")) @db.Uuid
-  systemId     String   @map("system_id") @db.Uuid
-  system       System   @relation(fields: [systemId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  /// e.g. payment-receipt. Unique per system.
-  key          String
-  description  String?
+  id                String     @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  /// Null for a base template.
+  systemId          String?    @map("system_id") @db.Uuid
+  system            System?    @relation(fields: [systemId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  /// e.g. payment-receipt. Unique per system, and among base templates.
+  key               String
+  description       String?
   /// An inactive template is refused for new notifications.
-  active       Boolean  @default(true)
+  active            Boolean    @default(true)
+  /// The base template this one was copied from (T3.3, T4.1). Later changes to the base
+  /// do not reach the copy.
+  basedOnTemplateId String?    @map("based_on_template_id") @db.Uuid
+  basedOn           Template?  @relation("TemplateCopies", fields: [basedOnTemplateId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  copies            Template[] @relation("TemplateCopies")
   /// High-priority e-mails (e.g. verification codes) may use the reserved share of the hourly allowance.
-  highPriority Boolean  @default(false) @map("high_priority")
-  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  highPriority      Boolean    @default(false) @map("high_priority")
+  createdAt         DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  versions TemplateVersion[]
+  versions      TemplateVersion[] @relation("TemplateVersionOwner")
+  versionsOfAny TemplateVersion[] @relation("TemplateVersions")
 
   @@unique([systemId, key])
   /// Target of template_versions' composite key, which keeps a version on its template's system.
   @@unique([id, systemId])
+  @@index([basedOnTemplateId])
   @@map("templates")
 }
 
 /// An immutable version of a template. The channels it supports are those with content.
+/// Hand-written: system_id is the template's, NULL included, and published_at is set
+/// once (trigger template_versions_check); avisa_app may update published_at only.
 model TemplateVersion {
-  id           String   @id @default(dbgenerated("uuidv7()")) @db.Uuid
-  templateId   String   @map("template_id") @db.Uuid
-  /// Always the template's system (composite foreign key): lets notifications check ownership.
-  systemId     String   @map("system_id") @db.Uuid
-  template     Template @relation(fields: [templateId, systemId], references: [id, systemId], onDelete: Restrict, onUpdate: Restrict)
+  id           String    @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  templateId   String    @map("template_id") @db.Uuid
+  /// Always the template's system (composite foreign key): lets notifications check
+  /// ownership. Null for a base template's version, which no notification can use.
+  systemId     String?   @map("system_id") @db.Uuid
+  template     Template? @relation("TemplateVersionOwner", fields: [templateId, systemId], references: [id, systemId], onDelete: Restrict, onUpdate: Restrict)
+  /// The same template, through a key that holds when system_id is null too.
+  anyTemplate  Template  @relation("TemplateVersions", fields: [templateId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   /// 1, 2, 3... per template. A new request uses the highest.
   version      Int
   /// Declared variables, e.g. [{"name": "valor", "type": "money", "required": true}];
   /// type: string (default), number, date or money; required: true by default.
-  variables    Json     @default("[]")
-  smsText      String?  @map("sms_text")
-  emailSubject String?  @map("email_subject")
-  emailText    String?  @map("email_text")
-  emailHtml    String?  @map("email_html")
-  inappTitle   String?  @map("inapp_title")
-  inappBody    String?  @map("inapp_body")
+  variables    Json      @default("[]")
+  smsText      String?   @map("sms_text")
+  emailSubject String?   @map("email_subject")
+  emailText    String?   @map("email_text")
+  emailHtml    String?   @map("email_html")
+  inappTitle   String?   @map("inapp_title")
+  inappBody    String?   @map("inapp_body")
   /// Optional link of the in-app message: https:// and a fixed host, then {{variables}}.
-  inappLink    String?  @map("inapp_link")
-  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  inappLink    String?   @map("inapp_link")
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  /// When it was published; null for a draft, which is never used for notifications.
+  publishedAt  DateTime? @default(now()) @map("published_at") @db.Timestamptz(6)
 
   notifications Notification[]
 
@@ -299,6 +361,12 @@ model Notification {
   templateVersion   TemplateVersion? @relation(fields: [templateVersionId, systemId], references: [id, systemId], onDelete: Restrict, onUpdate: Restrict)
   /// Per-request webhook address; overrides systems.webhook_url.
   callbackUrl       String?          @map("callback_url")
+  /// A test send from the admin panel (T4.1): to the person's own phone or e-mail, with
+  /// the template's sample values. Delivered and counted in usage like any other; no
+  /// status webhook goes to the system.
+  isTest            Boolean          @default(false) @map("is_test")
+  /// Who asked for the test send (Autentica sub); set exactly when is_test (CHECK).
+  testRequestedBy   String?          @map("test_requested_by")
   createdAt         DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
 
   content    NotificationContent?
@@ -308,6 +376,11 @@ model Notification {
   @@unique([systemId, idempotencyKey])
   @@index([systemId, createdAt(sort: Desc)])
   @@index([templateVersionId, systemId])
+  @@index([testRequestedBy, createdAt])
+  // The per-recipient limit (T4.2).
+  @@index([systemId, recipientPhone, createdAt])
+  @@index([systemId, recipientEmail, createdAt])
+  @@index([systemId, recipientUserId, createdAt])
   @@map("notifications")
 }
 
@@ -353,7 +426,9 @@ model Delivery {
   attempts          Int            @default(0)
   /// Attempts whose outcome was unknown (timeout after the request was sent): the provider may have the message.
   ambiguousAttempts Int            @default(0) @map("ambiguous_attempts") @db.SmallInt
-  /// When a queued delivery is due, or a sent one stops waiting for its report.
+  /// End of the confirmation window (T2.3) of a delivery its provider accepted (sent, or
+  /// queued with AWAITING_DELIVERY_REPORT): with no report by then, an unconfirmed event is
+  /// recorded. Null otherwise; retries are scheduled by pg-boss, not here.
   nextAttemptAt     DateTime?      @map("next_attempt_at") @db.Timestamptz(6)
   /// Error code and short reason from the last attempt. Never the message body or recipient.
   lastError         String?        @map("last_error")
@@ -366,6 +441,7 @@ model Delivery {
   updatedAt         DateTime       @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   events         DeliveryEvent[]
+  bounces        EmailBounce[]
   emailSendSlots EmailSendSlot[]
 
   @@unique([notificationId, channel])
@@ -378,27 +454,84 @@ model Delivery {
 
 /// Append-only history: one row per status change. avisa_app may only INSERT and SELECT.
 model DeliveryEvent {
-  id             BigInt          @id @default(autoincrement())
-  deliveryId     String          @map("delivery_id") @db.Uuid
-  delivery       Delivery        @relation(fields: [deliveryId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  id             BigInt            @id @default(autoincrement())
+  deliveryId     String            @map("delivery_id") @db.Uuid
+  delivery       Delivery          @relation(fields: [deliveryId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   /// Null for the first event (queued).
-  fromStatus     DeliveryStatus? @map("from_status")
-  toStatus       DeliveryStatus  @map("to_status")
+  fromStatus     DeliveryStatus?   @map("from_status")
+  toStatus       DeliveryStatus    @map("to_status")
   /// The provider's raw status code, e.g. a Unitel delivery report status or an SMTP reply code.
-  providerStatus String?         @map("provider_status")
+  providerStatus String?           @map("provider_status")
   /// Short reason. Never the message body or recipient.
   detail         String?
-  /// False for a late provider update that would have moved the status backwards: kept
-  /// as history, but the delivery's status did not change and no webhook reports it.
-  applied        Boolean         @default(true)
+  /// False for a late provider update that would have moved the status backwards, and for
+  /// an unconfirmed event: kept as history, but the status did not change and no webhook
+  /// reports it.
+  applied        Boolean           @default(true)
+  /// status_change, or unconfirmed: the confirmation window ended with no final status.
+  kind           DeliveryEventKind @default(status_change)
   /// When it happened, by the provider's clock if it gave one.
-  occurredAt     DateTime        @default(now()) @map("occurred_at") @db.Timestamptz(6)
-  recordedAt     DateTime        @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  occurredAt     DateTime          @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  recordedAt     DateTime          @default(now()) @map("recorded_at") @db.Timestamptz(6)
 
   webhook WebhookDispatch?
 
   @@index([deliveryId, id])
   @@map("delivery_events")
+}
+
+/// One DSN (RFC 3464) report about one e-mail delivery, read from the bounces mailbox
+/// (T3.3). Append-only for avisa_app. Holds the recipient's address, to count hard
+/// bounces per address.
+/// CHECK (hand-written): address lower case; status n.n.n; diagnostic at most 500
+/// characters; source_key 64 hex.
+model EmailBounce {
+  id           BigInt       @id @default(autoincrement())
+  deliveryId   String       @map("delivery_id") @db.Uuid
+  delivery     Delivery     @relation(fields: [deliveryId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  /// The recipient the report is about (Final-Recipient), lower case.
+  address      String
+  action       BounceAction
+  /// The DSN status code, e.g. 5.1.1.
+  status       String
+  /// The remote server's reply (Diagnostic-Code), shortened, with addresses masked.
+  diagnostic   String?
+  reportingMta String?      @map("reporting_mta")
+  /// SHA-256 of the report as received: the same report read twice is recorded once.
+  sourceKey    String       @map("source_key")
+  /// When the report reached the mailbox.
+  arrivedAt    DateTime     @map("arrived_at") @db.Timestamptz(6)
+  createdAt    DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  suppressions EmailSuppression[]
+
+  @@unique([sourceKey, deliveryId])
+  @@index([deliveryId])
+  @@index([address, createdAt])
+  @@map("email_bounces")
+}
+
+/// An address Avisa does not send e-mail to (T3.3): a request to it fails that channel at
+/// once (EMAIL_SUPPRESSED). One row per address; an admin removes it (T4.1) by setting
+/// removed_at, and a later hard bounce suppresses it again.
+/// CHECK (hand-written): address lower case; status 5.n.n; removed_at and removed_by together.
+model EmailSuppression {
+  address      String            @id
+  reason       SuppressionReason
+  /// The DSN status that suppressed it, e.g. 5.1.1.
+  status       String
+  /// The bounce that suppressed it.
+  bounceId     BigInt?           @map("bounce_id")
+  bounce       EmailBounce?      @relation(fields: [bounceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  suppressedAt DateTime          @default(now()) @map("suppressed_at") @db.Timestamptz(6)
+  /// Set when an admin removes the address from the list; null while it is suppressed.
+  removedAt    DateTime?         @map("removed_at") @db.Timestamptz(6)
+  /// Who removed it (Autentica sub).
+  removedBy    String?           @map("removed_by")
+  updatedAt    DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([bounceId])
+  @@map("email_suppressions")
 }
 
 /// The webhook call that reports one delivery event to its system, with its retries.
@@ -476,6 +609,19 @@ model EmailRateBucket {
   @@map("email_rate_buckets")
 }
 
+/// Per system, the SMS parts and e-mails accepted but still queued, so not yet in the
+/// daily counters (T4.2). Kept by the usage_pending_track trigger on deliveries (hand-written
+/// SQL); avisa_app only reads it.
+model UsagePending {
+  systemId  String   @id @map("system_id") @db.Uuid
+  system    System   @relation(fields: [systemId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  smsParts  Int      @default(0) @map("sms_parts")
+  emails    Int      @default(0)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("usage_pending")
+}
+
 /// E-mail usage per system per day (UTC), for limits and for billing each institution.
 /// SMS usage is in sms_usage_daily, by Sender ID as well.
 model UsageDaily {
@@ -531,4 +677,66 @@ model Setting {
 
   @@index([defaultEmailSenderId])
   @@map("settings")
+}
+
+/// A person's session in Avisa-Frontend (T5.1, ADR 0006). Avisa is the OIDC client; the
+/// browser holds only an opaque cookie, whose SHA-256 is the id. Identity as read from
+/// the tokens at login, the Keycloak sid (back-channel logout) and the ID token (only as
+/// id_token_hint for logout). No access or refresh token. Ends on logout, on back-channel
+/// logout, or after the idle or absolute timeout.
+/// CHECK (hand-written): id is 64 lower-case hex; sub and id_token not blank;
+/// last_seen_at >= created_at.
+model UserSession {
+  id              String   @id
+  sub             String
+  name            String?
+  email           String?
+  roles           String[] @default([])
+  institutionId   String?  @map("institution_id")
+  institutionName String?  @map("institution_name")
+  sid             String?
+  idToken         String   @map("id_token")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  lastSeenAt      DateTime @default(now()) @map("last_seen_at") @db.Timestamptz(6)
+
+  @@index([sid])
+  @@index([sub])
+  @@index([lastSeenAt])
+  @@map("user_sessions")
+}
+
+/// jti of each accepted back-channel logout token, until it expires: a replay is refused.
+model SeenLogoutToken {
+  key       String   @id
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(6)
+
+  @@index([expiresAt])
+  @@map("seen_logout_tokens")
+}
+
+/// One row per write through the admin API or the admin CLI (T4.1), in the transaction of
+/// the write. Append-only for avisa_app. The diff holds the changed fields, never a
+/// secret, key or hash; a citizen's e-mail address appears masked.
+/// CHECK (hand-written): actor_profile is admin, institution-manager or cli.
+model AdminAuditLog {
+  id            BigInt   @id @default(autoincrement())
+  occurredAt    DateTime @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  /// Autentica sub of the person, or cli:<operating-system user> for the CLI.
+  actorSub      String   @map("actor_sub")
+  actorProfile  String   @map("actor_profile")
+  /// e.g. system.update, api-key.issue, template.publish.
+  action        String
+  /// e.g. system, institution, template; and its id.
+  targetType    String   @map("target_type")
+  targetId      String?  @map("target_id")
+  /// The institution the target belongs to, when it has one: what a manager may see.
+  institutionId String?  @map("institution_id")
+  /// { field: { from, to } } for the non-secret fields written.
+  diff          Json     @default("{}")
+  requestId     String?  @map("request_id")
+
+  @@index([occurredAt(sort: Desc)])
+  @@index([targetType, targetId])
+  @@index([institutionId, occurredAt(sort: Desc)])
+  @@map("admin_audit_log")
 }

@@ -5,7 +5,7 @@
  * (see prisma/schema.prisma). When it is, this moves to a Prisma repository in src/db
  * behind the same interfaces.
  */
-import type pg from 'pg';
+import type { Queryable } from '../../db/transaction.js';
 
 export type SystemStatus = 'active' | 'suspended' | 'retired';
 
@@ -101,7 +101,8 @@ function toSummary(row: KeyRow): ApiKeySummary {
   };
 }
 
-export function pgApiKeyRepository(pool: pg.Pool): ApiKeyRepository {
+/** On the pool, or on a transaction's client (the admin API audits in the same transaction). */
+export function pgApiKeyRepository(pool: Queryable): ApiKeyRepository {
   return {
     async findByHash(hash) {
       const { rows } = await pool.query<MatchRow>(

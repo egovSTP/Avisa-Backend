@@ -22,6 +22,7 @@ with one, otherwise `HTTP <status>`, otherwise the transport problem (`timeout`,
 | Unitel answer                                 | Outcome | Error code                 | Ambiguous | Alert | Documented?                      |
 | --------------------------------------------- | ------- | -------------------------- | --------- | ----- | -------------------------------- |
 | HTTP 2xx, `ResponseCode` 1                    | sent    |                            |           |       | yes                              |
+| HTTP 2xx, `ResponseCode` 70001                | sent    |                            |           |       | **no**, seen live (see below)    |
 | `ResponseCode` -2 (token / ClientID mismatch) | failed  | `UNITEL_-2`                |           | yes   | yes                              |
 | `ResponseCode` -100 (calling IP rejected)     | failed  | `UNITEL_-100`              |           | yes   | yes                              |
 | any other `ResponseCode` with HTTP 2xx        | failed  | `UNITEL_<code>`            |           |       | **no** (see Q1)                  |
@@ -39,6 +40,14 @@ with one, otherwise `HTTP <status>`, otherwise the transport problem (`timeout`,
 
 A documented refusal (`-2`, `-100`) is final whatever HTTP status it comes with. Anything
 else is read by HTTP status first.
+
+**70001 "Queued for later delivery"** is not in Unitel's documentation. It was the answer
+to a real send (through INIC's earlier sms-gateway) to a phone that did not receive the SMS
+at the time. Unitel took the message and will try again later, so it is `sent` with
+`providerStatus` 70001 on its event, never `failed`: failed would report a failure Avisa did
+not get, and a system that resends on failure would send twice. It is not proof of failure
+either way: whether it arrived later is unknown until Unitel offers a delivery report
+(review.md, question 1). The simulator answers it in its `later` mode.
 
 ## No answer
 
@@ -63,6 +72,33 @@ that, Unitel cannot have it, and a retry is safe; after that, it may have sent t
 | No recipient phone                                          | failed  | `SMS_NO_RECIPIENT`   |       |
 | Phone not 8 to 15 digits once the `+` is removed            | failed  | `SMS_INVALID_NUMBER` |       |
 | Content purged before the first attempt                     | failed  | `CONTENT_PURGED`     |       |
+
+## Delivery confirmation (T2.3)
+
+Unitel offers no delivery report and no status query (review.md, gap 1), so no Unitel code
+maps to `delivered` or to a reported `failed` yet. What is in place does not depend on
+Unitel:
+
+- **Confirmation window.** A delivery Unitel accepted (`sent`, or left `queued` with
+  `AWAITING_DELIVERY_REPORT`, below) waits `DELIVERY_CONFIRMATION_WINDOW_HOURS` (default 24) for proof; the end is stored in `deliveries.next_attempt_at`. Every 5 minutes the
+  worker records an event of kind `unconfirmed` (detail `NO_DELIVERY_REPORT`,
+  `applied = false`) for each delivery whose window ended. The status stays as it is and no
+  webhook fires. A report that comes later still settles it.
+- **Settling a report.** `deliveryConfirmation().settle()`
+  ([src/modules/deliveries/confirmation.ts](../../../src/modules/deliveries/confirmation.ts))
+  takes `{ channel, providerRef, to: delivered | failed, providerStatus, errorCode?,
+occurredAt? }`, matches `deliveries.provider_reference` (the SerialNo) and goes through
+  the DeliveryStateMachine, so an applied change fires its webhook. A repeated report is a
+  no-op; a late or backwards one is stored with `applied = false`; an unknown reference
+  changes nothing and is logged. A failure report without an error code is stored as
+  `PROVIDER_REPORTED_FAILURE`.
+
+When Unitel answers question 1, the Unitel adapter (a callback endpoint or a polling job)
+maps their codes to `settle()` and this section gets the table:
+
+| Unitel delivery status | Avisa status | Error code |
+| ---------------------- | ------------ | ---------- |
+| _pending Unitel_       |              |            |
 
 ## Ambiguous answers: at most one resend
 
@@ -97,7 +133,8 @@ warning.
 
 - **Q1. Undocumented `ResponseCode`s** (invalid number, barred number, insufficient balance,
   sender not allowed, throttling...). Mapped to `failed UNITEL_<code>` so that an unknown
-  refusal is never retried and never sent twice. Some of these may be temporary
+  refusal is never retried and never sent twice. Exception: 70001, seen live, is `sent`
+  (above); Unitel should confirm what it means and whether they report the outcome later. Some of these may be temporary
   (balance, throttling) and should be `retry` once Unitel lists them (review.md, question 4).
 - **Q2. HTTP 404** retries (as proposed in review.md). The endpoint is fixed, so a 404 most
   likely means a wrong `UNITEL_BASE_URL`, which retrying will not fix; it only delays the

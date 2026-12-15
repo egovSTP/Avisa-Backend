@@ -1,0 +1,8 @@
+# Secret scan (CI job "Secret scan"): gitleaks' default rules, plus one exception.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Local development only: the infra/ Keycloak realm's test client secret and users"
+paths = ['''infra/keycloak/realm-gov\.json''']
+regexes = ['''avisa-admin-local-secret''']

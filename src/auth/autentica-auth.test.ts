@@ -1,5 +1,6 @@
 /**
- * autenticaAuth (Avisa-Frontend, direct) and the guards, through the real app.
+ * readUserAccessToken (what the login reads from Autentica's access token) and the
+ * guards, through the real app.
  */
 import request from 'supertest';
 import winston from 'winston';
@@ -17,8 +18,10 @@ import {
 import { createApp, type Feature } from '../app.js';
 import type { Problem } from '../http/problem.js';
 import { createLogger } from '../logging/logger.js';
-import { autenticaAuth } from './autentica-auth.js';
+import { readUserAccessToken } from './autentica-auth.js';
 import { requireAdmin, requireInstitutionManager, requireSystem, requireUser } from './guards.js';
+import type { UserPrincipal } from './principal.js';
+import { TokenRejected } from './verify.js';
 
 const logger = createLogger({
   level: 'error',
@@ -27,13 +30,85 @@ const logger = createLogger({
   transports: [new winston.transports.Console({ silent: true })],
 });
 
+let autentica: TestSigner;
+
+beforeAll(async () => {
+  autentica = await createSigner('autentica-key');
+});
+
+function read(token: string, expectedSubject?: string) {
+  return readUserAccessToken(token, {
+    config: testAutenticaConfig(),
+    keys: keySetOf(autentica),
+    logger,
+    ...(expectedSubject === undefined ? {} : { expectedSubject }),
+  });
+}
+
+function mint(
+  overrides: Parameters<typeof autenticaUserClaims>[0] = {},
+  issuer = TEST_AUTENTICA_ISSUER,
+) {
+  return mintToken(autenticaUserClaims(overrides), { signer: autentica, issuer });
+}
+
+async function expectRejected(token: Promise<string>, expectedSubject?: string): Promise<void> {
+  await expect(read(await token, expectedSubject)).rejects.toBeInstanceOf(TokenRejected);
+}
+
+describe('readUserAccessToken', () => {
+  it('reads subject, roles and institution from a valid access token', async () => {
+    const claims = await read(
+      await mint({ institutionId: 'inst-saude', institutionName: 'Ministério da Saúde' }),
+    );
+    expect(claims).toEqual({
+      userId: '0b7e9f3a-2c4d-4e6f-8a1b-9c0d1e2f3a4b',
+      roles: ['offline_access', TEST_ROLES.admin],
+      institutionId: 'inst-saude',
+      institutionName: 'Ministério da Saúde',
+    });
+  });
+
+  it('refuses a token from another realm', async () => {
+    await expectRejected(mint({}, 'https://autentica.test/realms/other'));
+  });
+
+  it('refuses a token issued to another client', async () => {
+    await expectRejected(mint({ azp: 'gov-pay' }));
+  });
+
+  it('refuses an ID token', async () => {
+    await expectRejected(mint({ typ: 'ID' }));
+  });
+
+  it('refuses a service-account token', async () => {
+    await expectRejected(mint({ preferred_username: `service-account-${TEST_AUTENTICA_CLIENT}` }));
+  });
+
+  it('refuses a token for someone other than the ID token says', async () => {
+    await expectRejected(mint(), 'someone-else');
+  });
+
+  it('refuses an expired token and one signed by another key', async () => {
+    await expectRejected(mintToken(autenticaUserClaims(), { signer: autentica, expiresIn: -300 }));
+    const forger = await createSigner('autentica-key');
+    await expectRejected(mintToken(autenticaUserClaims(), { signer: forger }));
+  });
+
+  it('ignores client roles of other clients', async () => {
+    const claims = await read(
+      await mint({ resource_access: { 'gov-pay': { roles: [TEST_ROLES.admin] } } }),
+    );
+    expect(claims.roles).toEqual(['offline_access']);
+  });
+});
+
+// --- Guards ---------------------------------------------------------------------------
+
 const routes: Feature = {
   basePath: '/t',
   access: 'frontend',
   register(router) {
-    router.get('/whoami', (req, res) => {
-      res.json(req.principal);
-    });
     router.get('/me', requireUser(), (_req, res) => {
       res.json({ ok: true });
     });
@@ -49,34 +124,25 @@ const routes: Feature = {
   },
 };
 
-let autentica: TestSigner;
-
-beforeAll(async () => {
-  autentica = await createSigner('autentica-key');
-});
-
-function app() {
-  const frontend = autenticaAuth({
-    config: testAutenticaConfig(),
-    keys: keySetOf(autentica),
-    logger,
-  });
+function appAs(user: Partial<UserPrincipal>) {
+  const principal: UserPrincipal = {
+    kind: 'user',
+    userId: 'user-1',
+    roles: [],
+    institutionId: undefined,
+    ...user,
+  };
+  const pass: Parameters<typeof createApp>[0]['authenticators']['pdi'] = (req, _res, next) => {
+    req.principal = principal;
+    next();
+  };
   return createApp({
     nodeEnv: 'test',
     logger,
     readiness: [],
-    authenticators: { pdi: frontend, frontend },
+    authenticators: { pdi: pass, frontend: pass },
     features: [routes],
   });
-}
-
-function bearer(
-  overrides: Parameters<typeof autenticaUserClaims>[0] = {},
-  issuer = TEST_AUTENTICA_ISSUER,
-) {
-  return mintToken(autenticaUserClaims(overrides), { signer: autentica, issuer }).then(
-    (token) => `Bearer ${token}`,
-  );
 }
 
 function expectStatus(res: request.Response, status: number): void {
@@ -87,98 +153,29 @@ function expectStatus(res: request.Response, status: number): void {
   }
 }
 
-describe('autenticaAuth', () => {
-  it('builds the user principal from a valid access token', async () => {
-    const res = await request(app())
-      .get('/t/whoami')
-      .set('Authorization', await bearer({ institutionId: 'inst-saude' }));
-
-    expect(res.status).toBe(200);
-    expect(res.body).toEqual({
-      kind: 'user',
-      userId: '0b7e9f3a-2c4d-4e6f-8a1b-9c0d1e2f3a4b',
-      roles: ['offline_access', TEST_ROLES.admin],
-      institutionId: 'inst-saude',
-    });
-  });
-
-  it('refuses a missing or non-Bearer Authorization header: 401', async () => {
-    expectStatus(await request(app()).get('/t/whoami'), 401);
-    expectStatus(await request(app()).get('/t/whoami').set('Authorization', 'Basic abc'), 401);
-  });
-
-  it('refuses a token from another realm: 401', async () => {
-    const auth = await bearer({}, 'https://autentica.test/realms/other');
-    expectStatus(await request(app()).get('/t/whoami').set('Authorization', auth), 401);
-  });
-
-  it('refuses a token issued to another client: 401', async () => {
-    const auth = await bearer({ azp: 'gov-pay' });
-    expectStatus(await request(app()).get('/t/whoami').set('Authorization', auth), 401);
-  });
-
-  it('refuses an ID token: 401', async () => {
-    const auth = await bearer({ typ: 'ID' });
-    expectStatus(await request(app()).get('/t/whoami').set('Authorization', auth), 401);
-  });
-
-  it('refuses a service-account token on the user path: 401', async () => {
-    const auth = await bearer({ preferred_username: `service-account-${TEST_AUTENTICA_CLIENT}` });
-    expectStatus(await request(app()).get('/t/whoami').set('Authorization', auth), 401);
-  });
-
-  it('refuses an expired token and one signed by another key: 401', async () => {
-    const expired = await mintToken(autenticaUserClaims(), {
-      signer: autentica,
-      issuer: TEST_AUTENTICA_ISSUER,
-      expiresIn: -300,
-    });
-    const forged = await mintToken(autenticaUserClaims(), {
-      signer: await createSigner('autentica-key'),
-      issuer: TEST_AUTENTICA_ISSUER,
-    });
-    for (const token of [expired, forged]) {
-      expectStatus(
-        await request(app()).get('/t/whoami').set('Authorization', `Bearer ${token}`),
-        401,
-      );
-    }
-  });
-
-  it('ignores client roles of other clients', async () => {
-    const auth = await bearer({
-      resource_access: { 'gov-pay': { roles: [TEST_ROLES.admin] } },
-    });
-    const res = await request(app()).get('/t/whoami').set('Authorization', auth);
-    expect(res.body).toMatchObject({ roles: ['offline_access'] });
-  });
-});
-
 describe('guards', () => {
   it('requireUser lets a person in; requireSystem keeps them out (403)', async () => {
-    const auth = await bearer();
-    expectStatus(await request(app()).get('/t/me').set('Authorization', auth), 200);
-    expectStatus(await request(app()).get('/t/notifications').set('Authorization', auth), 403);
+    expectStatus(await request(appAs({})).get('/t/me'), 200);
+    expectStatus(await request(appAs({})).get('/t/notifications'), 403);
   });
 
   it('requireAdmin needs the admin role', async () => {
-    const admin = await bearer();
-    const citizen = await bearer({ resource_access: {} });
-    expectStatus(await request(app()).get('/t/admin').set('Authorization', admin), 200);
-    expectStatus(await request(app()).get('/t/admin').set('Authorization', citizen), 403);
+    expectStatus(await request(appAs({ roles: [TEST_ROLES.admin] })).get('/t/admin'), 200);
+    expectStatus(await request(appAs({ roles: [] })).get('/t/admin'), 403);
   });
 
-  it('requireInstitutionManager needs the manager role and the institution claim', async () => {
-    const managerRoles = { [TEST_AUTENTICA_CLIENT]: { roles: [TEST_ROLES.institutionManager] } };
-    const manager = await bearer({ resource_access: managerRoles, institutionId: 'inst-saude' });
-    const noInstitution = await bearer({ resource_access: managerRoles });
-    const adminOnly = await bearer({ institutionId: 'inst-saude' });
-
-    expectStatus(await request(app()).get('/t/institution').set('Authorization', manager), 200);
+  it('requireInstitutionManager needs the manager role and an institution', async () => {
+    const roles = [TEST_ROLES.institutionManager];
     expectStatus(
-      await request(app()).get('/t/institution').set('Authorization', noInstitution),
+      await request(appAs({ roles, institutionId: 'inst-saude' })).get('/t/institution'),
+      200,
+    );
+    expectStatus(await request(appAs({ roles })).get('/t/institution'), 403);
+    expectStatus(
+      await request(appAs({ roles: [TEST_ROLES.admin], institutionId: 'inst-saude' })).get(
+        '/t/institution',
+      ),
       403,
     );
-    expectStatus(await request(app()).get('/t/institution').set('Authorization', adminOnly), 403);
   });
 });

@@ -68,9 +68,14 @@ describe('parseEnv', () => {
       AUTENTICA_JWT_ALGORITHMS: ['RS256'],
       AUTH_CLOCK_TOLERANCE_SECONDS: 30,
       AUTH_SERVICE_ACCOUNT_PREFIX: 'service-account-',
-      AUTH_CLAIM_INSTITUTION_ID: ['institutionId', 'institution_id'],
+      AUTH_CLAIM_INSTITUTION_ID: ['InstitutionId', 'institutionId', 'institution_id'],
+      AUTH_CLAIM_INSTITUTION_NAME: ['institutionName', 'institution_name'],
       AUTH_ROLE_ADMIN: 'avisa-admin',
       AUTH_ROLE_INSTITUTION_MANAGER: 'avisa-institution-manager',
+      AUTENTICA_SCOPES: 'openid profile email',
+      AUTH_POST_LOGOUT_PATH: '/sessao-terminada',
+      SESSION_IDLE_MINUTES: 30,
+      SESSION_ABSOLUTE_MINUTES: 600,
       CONTENT_RETENTION_DAYS: 90,
       SMS_MAX_PARTS: 3,
       DELIVERY_SMS_CONCURRENCY: 5,
@@ -82,6 +87,7 @@ describe('parseEnv', () => {
       DELIVERY_RETRY_DELAY_SECONDS: 30,
       DELIVERY_RETRY_DELAY_MAX_SECONDS: 3600,
       DELIVERY_JOB_EXPIRE_SECONDS: 300,
+      DELIVERY_CONFIRMATION_WINDOW_HOURS: 24,
       WEBHOOK_CONCURRENCY: 5,
       WEBHOOK_MAX_ATTEMPTS: 10,
       WEBHOOK_MAX_AGE_HOURS: 24,
@@ -93,6 +99,15 @@ describe('parseEnv', () => {
       EMAIL_RATE_SAFETY_MARGIN: 0.8,
       EMAIL_RATE_PRIORITY_RESERVE: 0.2,
       EMAIL_RATE_COOLDOWN_MINUTES: 15,
+      INSTITUTION_API_URL: 'https://api-pdi.gov.st/search/1.0.0',
+      INSTITUTION_API_TIMEOUT_SECONDS: 15,
+      INSTITUTION_SYNC_CRON: '0 2 * * *',
+      EMAIL_SENDER_ALLOWED_DOMAINS: ['avisa.gov.st'],
+      ADMIN_TEST_SEND_DAILY_LIMIT: 10,
+      LIMIT_REQUESTS_PER_MINUTE: 600,
+      LIMIT_SMS_PARTS_PER_DAY: 2000,
+      LIMIT_EMAILS_PER_DAY: 5000,
+      LIMIT_MESSAGES_PER_RECIPIENT_PER_HOUR: 10,
     });
   });
 
@@ -221,5 +236,44 @@ describe('parseEnv', () => {
 
     expect(error.problems).toHaveLength(1);
     expect(error.problems[0]).toMatch(/^EMAIL_RATE_LIMIT_PER_HOUR: /);
+  });
+
+  describe('Avisa-Frontend login (ADR 0006)', () => {
+    const login = {
+      FRONTEND_URL: 'https://avisa.gov.st',
+      AUTENTICA_CLIENT_SECRET: 'client-secret',
+      SESSION_SECRET: 's'.repeat(32),
+    };
+
+    it('is optional, and has defaults when set', () => {
+      expect(parseEnv(valid).FRONTEND_URL).toBeUndefined();
+      const env = parseEnv({ ...valid, ...login });
+      expect(env.SESSION_IDLE_MINUTES).toBe(30);
+      expect(env.SESSION_ABSOLUTE_MINUTES).toBe(600);
+      expect(env.AUTH_POST_LOGOUT_PATH).toBe('/sessao-terminada');
+    });
+
+    it('needs FRONTEND_URL, AUTENTICA_CLIENT_SECRET and SESSION_SECRET together', () => {
+      const error = validationError({ ...valid, FRONTEND_URL: login.FRONTEND_URL });
+      expect(error.problems).toEqual([
+        'AUTENTICA_CLIENT_SECRET: is required with FRONTEND_URL (the Avisa-Frontend login)',
+        'SESSION_SECRET: is required with FRONTEND_URL (the Avisa-Frontend login)',
+      ]);
+    });
+
+    it('refuses a short session secret without echoing it', () => {
+      const error = validationError({ ...valid, ...login, SESSION_SECRET: 'short-secret' });
+      expect(error.message).not.toContain('short-secret');
+    });
+
+    it('requires https in production, except on loopback', () => {
+      const production = { ...valid, ...login, NODE_ENV: 'production' };
+      expect(
+        validationError({ ...production, FRONTEND_URL: 'http://avisa.gov.st' }).problems,
+      ).toEqual(['FRONTEND_URL: must be https in production']);
+      expect(parseEnv({ ...production, FRONTEND_URL: 'http://localhost:3000' }).FRONTEND_URL).toBe(
+        'http://localhost:3000',
+      );
+    });
   });
 });

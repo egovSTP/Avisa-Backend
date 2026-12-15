@@ -13,14 +13,18 @@ import {
 import { PRISMA_TIMEOUT_MS, runPrisma, type PrismaRun } from './support/prisma.js';
 
 const TABLES = [
+  'admin_audit_log',
   'deliveries',
   'delivery_events',
+  'email_bounces',
   'email_rate_buckets',
   'email_send_slots',
   'email_senders',
+  'email_suppressions',
   'institutions',
   'notification_contents',
   'notifications',
+  'seen_logout_tokens',
   'settings',
   'sms_senders',
   'sms_usage_daily',
@@ -31,6 +35,8 @@ const TABLES = [
   'template_versions',
   'templates',
   'usage_daily',
+  'usage_pending',
+  'user_sessions',
   'webhook_attempts',
   'webhook_dispatches',
 ] as const;
@@ -41,6 +47,7 @@ const PRIVILEGES: readonly Privilege[] = ['SELECT', 'INSERT', 'UPDATE', 'DELETE'
 /** What avisa_app may do on each table. Keep in step with the migrations and docs/data-model.md. */
 const APP_PRIVILEGES: Record<(typeof TABLES)[number] | '_prisma_migrations', Privilege[]> = {
   _prisma_migrations: [],
+  admin_audit_log: ['SELECT', 'INSERT'],
   institutions: ['SELECT', 'INSERT', 'UPDATE'],
   systems: ['SELECT', 'INSERT', 'UPDATE'],
   system_api_keys: ['SELECT', 'INSERT', 'UPDATE'],
@@ -48,6 +55,8 @@ const APP_PRIVILEGES: Record<(typeof TABLES)[number] | '_prisma_migrations', Pri
   sms_usage_daily: ['SELECT', 'INSERT', 'UPDATE'],
   system_sms_senders: ['SELECT', 'INSERT', 'DELETE'],
   email_senders: ['SELECT', 'INSERT', 'UPDATE'],
+  email_bounces: ['SELECT', 'INSERT'],
+  email_suppressions: ['SELECT', 'INSERT', 'UPDATE'],
   templates: ['SELECT', 'INSERT', 'UPDATE'],
   template_versions: ['SELECT', 'INSERT'],
   notifications: ['SELECT', 'INSERT'],
@@ -61,6 +70,10 @@ const APP_PRIVILEGES: Record<(typeof TABLES)[number] | '_prisma_migrations', Pri
   system_webhook_secrets: ['SELECT', 'INSERT', 'UPDATE'],
   settings: ['SELECT', 'UPDATE'],
   usage_daily: ['SELECT', 'INSERT', 'UPDATE'],
+  // Written only by the usage_pending_track trigger (SECURITY DEFINER).
+  usage_pending: ['SELECT'],
+  user_sessions: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+  seen_logout_tokens: ['SELECT', 'INSERT', 'DELETE'],
 };
 
 /** Any well-formed request hash (notifications_request_hash_format). */
@@ -298,7 +311,7 @@ describe('pg-boss schema', () => {
     expect(rows.map((row) => Number(row.version))).toEqual([needed]);
   });
 
-  it('has one delivery queue per channel, the webhook queue, and their dead letter queues', async () => {
+  it('has one delivery queue per channel, the webhook queue, their dead letter queues and the institutions sync', async () => {
     const { rows } = await app.query<{ name: string }>(
       'SELECT name FROM pgboss.queue ORDER BY name',
     );
@@ -308,6 +321,7 @@ describe('pg-boss schema', () => {
       'deliver-email',
       'deliver-inapp',
       'deliver-sms',
+      'institutions-sync',
       'webhook',
       'webhook-dead',
     ]);

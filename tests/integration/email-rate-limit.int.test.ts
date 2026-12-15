@@ -39,6 +39,7 @@ import { workerHealthServer } from '../../src/modules/health/worker-server.js';
 import { pgNotificationRepository } from '../../src/modules/notifications/repository.js';
 import { notificationService } from '../../src/modules/notifications/service.js';
 import { pgSenderLookup } from '../../src/modules/senders/repository.js';
+import { pgSuppressionLookup } from '../../src/modules/suppressions/repository.js';
 import { pgTemplateLookup } from '../../src/modules/templates/repository.js';
 import { templateService } from '../../src/modules/templates/service.js';
 import { createQueueRuntime, type QueueRuntime } from '../../src/queue/boss.js';
@@ -300,6 +301,13 @@ beforeAll(async () => {
     templates: pgTemplateLookup(pool),
     templateService: templateService(),
     queue: pgBossDeliveryQueue(apiQueue),
+    suppressions: pgSuppressionLookup(pool),
+    stateMachine: deliveryStateMachine({
+      pool,
+      events: deliveryEventBus(logger),
+      metrics: deliveryMetrics(),
+      logger,
+    }),
     logger,
     contentRetentionDays: 90,
   });

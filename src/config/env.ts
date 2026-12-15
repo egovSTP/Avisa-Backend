@@ -45,10 +45,11 @@ const headerName = z
   .transform((name) => name.toLowerCase());
 
 /**
- * Authentication (ADR 0004). Two ways in:
+ * Authentication (ADR 0004, ADR 0006). Two ways in:
  * - API_KEY_HEADER, PDI_*: State systems on the exposed API, through the PDI, with the
  *   API key Avisa issued them; optional checks that the call came from the PDI.
- * - AUTENTICA_*: the user's own Autentica (Keycloak) access token, sent by Avisa-Frontend.
+ * - AUTENTICA_*, FRONTEND_URL, SESSION_*: people using Avisa-Frontend. Avisa is the
+ *   confidential OIDC client of Autentica and keeps their session (ADR 0006).
  */
 const authSchema = {
   API_KEY_HEADER: z
@@ -74,10 +75,47 @@ const authSchema = {
 
   AUTH_CLOCK_TOLERANCE_SECONDS: seconds(300).default(30),
   AUTH_SERVICE_ACCOUNT_PREFIX: z.string().default('service-account-'),
-  AUTH_CLAIM_INSTITUTION_ID: csv().default(['institutionId', 'institution_id']),
+  AUTH_CLAIM_INSTITUTION_ID: csv().default(['InstitutionId', 'institutionId', 'institution_id']),
+  AUTH_CLAIM_INSTITUTION_NAME: csv().default(['institutionName', 'institution_name']),
   AUTH_ROLE_ADMIN: z.string().default('avisa-admin'),
   AUTH_ROLE_INSTITUTION_MANAGER: z.string().default('avisa-institution-manager'),
+
+  // Login of Avisa-Frontend (ADR 0006). FRONTEND_URL, AUTENTICA_CLIENT_SECRET and
+  // SESSION_SECRET go together: without them /auth answers 503 and no person can sign in
+  // (the worker and the exposed API do not need them).
+  FRONTEND_URL: httpUrl().optional(),
+  AUTENTICA_CLIENT_SECRET: z.string().min(1, 'is required').optional(),
+  AUTENTICA_REDIRECT_URI: httpUrl().optional(),
+  AUTENTICA_SCOPES: z.string().default('openid profile email'),
+  SESSION_SECRET: z
+    .string()
+    .min(32, 'must be at least 32 characters (e.g. openssl rand -base64 32)')
+    .optional(),
+  SESSION_IDLE_MINUTES: z.coerce
+    .number({ error: 'must be a whole number of minutes between 1 and 1440' })
+    .int('must be a whole number of minutes between 1 and 1440')
+    .min(1, 'must be a whole number of minutes between 1 and 1440')
+    .max(1440, 'must be a whole number of minutes between 1 and 1440')
+    .default(30),
+  SESSION_ABSOLUTE_MINUTES: z.coerce
+    .number({ error: 'must be a whole number of minutes between 5 and 10080' })
+    .int('must be a whole number of minutes between 5 and 10080')
+    .min(5, 'must be a whole number of minutes between 5 and 10080')
+    .max(10_080, 'must be a whole number of minutes between 5 and 10080')
+    .default(600),
+  AUTH_POST_LOGOUT_PATH: z
+    .string()
+    .regex(/^\/[A-Za-z0-9/_-]*$/, 'must be a path on FRONTEND_URL, starting with /')
+    .default('/sessao-terminada'),
 };
+
+const LOGIN_GROUP = ['FRONTEND_URL', 'AUTENTICA_CLIENT_SECRET', 'SESSION_SECRET'] as const;
+
+/** A host the browser treats as a secure context over plain http. */
+export function isLoopback(url: string): boolean {
+  const host = new URL(url).hostname;
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+}
 
 const wholeNumber = (min: number, max: number) => {
   const message = `must be a whole number between ${String(min)} and ${String(max)}`;
@@ -99,6 +137,9 @@ const deliverySchema = {
   DELIVERY_RETRY_DELAY_SECONDS: wholeNumber(1, 3600).default(30),
   DELIVERY_RETRY_DELAY_MAX_SECONDS: wholeNumber(1, 86_400).default(3600),
   DELIVERY_JOB_EXPIRE_SECONDS: wholeNumber(10, 3600).default(300),
+  // How long an SMS Unitel accepted waits for proof of delivery or failure (T2.3). After
+  // it, an unconfirmed event is recorded and the status stays sent.
+  DELIVERY_CONFIRMATION_WINDOW_HOURS: wholeNumber(1, 720).default(24),
   // The worker's own /health/live and /health/ready (database, queue, SMTP login), for
   // the platform's probes. Not the API's PORT.
   WORKER_HEALTH_PORT: wholeNumber(1, 65_535).default(4001),
@@ -167,12 +208,68 @@ const emailRateSchema = {
   EMAIL_RATE_COOLDOWN_MINUTES: wholeNumber(1, 1440).default(15),
 };
 
+/** Five cron fields (minute hour day month weekday), as pg-boss schedule() takes them. */
+const cronExpression = z
+  .string()
+  .trim()
+  .regex(/^\S+( \S+){4}$/, 'must be a cron expression with five fields, e.g. 0 2 * * *');
+
+/**
+ * The admin API (T4.1) and the Institutions API it caches. The PDI application's
+ * consumer key and secret get a token from Autentica (client credentials); the partner
+ * API key goes in x-api-key. The three go together: without them the institutions cache
+ * is not refreshed (the admin API still works on what it holds).
+ */
+const adminSchema = {
+  INSTITUTION_API_URL: httpUrl().default('https://api-pdi.gov.st/search/1.0.0'),
+  // Default: <AUTENTICA_ISSUER>/protocol/openid-connect/token
+  INSTITUTION_API_TOKEN_URL: httpUrl().optional(),
+  INSTITUTION_API_KEY: z.string().min(1, 'is required').optional(),
+  PDI_CONSUMER_KEY: z.string().min(1, 'is required').optional(),
+  PDI_CONSUMER_SECRET: z.string().min(1, 'is required').optional(),
+  INSTITUTION_API_TIMEOUT_SECONDS: wholeNumber(1, 120).default(15),
+  // UTC. Daily at 02:00 by default.
+  INSTITUTION_SYNC_CRON: cronExpression.default('0 2 * * *'),
+  // Domains an e-mail sender may be on.
+  EMAIL_SENDER_ALLOWED_DOMAINS: csv()
+    .refine((domains) => domains.length > 0 && domains.every((d) => /^[a-z0-9.-]+$/i.test(d)), {
+      error: 'must be a comma-separated list of domain names',
+    })
+    .transform((domains) => domains.map((domain) => domain.toLowerCase()))
+    .default(['avisa.gov.st']),
+  // Test sends from the admin panel per person per day (UTC).
+  ADMIN_TEST_SEND_DAILY_LIMIT: wholeNumber(0, 1000).default(10),
+};
+
+/**
+ * Default limits per system (T4.2), for every system whose own limit (set through the
+ * admin API) is null. Checked when a notification is requested; over a limit, 429.
+ */
+const limitsSchema = {
+  // Notifications accepted per minute (sliding window).
+  LIMIT_REQUESTS_PER_MINUTE: wholeNumber(1, 1_000_000).default(600),
+  // SMS parts per day (UTC): sent (sms_usage_daily, every sender) plus still queued.
+  LIMIT_SMS_PARTS_PER_DAY: wholeNumber(1, 10_000_000).default(2000),
+  // E-mails per day (UTC): sent (usage_daily) plus still queued.
+  LIMIT_EMAILS_PER_DAY: wholeNumber(1, 10_000_000).default(5000),
+  // Notifications from one system to one recipient per hour (sliding window).
+  LIMIT_MESSAGES_PER_RECIPIENT_PER_HOUR: wholeNumber(1, 100_000).default(10),
+};
+
+const INSTITUTION_API_GROUP = [
+  'INSTITUTION_API_KEY',
+  'PDI_CONSUMER_KEY',
+  'PDI_CONSUMER_SECRET',
+] as const;
+
 const envSchema = z
   .object({
     ...authSchema,
     ...deliverySchema,
     ...webhookSchema,
     ...emailRateSchema,
+    ...adminSchema,
+    ...limitsSchema,
     NODE_ENV: z
       .enum(['development', 'test', 'production'], {
         error: 'must be one of: development, test, production',
@@ -211,7 +308,27 @@ const envSchema = z
       .transform((value) => value === 'true')
       .optional(),
   })
-  .superRefine((env, context) => {
+  .superRefine((env, ctx) => {
+    const set = LOGIN_GROUP.filter((name) => env[name] !== undefined);
+    if (set.length > 0 && set.length < LOGIN_GROUP.length) {
+      for (const name of LOGIN_GROUP.filter((n) => env[n] === undefined)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [name],
+          message: `is required with ${set.join(', ')} (the Avisa-Frontend login)`,
+        });
+      }
+    }
+    const institutionApi = INSTITUTION_API_GROUP.filter((name) => env[name] !== undefined);
+    if (institutionApi.length > 0 && institutionApi.length < INSTITUTION_API_GROUP.length) {
+      for (const name of INSTITUTION_API_GROUP.filter((n) => env[n] === undefined)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [name],
+          message: `is required with ${institutionApi.join(', ')} (the Institutions API)`,
+        });
+      }
+    }
     try {
       emailRateBudget({
         limitPerHour: env.EMAIL_RATE_LIMIT_PER_HOUR,
@@ -220,11 +337,26 @@ const envSchema = z
       });
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
-      context.addIssue({
+      ctx.addIssue({
         code: 'custom',
         path: ['EMAIL_RATE_LIMIT_PER_HOUR'],
         message: error.message,
       });
+    }
+    if (env.NODE_ENV !== 'production') return;
+    // The session cookie is Secure, and the OIDC exchange carries the client secret; the
+    // Institutions API calls carry the PDI credentials.
+    for (const name of [
+      'FRONTEND_URL',
+      'AUTENTICA_REDIRECT_URI',
+      'AUTENTICA_ISSUER',
+      'INSTITUTION_API_URL',
+      'INSTITUTION_API_TOKEN_URL',
+    ] as const) {
+      const value = env[name];
+      if (value !== undefined && !value.startsWith('https://') && !isLoopback(value)) {
+        ctx.addIssue({ code: 'custom', path: [name], message: 'must be https in production' });
+      }
     }
   });
 
@@ -270,7 +402,9 @@ export function parseEnv(raw: RawEnv): Env {
 
   const problems = result.error.issues.map((issue) => {
     const name = issue.path.map(String).join('.') || '(root)';
-    return name in input ? `${name}: ${issue.message}` : `${name}: is required but missing`;
+    return name in input || issue.code === 'custom'
+      ? `${name}: ${issue.message}`
+      : `${name}: is required but missing`;
   });
   throw new EnvValidationError(problems);
 }

@@ -33,6 +33,7 @@ interface LockedRow {
   system_id: string;
   system_display_name: string;
   system_email_reply_to: string | null;
+  system_email_logo_url: string | null;
   recipient_phone: string | null;
   recipient_email: string | null;
   recipient_user_id: string | null;
@@ -62,6 +63,11 @@ export interface DeliveryRepository {
       countAttempt: boolean;
       /** The provider may have taken this attempt: counted in ambiguous_attempts. */
       ambiguous?: boolean;
+      /**
+       * Left waiting for a delivery report: the end of its confirmation window (T2.3).
+       * Set once; a later run does not move it.
+       */
+      confirmBy?: Date | null;
     },
   ): Promise<void>;
 }
@@ -75,7 +81,7 @@ export function pgDeliveryRepository(): DeliveryRepository {
                 d.sms_sender_id, s.name AS sms_sender_name, d.email_sender_id,
                 e.address AS email_sender_address, e.credential_ref AS email_sender_credential_ref,
                 n.system_id, y.display_name AS system_display_name,
-                y.email_reply_to AS system_email_reply_to,
+                y.email_reply_to AS system_email_reply_to, y.email_logo_url AS system_email_logo_url,
                 n.recipient_phone, n.recipient_email, n.recipient_user_id,
                 c.notification_id IS NOT NULL AS has_content,
                 c.sms_text, c.email_subject, c.email_text, c.email_html, c.inapp_title, c.inapp_body,
@@ -103,6 +109,7 @@ export function pgDeliveryRepository(): DeliveryRepository {
         systemId: row.system_id,
         systemDisplayName: row.system_display_name,
         systemEmailReplyTo: row.system_email_reply_to,
+        systemEmailLogoUrl: row.system_email_logo_url,
         attempts: row.attempts,
         providerReference: row.provider_reference,
         providerSerial: row.provider_serial,
@@ -140,7 +147,9 @@ export function pgDeliveryRepository(): DeliveryRepository {
         `UPDATE deliveries
             SET attempts = attempts + $2, last_error = $3,
                 provider_reference = COALESCE($4, provider_reference),
-                ambiguous_attempts = ambiguous_attempts + $5, updated_at = now()
+                ambiguous_attempts = ambiguous_attempts + $5,
+                next_attempt_at = COALESCE(next_attempt_at, $6::timestamptz),
+                updated_at = now()
           WHERE id = $1 AND status = 'queued'`,
         [
           deliveryId,
@@ -148,6 +157,7 @@ export function pgDeliveryRepository(): DeliveryRepository {
           retry.errorCode,
           retry.providerRef,
           retry.ambiguous === true ? 1 : 0,
+          retry.confirmBy ?? null,
         ],
       );
     },

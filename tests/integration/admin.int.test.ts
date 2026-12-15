@@ -1,0 +1,756 @@
+/**
+ * The admin API (T4.1) end to end, against a real PostgreSQL set up like production
+ * (migrations as avisa_migrator, the API and pg-boss as avisa_app). People come in with a
+ * session cookie (ADR 0006); the sessions themselves are in memory (their SQL repository
+ * has its own tests). The Institutions API is a fake source: nothing talks to the PDI.
+ */
+import { randomBytes, randomUUID } from 'node:crypto';
+import type { Express } from 'express';
+import pg from 'pg';
+import request from 'supertest';
+import { createApp } from '../../src/app.js';
+import { createAuthenticators } from '../../src/auth/authenticators.js';
+import { CSRF_HEADER } from '../../src/auth/csrf.js';
+import { newSessionId, SESSION_COOKIE, sessionKey } from '../../src/auth/session-cookies.js';
+import { createPool } from '../../src/db/pool.js';
+import { createFeatures } from '../../src/features.js';
+import { pgApiKeyRepository } from '../../src/modules/api-keys/repository.js';
+import type { NewSession } from '../../src/modules/auth/repository.js';
+import { deliveryEventBus } from '../../src/modules/deliveries/events.js';
+import { deliveryMetrics } from '../../src/modules/deliveries/metrics.js';
+import { deliveryStateMachine } from '../../src/modules/deliveries/state-machine.js';
+import type { SourceInstitution } from '../../src/modules/institutions/client.js';
+import { institutionSync } from '../../src/modules/institutions/sync.js';
+import { pgNotificationRepository } from '../../src/modules/notifications/repository.js';
+import { notificationService } from '../../src/modules/notifications/service.js';
+import { senderAdminService } from '../../src/modules/senders/admin.js';
+import { pgSenderLookup } from '../../src/modules/senders/repository.js';
+import { pgSuppressionLookup } from '../../src/modules/suppressions/repository.js';
+import { systemService } from '../../src/modules/systems/service.js';
+import { templateAdminService } from '../../src/modules/templates/admin.js';
+import { pgTemplateLookup } from '../../src/modules/templates/repository.js';
+import { templateService } from '../../src/modules/templates/service.js';
+import { pgWebhookRepository } from '../../src/modules/webhooks/repository.js';
+import { webhookSecretService } from '../../src/modules/webhooks/secret-service.js';
+import { parseMasterKey } from '../../src/modules/webhooks/secrets.js';
+import { createQueueRuntime, type QueueRuntime } from '../../src/queue/boss.js';
+import { pgBossDeliveryQueue } from '../../src/queue/delivery-queue.js';
+import { testApiKeyConfig, testAutenticaConfig, TEST_ROLES } from '../support/auth.js';
+import {
+  memorySessionRepository,
+  testLoginConfig,
+  TEST_FRONTEND_ORIGIN,
+  type MemorySessions,
+} from '../support/sessions.js';
+import {
+  DATABASE_SETUP_TIMEOUT_MS,
+  startTestDatabase,
+  type TestDatabase,
+} from './support/database.js';
+import { captureLogs, type CapturedLogs } from './support/logs.js';
+import { PRISMA_TIMEOUT_MS, runPrisma } from './support/prisma.js';
+
+const FIN = 'inst-financas';
+const SAU = 'inst-saude';
+const EDU = 'inst-educacao';
+const TEST_SEND_LIMIT = 2;
+
+let database: TestDatabase;
+let superuser: pg.Client;
+let pool: pg.Pool;
+let queue: QueueRuntime;
+let logs: CapturedLogs;
+let sessions: MemorySessions;
+let app: Express;
+
+/** What the fake Institutions API lists; tests change it before a sync. */
+let listed: SourceInstitution[] = [];
+
+function institution(id: string, name: string, extra: Partial<SourceInstitution> = {}) {
+  return { id, name, status: 'active', codeUg: null, ministryName: null, ...extra };
+}
+
+/** Session cookies, by person. */
+const cookies = { admin: '', finManager: '', sauManager: '', nobody: '' };
+
+async function signIn(overrides: Partial<NewSession>): Promise<string> {
+  const cookie = newSessionId();
+  const id = sessionKey(cookie);
+  if (id === undefined) throw new Error('bad session id');
+  await sessions.insert({
+    id,
+    sub: `user-${randomBytes(4).toString('hex')}`,
+    name: 'Pessoa de Teste',
+    email: null,
+    roles: [],
+    institutionId: null,
+    institutionName: null,
+    sid: `sid-${randomBytes(4).toString('hex')}`,
+    idToken: 'id-token',
+    ...overrides,
+  });
+  return `${SESSION_COOKIE}=${cookie}`;
+}
+
+type Method = 'get' | 'post' | 'put' | 'patch' | 'delete';
+
+/** A request from a signed-in person (with the frontend's Origin, as the browser sends). */
+function as(cookie: string, method: Method, path: string, body?: object) {
+  const req = request(app)
+    [method](path)
+    .set('Cookie', cookie)
+    .set('Origin', TEST_FRONTEND_ORIGIN)
+    .set(CSRF_HEADER.name, CSRF_HEADER.value);
+  return body === undefined ? req : req.send(body);
+}
+
+async function one<T extends pg.QueryResultRow>(sql: string, values: unknown[] = []): Promise<T> {
+  const row = (await pool.query<T>(sql, values)).rows[0];
+  if (row === undefined) throw new Error(`no row from: ${sql}`);
+  return row;
+}
+
+interface AuditRow {
+  action: string;
+  actor_sub: string;
+  actor_profile: string;
+  target_type: string;
+  target_id: string | null;
+  institution_id: string | null;
+  diff: Record<string, unknown>;
+}
+
+async function auditCount(): Promise<number> {
+  return (await one<{ n: number }>('SELECT count(*)::int AS n FROM admin_audit_log')).n;
+}
+
+/** Audit rows written since `since` rows existed, oldest first. */
+async function auditSince(since: number): Promise<AuditRow[]> {
+  const { rows } = await pool.query<AuditRow>(
+    'SELECT * FROM admin_audit_log ORDER BY id OFFSET $1',
+    [since],
+  );
+  return rows;
+}
+
+/** Ids filled in by the tests, in order. */
+const ids = { govpay: '', sihs: '', avisaMail: '' };
+let govpayKey = '';
+let sihsKey = '';
+
+beforeAll(async () => {
+  database = await startTestDatabase({ avisaRoles: true });
+  if (database.roles === undefined) throw new Error('startTestDatabase did not set up the roles');
+  const deploy = await runPrisma(['migrate', 'deploy'], database.roles.migratorUrl);
+  if (deploy.exitCode !== 0) throw new Error(`migrate deploy failed:\n${deploy.output}`);
+  superuser = new pg.Client({ connectionString: database.url });
+  await superuser.connect();
+
+  logs = captureLogs();
+  const appUrl = database.roles.appUrl;
+  pool = createPool({ databaseUrl: appUrl, applicationName: 'avisa-test', logger: logs.logger });
+  queue = createQueueRuntime({
+    databaseUrl: appUrl,
+    applicationName: 'avisa-test-queue',
+    logger: logs.logger,
+  });
+  queue.start();
+  await queue.started();
+
+  const metrics = deliveryMetrics();
+  const notifications = notificationService({
+    pool,
+    notifications: pgNotificationRepository(pool),
+    senders: pgSenderLookup(pool),
+    templates: pgTemplateLookup(pool),
+    templateService: templateService(),
+    queue: pgBossDeliveryQueue(queue),
+    suppressions: pgSuppressionLookup(pool),
+    stateMachine: deliveryStateMachine({
+      pool,
+      events: deliveryEventBus(logs.logger),
+      metrics,
+      logger: logs.logger,
+    }),
+    logger: logs.logger,
+    contentRetentionDays: 90,
+  });
+  sessions = memorySessionRepository();
+  app = createApp({
+    nodeEnv: 'test',
+    logger: logs.logger,
+    readiness: [],
+    authenticators: createAuthenticators({
+      config: {
+        apiKey: testApiKeyConfig(),
+        autentica: testAutenticaConfig(),
+        autenticaJwksUrl: new URL('http://127.0.0.1:9/never-used'),
+        roles: TEST_ROLES,
+        login: testLoginConfig(),
+      },
+      apiKeys: pgApiKeyRepository(pool),
+      sessions,
+      logger: logs.logger,
+    }),
+    features: createFeatures({
+      notifications,
+      admin: {
+        pool,
+        roles: TEST_ROLES,
+        institutions: institutionSync({
+          pool,
+          source: { listAll: () => Promise.resolve(listed.map((i) => ({ ...i }))) },
+          logger: logs.logger,
+        }),
+        systems: systemService({
+          pool,
+          webhookSecrets: webhookSecretService(
+            pool,
+            parseMasterKey(randomBytes(32).toString('base64')),
+          ),
+        }),
+        senders: senderAdminService({ pool, allowedDomains: ['avisa.gov.st'] }),
+        templates: templateAdminService({
+          pool,
+          notifications,
+          testSendDailyLimit: TEST_SEND_LIMIT,
+        }),
+        testSendDailyLimit: TEST_SEND_LIMIT,
+      },
+    }),
+  });
+
+  cookies.admin = await signIn({ sub: 'admin-1', roles: [TEST_ROLES.admin] });
+  cookies.finManager = await signIn({
+    sub: 'gestor-fin',
+    roles: [TEST_ROLES.institutionManager],
+    institutionId: FIN,
+    email: 'gestora@financas.gov.st',
+  });
+  cookies.sauManager = await signIn({
+    sub: 'gestor-sau',
+    roles: [TEST_ROLES.institutionManager],
+    institutionId: SAU,
+  });
+  cookies.nobody = await signIn({ sub: 'sem-perfil', roles: ['outro-papel'], institutionId: FIN });
+
+  ids.avisaMail = (
+    await one<{ id: string }>(`SELECT id FROM email_senders WHERE address = 'noreply@avisa.gov.st'`)
+  ).id;
+}, DATABASE_SETUP_TIMEOUT_MS + PRISMA_TIMEOUT_MS);
+
+afterAll(async () => {
+  await queue.stop().catch(() => undefined);
+  await pool.end().catch(() => undefined);
+  await superuser.end().catch(() => undefined);
+  await database.stop();
+}, DATABASE_SETUP_TIMEOUT_MS);
+
+// The tests build on one another, in order: institutions, then systems, then the rest.
+
+describe('access', () => {
+  it('needs a session, and one of the two profiles', async () => {
+    expect((await request(app).get('/admin/me')).status).toBe(401);
+    expect((await as(cookies.nobody, 'get', '/admin/me')).status).toBe(403);
+    const me = await as(cookies.admin, 'get', '/admin/me');
+    expect(me.status).toBe(200);
+    expect(me.body).toMatchObject({ profile: 'admin', institution: null });
+  });
+
+  it('refuses a write without the frontend Origin (CSRF)', async () => {
+    const res = await request(app)
+      .post('/admin/sms-senders')
+      .set('Cookie', cookies.admin)
+      .send({ name: 'CSRF' });
+    expect(res.status).toBe(403);
+  });
+});
+
+describe('institutions sync', () => {
+  it('inserts, updates and deactivates, and audits who asked', async () => {
+    listed = [
+      institution(FIN, 'Ministério das Finanças', { codeUg: '101' }),
+      institution(SAU, 'Ministério da Saúde'),
+      institution(EDU, 'Ministério da Educação'),
+    ];
+    const before = await auditCount();
+    const first = await as(cookies.admin, 'post', '/admin/institutions/sync');
+    expect(first.status).toBe(200);
+    expect(first.body).toMatchObject({ listed: 3, inserted: 3, updated: 0, deactivated: 0 });
+
+    listed = [
+      institution(FIN, 'Ministério do Plano e Finanças', { codeUg: '101' }),
+      institution(SAU, 'Ministério da Saúde'),
+    ];
+    const second = await as(cookies.admin, 'post', '/admin/institutions/sync');
+    expect(second.body).toMatchObject({
+      listed: 2,
+      inserted: 0,
+      updated: 1,
+      deactivated: 1,
+      unchanged: 1,
+    });
+    const { rows } = await pool.query<{ id: string; name: string; status: string }>(
+      'SELECT id, name, status FROM institutions ORDER BY id',
+    );
+    expect(rows).toEqual([
+      { id: EDU, name: 'Ministério da Educação', status: 'inactive' },
+      { id: FIN, name: 'Ministério do Plano e Finanças', status: 'active' },
+      { id: SAU, name: 'Ministério da Saúde', status: 'active' },
+    ]);
+
+    const audit = await auditSince(before);
+    expect(audit.map((a) => a.action)).toEqual(['institution.sync', 'institution.sync']);
+    expect(audit[1]).toMatchObject({ actor_sub: 'admin-1', actor_profile: 'admin' });
+  });
+
+  it('refuses an empty list while institutions are active (503), changing nothing', async () => {
+    listed = [];
+    const res = await as(cookies.admin, 'post', '/admin/institutions/sync');
+    expect(res.status).toBe(503);
+    const active = await one<{ n: number }>(
+      `SELECT count(*)::int AS n FROM institutions WHERE status = 'active'`,
+    );
+    expect(active.n).toBe(2);
+    listed = [institution(FIN, 'Ministério do Plano e Finanças', { codeUg: '101' })];
+  });
+
+  it('is for admins only; a manager sees only their own institution', async () => {
+    expect((await as(cookies.finManager, 'post', '/admin/institutions/sync')).status).toBe(403);
+    const list = await as(cookies.finManager, 'get', '/admin/institutions');
+    expect(list.status).toBe(200);
+    expect((list.body as { id: string }[]).map((i) => i.id)).toEqual([FIN]);
+    expect((await as(cookies.finManager, 'get', `/admin/institutions/${SAU}`)).status).toBe(404);
+    const me = await as(cookies.finManager, 'get', '/admin/me');
+    expect(me.body).toMatchObject({
+      profile: 'institution-manager',
+      institution: { id: FIN, known: true },
+      testSends: { email: true, sms: false, dailyLimit: TEST_SEND_LIMIT },
+    });
+  });
+});
+
+describe('systems', () => {
+  it('an admin creates systems, audited with their institution', async () => {
+    const before = await auditCount();
+    const govpay = await as(cookies.admin, 'post', '/admin/systems', {
+      name: 'govpay',
+      displayName: 'GovPay',
+      institutionId: FIN,
+      webhookUrl: 'https://govpay.gov.st/avisa',
+    });
+    expect(govpay.status).toBe(201);
+    ids.govpay = (govpay.body as { id: string }).id;
+    const sihs = await as(cookies.admin, 'post', '/admin/systems', {
+      name: 'sihs',
+      displayName: 'SIHS',
+      institutionId: SAU,
+    });
+    expect(sihs.status).toBe(201);
+    ids.sihs = (sihs.body as { id: string }).id;
+
+    const audit = await auditSince(before);
+    expect(audit.map((a) => [a.action, a.target_id, a.institution_id])).toEqual([
+      ['system.create', ids.govpay, FIN],
+      ['system.create', ids.sihs, SAU],
+    ]);
+  });
+
+  it('refuses a system in an inactive institution', async () => {
+    const res = await as(cookies.admin, 'post', '/admin/systems', {
+      name: 'escola',
+      displayName: 'Escola',
+      institutionId: EDU,
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it("a manager cannot read another institution's systems (404)", async () => {
+    const list = await as(cookies.finManager, 'get', '/admin/systems');
+    expect((list.body as { id: string }[]).map((s) => s.id)).toEqual([ids.govpay]);
+    // Even asking for the other institution by filter.
+    const filtered = await as(cookies.finManager, 'get', `/admin/systems?institutionId=${SAU}`);
+    expect(filtered.body).toEqual([]);
+    expect((await as(cookies.finManager, 'get', `/admin/systems/${ids.sihs}`)).status).toBe(404);
+    expect((await as(cookies.finManager, 'get', `/admin/systems/${ids.govpay}`)).status).toBe(200);
+    for (const path of [
+      `/admin/systems/${ids.sihs}/api-keys`,
+      `/admin/systems/${ids.sihs}/webhook-secrets`,
+    ]) {
+      expect((await as(cookies.finManager, 'get', path)).status).toBe(404);
+    }
+  });
+
+  it('a manager cannot change senders or limits (403), even of their own system', async () => {
+    const before = await auditCount();
+    const sender = await as(cookies.admin, 'post', '/admin/sms-senders', { name: 'GOVPAY' });
+    expect(sender.status).toBe(201);
+    const senderId = (sender.body as { id: string }).id;
+
+    const refused = [
+      as(cookies.finManager, 'patch', `/admin/systems/${ids.govpay}`, { smsDailyLimit: 10 }),
+      as(cookies.finManager, 'patch', `/admin/systems/${ids.govpay}`, {
+        emailSenderOverrideId: ids.avisaMail,
+      }),
+      as(cookies.finManager, 'put', `/admin/systems/${ids.govpay}/sms-senders/${senderId}`, {}),
+      as(cookies.finManager, 'post', '/admin/sms-senders', { name: 'OUTRO' }),
+      as(cookies.finManager, 'patch', `/admin/sms-senders/${senderId}`, { active: false }),
+      as(cookies.finManager, 'get', '/admin/email-senders'),
+      as(cookies.finManager, 'put', '/admin/settings/default-email-sender', {
+        emailSenderId: ids.avisaMail,
+      }),
+      as(cookies.finManager, 'put', `/admin/institutions/${FIN}/default-email-sender`, {
+        emailSenderId: ids.avisaMail,
+      }),
+      as(cookies.finManager, 'post', `/admin/systems/${ids.govpay}/api-keys`, { label: 'x' }),
+      as(cookies.finManager, 'post', `/admin/systems/${ids.govpay}/webhook-secrets/rotate`, {}),
+      as(cookies.finManager, 'post', '/admin/email-suppressions/search', {}),
+    ];
+    for (const res of await Promise.all(refused)) expect(res.status).toBe(403);
+
+    const assigned = await as(
+      cookies.admin,
+      'put',
+      `/admin/systems/${ids.govpay}/sms-senders/${senderId}`,
+      { default: true },
+    );
+    expect(assigned.status).toBe(200);
+    expect(assigned.body).toMatchObject({ defaultSmsSender: { name: 'GOVPAY' } });
+    const limited = await as(cookies.admin, 'patch', `/admin/systems/${ids.govpay}`, {
+      smsDailyLimit: 500,
+    });
+    expect(limited.body).toMatchObject({ smsDailyLimit: 500 });
+
+    const audit = await auditSince(before);
+    expect(audit.map((a) => a.action)).toEqual([
+      'sms-sender.create',
+      'system.assign-sms-sender',
+      'system.update',
+    ]);
+    expect(audit[2]?.diff).toEqual({ smsDailyLimit: { from: null, to: 500 } });
+  });
+});
+
+describe('effective e-mail sender', () => {
+  async function effective() {
+    const res = await as(cookies.admin, 'get', `/admin/systems/${ids.govpay}`);
+    return (res.body as { effectiveEmailSender: { address: string; source: string } | null })
+      .effectiveEmailSender;
+  }
+
+  it('is the system override, else the institution default, else Avisa default', async () => {
+    expect(await effective()).toMatchObject({ address: 'noreply@avisa.gov.st', source: 'avisa' });
+
+    const create = (address: string) =>
+      as(cookies.admin, 'post', '/admin/email-senders', {
+        address,
+        displayName: 'Finanças',
+        credentialRef: 'SMTP_FINANCAS',
+      });
+    const finMail = (await create('financas@avisa.gov.st')).body as { id: string };
+    const govpayMail = (await create('govpay@avisa.gov.st')).body as { id: string };
+    expect((await create('alguem@gmail.com')).status).toBe(400);
+
+    await as(cookies.admin, 'put', `/admin/institutions/${FIN}/default-email-sender`, {
+      emailSenderId: finMail.id,
+    });
+    expect(await effective()).toMatchObject({
+      address: 'financas@avisa.gov.st',
+      source: 'institution',
+    });
+
+    await as(cookies.admin, 'patch', `/admin/systems/${ids.govpay}`, {
+      emailSenderOverrideId: govpayMail.id,
+    });
+    expect(await effective()).toMatchObject({ address: 'govpay@avisa.gov.st', source: 'system' });
+
+    // An inactive sender is skipped.
+    await as(cookies.admin, 'patch', `/admin/email-senders/${govpayMail.id}`, { active: false });
+    expect(await effective()).toMatchObject({ source: 'institution' });
+
+    // Avisa's default must be active; it cannot be deactivated while it is the default.
+    const inactive = await as(cookies.admin, 'put', '/admin/settings/default-email-sender', {
+      emailSenderId: govpayMail.id,
+    });
+    expect(inactive.status).toBe(400);
+    const deactivate = await as(cookies.admin, 'patch', `/admin/email-senders/${ids.avisaMail}`, {
+      active: false,
+    });
+    expect(deactivate.status).toBe(409);
+
+    const before = await auditCount();
+    const set = await as(cookies.admin, 'put', '/admin/settings/default-email-sender', {
+      emailSenderId: finMail.id,
+    });
+    expect(set.status).toBe(200);
+    const [audit] = await auditSince(before);
+    expect(audit).toMatchObject({ action: 'settings.default-email-sender' });
+    // Back as it was, for the tests that follow.
+    await as(cookies.admin, 'put', '/admin/settings/default-email-sender', {
+      emailSenderId: ids.avisaMail,
+    });
+  });
+});
+
+describe('webhook secrets', () => {
+  async function signingSecrets(): Promise<number> {
+    const client = await pool.connect();
+    try {
+      return (await pgWebhookRepository().signingSecrets(client, ids.govpay)).length;
+    } finally {
+      client.release();
+    }
+  }
+
+  it('returns a rotated secret once, and the old one signs only during the grace period', async () => {
+    const path = `/admin/systems/${ids.govpay}/webhook-secrets/rotate`;
+    const first = await as(cookies.admin, 'post', path, {});
+    expect(first.status).toBe(201);
+    expect(first.headers['cache-control']).toBe('no-store');
+    const firstBody = first.body as { prefix: string; secret: string };
+    expect(firstBody.secret).toEqual(expect.any(String));
+
+    const before = await auditCount();
+    const second = await as(cookies.admin, 'post', path, { graceHours: 24 });
+    expect(second.status).toBe(201);
+    const [audit] = await auditSince(before);
+    expect(audit).toMatchObject({ action: 'system.rotate-webhook-secret' });
+    expect(JSON.stringify(audit?.diff)).not.toContain((second.body as { secret: string }).secret);
+
+    const list = await as(
+      cookies.finManager,
+      'get',
+      `/admin/systems/${ids.govpay}/webhook-secrets`,
+    );
+    expect(list.status).toBe(200);
+    const secrets = list.body as { prefix: string; expiresAt: string | null; secret?: string }[];
+    expect(secrets).toHaveLength(2);
+    expect(secrets.some((s) => 'secret' in s)).toBe(false);
+    const old = secrets.find((s) => s.prefix === firstBody.prefix);
+    const hours = (Date.parse(old?.expiresAt ?? '') - Date.now()) / 3_600_000;
+    expect(hours).toBeGreaterThan(23.9);
+    expect(hours).toBeLessThanOrEqual(24);
+    expect(await signingSecrets()).toBe(2);
+
+    // The grace period ends.
+    await superuser.query(
+      `UPDATE system_webhook_secrets SET created_at = created_at - interval '2 days',
+                                           expires_at = now() - interval '1 second'
+        WHERE prefix = $1`,
+      [firstBody.prefix],
+    );
+    expect(await signingSecrets()).toBe(1);
+  });
+});
+
+describe('API keys', () => {
+  it('a revoked key is refused at once', async () => {
+    const issued = await as(cookies.admin, 'post', `/admin/systems/${ids.govpay}/api-keys`, {
+      label: 'produção',
+    });
+    expect(issued.status).toBe(201);
+    expect(issued.headers['cache-control']).toBe('no-store');
+    const key = issued.body as { id: string; key: string; prefix: string };
+    govpayKey = key.key;
+
+    const notify = () =>
+      request(app)
+        .post('/notifications')
+        .set('X-API-Key', key.key)
+        .set('Idempotency-Key', randomUUID())
+        .send({
+          channels: ['email'],
+          recipient: { email: 'joana@example.org' },
+          text: { emailSubject: 'Olá', emailText: 'Olá.' },
+        });
+    expect((await notify()).status).toBe(202);
+
+    const list = await as(cookies.finManager, 'get', `/admin/systems/${ids.govpay}/api-keys`);
+    expect(list.body).toEqual([expect.objectContaining({ prefix: key.prefix, state: 'active' })]);
+    expect((list.body as { lastUsedAt: string | null }[])[0]?.lastUsedAt).not.toBeNull();
+    expect(JSON.stringify(list.body)).not.toContain(key.key);
+
+    const before = await auditCount();
+    const revoked = await as(
+      cookies.admin,
+      'post',
+      `/admin/systems/${ids.govpay}/api-keys/${key.id}/revoke`,
+    );
+    expect(revoked.status).toBe(204);
+    expect((await notify()).status).toBe(401);
+    const [audit] = await auditSince(before);
+    expect(audit).toMatchObject({ action: 'api-key.revoke', institution_id: FIN });
+
+    // A new key for the rest of the tests, and one for SIHS.
+    govpayKey = (
+      (await as(cookies.admin, 'post', `/admin/systems/${ids.govpay}/api-keys`, { label: 'b' }))
+        .body as { key: string }
+    ).key;
+    sihsKey = (
+      (await as(cookies.admin, 'post', `/admin/systems/${ids.sihs}/api-keys`, { label: 'b' }))
+        .body as { key: string }
+    ).key;
+  });
+});
+
+describe('notifications', () => {
+  it("a manager cannot read another institution's notifications (404)", async () => {
+    const send = (apiKey: string) =>
+      request(app)
+        .post('/notifications')
+        .set('X-API-Key', apiKey)
+        .set('Idempotency-Key', randomUUID())
+        .send({
+          channels: ['email'],
+          recipient: { email: 'Maria.Santos@example.org' },
+          text: { emailSubject: 'Consulta', emailText: 'A sua consulta é amanhã.' },
+        });
+    const own = (await send(govpayKey)).body as { id: string };
+    const other = (await send(sihsKey)).body as { id: string };
+
+    const search = await as(cookies.finManager, 'post', '/admin/notifications/search', {
+      recipient: 'maria.santos@example.org',
+    });
+    expect(search.status).toBe(200);
+    const items = (search.body as { items: { id: string; recipient: { email: string } }[] }).items;
+    expect(items.map((i) => i.id)).toEqual([own.id]);
+    expect(items[0]?.recipient.email).toBe('m***@example.org');
+    expect(JSON.stringify(search.body)).not.toContain('consulta é amanhã');
+
+    const bySystem = await as(cookies.finManager, 'post', '/admin/notifications/search', {
+      systemId: ids.sihs,
+    });
+    expect((bySystem.body as { items: unknown[] }).items).toEqual([]);
+
+    expect((await as(cookies.finManager, 'get', `/admin/notifications/${other.id}`)).status).toBe(
+      404,
+    );
+    const detail = await as(cookies.finManager, 'get', `/admin/notifications/${own.id}`);
+    expect(detail.status).toBe(200);
+    expect(detail.body).toMatchObject({ id: own.id });
+    expect(Array.isArray((detail.body as { events: unknown }).events)).toBe(true);
+    expect((await as(cookies.admin, 'get', `/admin/notifications/${other.id}`)).status).toBe(200);
+  });
+});
+
+describe('templates', () => {
+  const definition = {
+    variables: [{ name: 'nome', type: 'string', example: 'Joana' }],
+    emailSubject: 'Olá {{nome}}',
+    emailText: 'Bom dia, {{nome}}.',
+  };
+  let templateId = '';
+
+  it('a manager creates a draft for their own system, not for another', async () => {
+    const other = await as(cookies.finManager, 'post', '/admin/templates', {
+      systemId: ids.sihs,
+      key: 'aviso',
+      definition,
+      publish: false,
+    });
+    expect(other.status).toBe(404);
+
+    const before = await auditCount();
+    const created = await as(cookies.finManager, 'post', '/admin/templates', {
+      systemId: ids.govpay,
+      key: 'aviso',
+      definition,
+      publish: false,
+    });
+    expect(created.status).toBe(201);
+    templateId = (created.body as { id: string }).id;
+    expect(created.body).toMatchObject({ currentVersion: null, draftVersion: 1 });
+    const [audit] = await auditSince(before);
+    expect(audit).toMatchObject({
+      action: 'template.create',
+      actor_profile: 'institution-manager',
+    });
+  });
+
+  it('refuses a version whose sample values do not render', async () => {
+    const res = await as(cookies.finManager, 'post', `/admin/templates/${templateId}/versions`, {
+      definition: { ...definition, variables: [{ name: 'nome', type: 'number', example: 'x' }] },
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it('publishes a draft once; a published version never changes', async () => {
+    const path = `/admin/templates/${templateId}/versions/1/publish`;
+    expect((await as(cookies.finManager, 'post', path)).status).toBe(200);
+    expect((await as(cookies.finManager, 'post', path)).status).toBe(409);
+
+    const v2 = await as(cookies.finManager, 'post', `/admin/templates/${templateId}/versions`, {
+      definition: { ...definition, emailText: 'Boa tarde, {{nome}}.' },
+    });
+    expect(v2.status).toBe(201);
+    const v1 = await as(cookies.finManager, 'get', `/admin/templates/${templateId}/versions/1`);
+    expect(v1.body).toMatchObject({ definition: { emailText: 'Bom dia, {{nome}}.' } });
+
+    // avisa_app may set published_at, and nothing else.
+    await expect(
+      pool.query(`UPDATE template_versions SET email_text = 'x' WHERE template_id = $1`, [
+        templateId,
+      ]),
+    ).rejects.toMatchObject({ code: '42501' });
+  });
+
+  it('test-sends to the caller only, with no webhook, up to the daily limit', async () => {
+    const path = `/admin/templates/${templateId}/test-send`;
+    const first = await as(cookies.finManager, 'post', path, { channel: 'email' });
+    expect(first.status).toBe(202);
+    expect(first.body).toMatchObject({ sentTo: 'g***@financas.gov.st', remainingToday: 1 });
+    const id = (first.body as { notification: { id: string } }).notification.id;
+
+    const row = await one<{ is_test: boolean; test_requested_by: string; email: string }>(
+      'SELECT is_test, test_requested_by, recipient_email AS email FROM notifications WHERE id = $1',
+      [id],
+    );
+    expect(row).toEqual({
+      is_test: true,
+      test_requested_by: 'gestor-fin',
+      email: 'gestora@financas.gov.st',
+    });
+    const client = await pool.connect();
+    try {
+      expect(await pgWebhookRepository().webhookUrlFor(client, id)).toBeNull();
+    } finally {
+      client.release();
+    }
+
+    // A draft (not saved), then the limit.
+    const draft = await as(cookies.finManager, 'post', path, {
+      channel: 'email',
+      definition: { ...definition, emailSubject: 'Rascunho {{nome}}' },
+    });
+    expect(draft.status).toBe(202);
+    expect((await as(cookies.finManager, 'post', path, { channel: 'email' })).status).toBe(429);
+
+    // Without an e-mail in Autentica, or for SMS: nowhere to send.
+    expect((await as(cookies.admin, 'post', path, { channel: 'email' })).status).toBe(409);
+    expect((await as(cookies.finManager, 'post', path, { channel: 'sms' })).status).toBe(409);
+    // Another institution's template.
+    expect((await as(cookies.sauManager, 'post', path, { channel: 'email' })).status).toBe(404);
+  });
+});
+
+describe('audit log', () => {
+  it('avisa_app may only insert and select', async () => {
+    await expect(pool.query('UPDATE admin_audit_log SET action = action')).rejects.toMatchObject({
+      code: '42501',
+    });
+    await expect(pool.query('DELETE FROM admin_audit_log')).rejects.toMatchObject({
+      code: '42501',
+    });
+  });
+
+  it('a refused write leaves no row', async () => {
+    const before = await auditCount();
+    await as(cookies.finManager, 'patch', `/admin/systems/${ids.govpay}`, { smsDailyLimit: 1 });
+    await as(cookies.admin, 'post', '/admin/systems', {
+      name: 'govpay',
+      displayName: 'Duplicado',
+      institutionId: FIN,
+    });
+    expect(await auditCount()).toBe(before);
+  });
+});

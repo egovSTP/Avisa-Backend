@@ -27,6 +27,10 @@ import {
 import { pgSenderLookup } from '../../src/modules/senders/repository.js';
 import { seedSmsSenders } from '../../src/modules/senders/seed.js';
 import { seedExampleTemplates } from '../../src/modules/templates/examples.js';
+import { deliveryEventBus } from '../../src/modules/deliveries/events.js';
+import { deliveryMetrics } from '../../src/modules/deliveries/metrics.js';
+import { deliveryStateMachine } from '../../src/modules/deliveries/state-machine.js';
+import { pgSuppressionLookup } from '../../src/modules/suppressions/repository.js';
 import { pgTemplateLookup } from '../../src/modules/templates/repository.js';
 import { templateService } from '../../src/modules/templates/service.js';
 import { createQueueRuntime, type QueueRuntime } from '../../src/queue/boss.js';
@@ -75,6 +79,13 @@ function serviceDeps(overrides: Partial<NotificationServiceDeps> = {}): Notifica
     templates: pgTemplateLookup(pool),
     templateService: templateService(),
     queue: pgBossDeliveryQueue(queue),
+    suppressions: pgSuppressionLookup(pool),
+    stateMachine: deliveryStateMachine({
+      pool,
+      events: deliveryEventBus(logs.logger),
+      metrics: deliveryMetrics(),
+      logger: logs.logger,
+    }),
     logger: logs.logger,
     contentRetentionDays: 90,
     ...overrides,

@@ -2,7 +2,7 @@
  * The first step of the worker's shutdown (T3.2): stop every queue from taking new jobs at
  * once, then wait for the e-mail loops, for a bounded time.
  *
- * pg-boss's work() workers (SMS, in-app, the dead letter queues, the webhooks) are told to
+ * pg-boss's work() workers (SMS, in-app, the dead letter queues, the webhooks, the institutions sync) are told to
  * stop fetching (offWork without waiting) while the e-mail loops stop: otherwise they keep
  * taking jobs for as long as an SMTP run lasts, which only nodemailer's timeouts bound.
  * Their running jobs are waited for by boss.stop(), which comes next. The e-mail loops get
@@ -14,6 +14,7 @@ import type { Logger } from '../logging/logger.js';
 import { DEAD_LETTER_QUEUE } from './delivery-workers.js';
 import { DELIVERY_QUEUES } from './delivery-queue.js';
 import type { EmailWorker } from './email-worker.js';
+import { INSTITUTION_SYNC_QUEUE } from './institution-sync-worker.js';
 import { WEBHOOK_DEAD_LETTER_QUEUE, WEBHOOK_QUEUE } from './webhook-queue.js';
 
 /** Every queue this process may work with work(); offWork on one without workers is a no-op. */
@@ -23,6 +24,7 @@ export const WORKED_QUEUES: readonly string[] = [
   DEAD_LETTER_QUEUE,
   WEBHOOK_QUEUE,
   WEBHOOK_DEAD_LETTER_QUEUE,
+  INSTITUTION_SYNC_QUEUE,
 ];
 
 /** The e-mail loops' share of the shutdown deadline. */

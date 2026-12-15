@@ -7,6 +7,11 @@
  *   sent   -> delivered  the provider proved delivery (T2.3)
  *   sent   -> failed     the provider reported a failure (T2.3)
  *
+ * A delivery the provider accepted waits for proof until its confirmation window ends
+ * (deliveries.next_attempt_at, set from confirmBy). Then the confirmation sweep records an
+ * unconfirmed event and leaves the status alone (confirmation.ts); a report that comes
+ * later still settles it.
+ *
  * delivered and failed are final. Each change is written with its delivery_events row in
  * the same transaction, and the UPDATE only applies while the status is still the one
  * read (optimistic locking): of two concurrent changes, one applies and the other sees
@@ -14,9 +19,10 @@
  * is written. Any other change (a late report that would move it backwards, or out of a
  * final status) is recorded as an event with applied = false and changes nothing.
  *
- * An SMS leaving queued for sent (or straight for delivered) is when the provider accepted
- * it, and when Unitel bills it: its usage (sms_usage_daily) is counted in the same
- * transaction, once, since a delivery leaves queued only once.
+ * An SMS or an e-mail leaving queued for sent (or straight for delivered) is when the
+ * provider accepted it, and when Unitel bills an SMS: its usage (sms_usage_daily,
+ * usage_daily.emails) is counted in the same transaction, once, since a delivery leaves
+ * queued only once. The daily limits (T4.2) read these counters.
  *
  * Applied changes are published on the DeliveryEventBus and counted, after the commit.
  * Work that must commit with the change (recording its webhook, T1.6) goes in
@@ -27,7 +33,7 @@ import { withTransaction } from '../../db/transaction.js';
 import type { Logger } from '../../logging/logger.js';
 import type { DeliveryChannel } from '../../queue/delivery-queue.js';
 import type { DeliveryStatus } from '../notifications/schemas.js';
-import { countSmsAccepted } from '../usage/repository.js';
+import { countEmailAccepted, countSmsAccepted } from '../usage/repository.js';
 import type { DeliveryEventBus, DeliveryStatusChanged } from './events.js';
 import type { DeliveryMetrics } from './metrics.js';
 
@@ -55,6 +61,12 @@ export interface StatusChange {
   parts?: number | null;
   /** True when this change is the result of a provider attempt made now. */
   countAttempt?: boolean;
+  /**
+   * With to = 'sent': the end of its confirmation window (T2.3). Without a final status by
+   * then, the confirmation sweep records an unconfirmed event. Ignored for any other
+   * status: a final status clears the window.
+   */
+  confirmBy?: Date | null;
   /**
    * Apply only from this status; from any other, do nothing (not even record it). For
    * changes that only make sense from one place, e.g. a dead letter fails only a delivery
@@ -178,7 +190,7 @@ export function deliveryStateMachine(deps: StateMachineDeps): DeliveryStateMachi
            sms_parts = COALESCE($5::smallint, sms_parts),
            last_error = CASE WHEN $2 = 'failed' THEN COALESCE($6, last_error) ELSE NULL END,
            attempts = attempts + $7,
-           next_attempt_at = NULL,
+           next_attempt_at = CASE WHEN $2 = 'sent' THEN $9::timestamptz END,
            updated_at = now()
          WHERE id = $1 AND status = $8::delivery_status`,
         [
@@ -190,6 +202,7 @@ export function deliveryStateMachine(deps: StateMachineDeps): DeliveryStateMachi
           change.errorCode ?? null,
           change.countAttempt === true ? 1 : 0,
           from,
+          change.confirmBy ?? null,
         ],
       );
       if (updated.rowCount !== 1) continue; // changed meanwhile: read it again
@@ -207,6 +220,12 @@ export function deliveryStateMachine(deps: StateMachineDeps): DeliveryStateMachi
             deliveryId: change.deliveryId,
           });
         }
+      }
+      if (current.channel === 'email' && from === 'queued' && change.to !== 'failed') {
+        await countEmailAccepted(client, {
+          deliveryId: change.deliveryId,
+          occurredAt: change.occurredAt ?? null,
+        });
       }
       const applied: DeliveryStatusChanged = {
         eventId: event.id,

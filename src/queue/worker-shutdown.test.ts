@@ -54,9 +54,16 @@ describe('stopFetching', () => {
     expect(logger.warn).not.toHaveBeenCalled();
   });
 
-  it('works the SMS, in-app, dead letter and webhook queues, never the e-mail queue', () => {
+  it('works the SMS, in-app, dead letter, webhook and institutions-sync queues, never the e-mail queue', () => {
     expect([...WORKED_QUEUES].sort()).toEqual(
-      ['deliver-dead', 'deliver-inapp', 'deliver-sms', 'webhook', 'webhook-dead'].sort(),
+      [
+        'deliver-dead',
+        'deliver-inapp',
+        'deliver-sms',
+        'institutions-sync',
+        'webhook',
+        'webhook-dead',
+      ].sort(),
     );
   });
 

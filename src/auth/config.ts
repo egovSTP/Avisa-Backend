@@ -28,7 +28,29 @@ export interface AutenticaAuthConfig {
   algorithms: readonly string[];
   clockToleranceSeconds: number;
   serviceAccountPrefix: string;
-  claims: { institutionId: readonly string[] };
+  claims: { institutionId: readonly string[]; institutionName: readonly string[] };
+}
+
+/**
+ * The Avisa-Frontend login (ADR 0006): Avisa is the confidential OIDC client and keeps
+ * the session. Absent when FRONTEND_URL, AUTENTICA_CLIENT_SECRET and SESSION_SECRET are
+ * not set: /auth then answers 503 and the frontend access refuses every request.
+ */
+export interface SessionLoginConfig {
+  /** Avisa-Frontend's origin (scheme://host[:port]): the CSRF check compares Origin to it. */
+  frontendOrigin: string;
+  /** Registered redirect URI: <FRONTEND_URL>/api/auth/callback by default. */
+  redirectUri: string;
+  /** Where Autentica sends the browser after logout. */
+  postLogoutRedirectUri: string;
+  clientSecret: string;
+  scope: string;
+  /** Signs the login cookie. */
+  sessionSecret: string;
+  idleMinutes: number;
+  absoluteMinutes: number;
+  /** Plain-http issuer: development and tests only (env.ts refuses it in production). */
+  allowInsecureRequests: boolean;
 }
 
 export interface RoleConfig {
@@ -43,6 +65,7 @@ export interface AuthConfig {
   autentica: AutenticaAuthConfig;
   autenticaJwksUrl: URL;
   roles: RoleConfig;
+  login?: SessionLoginConfig;
 }
 
 export function authConfigFromEnv(env: Env): AuthConfig {
@@ -67,9 +90,38 @@ export function authConfigFromEnv(env: Env): AuthConfig {
       algorithms: env.AUTENTICA_JWT_ALGORITHMS,
       clockToleranceSeconds: env.AUTH_CLOCK_TOLERANCE_SECONDS,
       serviceAccountPrefix: env.AUTH_SERVICE_ACCOUNT_PREFIX,
-      claims: { institutionId: env.AUTH_CLAIM_INSTITUTION_ID },
+      claims: {
+        institutionId: env.AUTH_CLAIM_INSTITUTION_ID,
+        institutionName: env.AUTH_CLAIM_INSTITUTION_NAME,
+      },
     },
     autenticaJwksUrl: new URL(env.AUTENTICA_JWKS_URL ?? `${issuer}/protocol/openid-connect/certs`),
     roles: { admin: env.AUTH_ROLE_ADMIN, institutionManager: env.AUTH_ROLE_INSTITUTION_MANAGER },
+    ...loginConfig(env, issuer),
+  };
+}
+
+function loginConfig(env: Env, issuer: string): { login?: SessionLoginConfig } {
+  const { FRONTEND_URL, AUTENTICA_CLIENT_SECRET, SESSION_SECRET } = env;
+  if (
+    FRONTEND_URL === undefined ||
+    AUTENTICA_CLIENT_SECRET === undefined ||
+    SESSION_SECRET === undefined
+  ) {
+    return {};
+  }
+  const frontendOrigin = new URL(FRONTEND_URL).origin;
+  return {
+    login: {
+      frontendOrigin,
+      redirectUri: env.AUTENTICA_REDIRECT_URI ?? `${frontendOrigin}/api/auth/callback`,
+      postLogoutRedirectUri: `${frontendOrigin}${env.AUTH_POST_LOGOUT_PATH}`,
+      clientSecret: AUTENTICA_CLIENT_SECRET,
+      scope: env.AUTENTICA_SCOPES,
+      sessionSecret: SESSION_SECRET,
+      idleMinutes: env.SESSION_IDLE_MINUTES,
+      absoluteMinutes: env.SESSION_ABSOLUTE_MINUTES,
+      allowInsecureRequests: new URL(issuer).protocol === 'http:',
+    },
   };
 }

@@ -33,6 +33,16 @@ import type { ChannelHandler, HandlerResult } from '../handler.js';
 import { smsParts, toGsm7 } from './gsm7.js';
 import { UNITEL_ACCEPTED, type UnitelCallResult, type UnitelClient } from './unitel-client.js';
 
+/**
+ * ResponseCodes that mean Unitel took the message: 'sent', never 'delivered' (it gives no
+ * proof of delivery either way). 70001 is not in Unitel's documentation: it was seen on a
+ * real send to a phone that did not receive the SMS at the time (status-mapping.md).
+ */
+export const UNITEL_ACCEPTED_CODES: Readonly<Record<number, string>> = {
+  [UNITEL_ACCEPTED]: 'Operation successfull',
+  70001: 'Queued for later delivery',
+};
+
 /** Documented ResponseCodes that refuse the message for good (a2p-api.md, "Erros"). */
 export const UNITEL_PERMANENT_CODES: Readonly<Record<number, string>> = {
   [-2]: 'Provided token does not match existing clientID',
@@ -113,7 +123,9 @@ export function mapUnitelResult(result: UnitelCallResult): MappedOutcome {
       // It answered "OK" in a shape we cannot read: it may well have sent the SMS.
       return mapped('retry', http, { errorCode: 'UNITEL_UNREADABLE_ANSWER', ambiguous: true });
     }
-    if (reply.responseCode === UNITEL_ACCEPTED) return mapped('sent', String(UNITEL_ACCEPTED));
+    if (reply.responseCode in UNITEL_ACCEPTED_CODES) {
+      return mapped('sent', String(reply.responseCode));
+    }
     // Undocumented ResponseCode: failed, never retried, so that an unknown refusal is
     // never sent twice. Each new code goes into the mapping table once Unitel explains it.
     return mapped('failed', String(reply.responseCode), {

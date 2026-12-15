@@ -19,6 +19,8 @@ export interface NewNotification {
   recipientUserId: string | null;
   templateVersionId: string | null;
   callbackUrl: string | null;
+  /** An admin test send (T4.1): who asked for it. Absent or null for a system's request. */
+  testRequestedBy?: string | null;
 }
 
 export interface NewContent {
@@ -172,8 +174,9 @@ export function pgNotificationRepository(db: Queryable): NotificationRepository 
       const { rows } = await client.query<{ id: string }>(
         `INSERT INTO notifications (system_id, idempotency_key, request_hash, reference,
                                     recipient_phone, recipient_email, recipient_user_id,
-                                    template_version_id, callback_url)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                                    template_version_id, callback_url, is_test,
+                                    test_requested_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text IS NOT NULL, $10)
          ON CONFLICT (system_id, idempotency_key) DO NOTHING
          RETURNING id`,
         [
@@ -186,6 +189,7 @@ export function pgNotificationRepository(db: Queryable): NotificationRepository 
           n.recipientUserId,
           n.templateVersionId,
           n.callbackUrl,
+          n.testRequestedBy ?? null,
         ],
       );
       return rows[0]?.id ?? null;

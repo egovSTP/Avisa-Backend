@@ -143,7 +143,12 @@ describe('smtpEmailHandler logging', () => {
       close: () => undefined,
     } as unknown as SmtpTransports;
     const handler = smtpEmailHandler({
-      config: { defaultFrom: 'noreply@avisa.gov.st', messageIdDomain: 'avisa.gov.st', host: 'h' },
+      config: {
+        defaultFrom: 'noreply@avisa.gov.st',
+        messageIdDomain: 'avisa.gov.st',
+        host: 'h',
+        returnPath: null,
+      },
       transports,
       logger: logger as unknown as Logger,
     });
@@ -157,6 +162,7 @@ describe('smtpEmailHandler logging', () => {
     systemId: 's',
     systemDisplayName: 'GovPay',
     systemEmailReplyTo: null,
+    systemEmailLogoUrl: null,
     attempts: 0,
     providerReference: null,
     providerSerial: '1',

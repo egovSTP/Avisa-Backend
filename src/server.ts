@@ -7,23 +7,45 @@
  * SHUTDOWN_TIMEOUT_MS, the remaining connections are cut and the process exits 1.
  */
 import { createApp } from './app.js';
-import { authConfigFromEnv, createAuthenticators } from './auth/index.js';
+import { authConfigFromEnv, createAuthenticators, remoteKeySet } from './auth/index.js';
+import { createOidcClient } from './auth/oidc.js';
 import { apiDocsEnabled, loadEnvOrExit } from './config/env.js';
 import { createPool, databaseCheck } from './db/pool.js';
 import { createFeatures } from './features.js';
 import { pgApiKeyRepository } from './modules/api-keys/repository.js';
+import { pgSessionRepository } from './modules/auth/repository.js';
+import { authService, type AuthService } from './modules/auth/service.js';
+import { deliveryEventBus } from './modules/deliveries/events.js';
 import { deliveryMetrics } from './modules/deliveries/metrics.js';
+import { deliveryStateMachine } from './modules/deliveries/state-machine.js';
 import { pgNotificationRepository } from './modules/notifications/repository.js';
 import { notificationService } from './modules/notifications/service.js';
+import { limitDefaultsFromEnv, usageLimits } from './modules/usage/limits.js';
+import {
+  institutionApiClient,
+  institutionApiConfigFromEnv,
+} from './modules/institutions/client.js';
+import { institutionSync } from './modules/institutions/sync.js';
+import { senderAdminService } from './modules/senders/admin.js';
+import { systemService } from './modules/systems/service.js';
+import { templateAdminService } from './modules/templates/admin.js';
+import { parseMasterKey } from './modules/webhooks/secrets.js';
+import { webhookSecretService } from './modules/webhooks/secret-service.js';
 import { pgSenderLookup } from './modules/senders/repository.js';
+import { pgSuppressionLookup } from './modules/suppressions/repository.js';
 import { pgTemplateLookup } from './modules/templates/repository.js';
 import { templateService } from './modules/templates/service.js';
+import { webhookRecorder } from './modules/webhooks/recorder.js';
+import { pgWebhookRepository } from './modules/webhooks/repository.js';
 import { createLogger, type Logger } from './logging/logger.js';
 import { createQueueRuntime, queueCheck } from './queue/boss.js';
 import { pgBossDeliveryQueue } from './queue/delivery-queue.js';
+import { pgBossWebhookQueue } from './queue/webhook-queue.js';
 
 /** Below the usual 30 s grace period of container platforms. */
 const SHUTDOWN_TIMEOUT_MS = 25_000;
+/** How often expired sessions and logout-token entries are deleted. */
+const SESSION_PURGE_INTERVAL_MS = 15 * 60_000;
 
 const env = loadEnvOrExit();
 const logger = createLogger({ level: env.LOG_LEVEL, service: 'avisa-api' });
@@ -44,26 +66,107 @@ if (
   // ADR 0004: without them, a leaked API key works without going through the PDI.
   logger.warn('PDI source checks are off: set PDI_ALLOWED_IPS or PDI_GATEWAY_SECRET');
 }
+// The Avisa-Frontend login (ADR 0006). Without its configuration, /auth and the
+// frontend access answer 503; the exposed API works the same.
+const login = authConfig.login;
+const sessions = pgSessionRepository(pool, {
+  idleMinutes: login?.idleMinutes ?? 30,
+  absoluteMinutes: login?.absoluteMinutes ?? 600,
+});
+let auth: AuthService | undefined;
+if (login === undefined) {
+  logger.warn(
+    'Avisa-Frontend login is off: set FRONTEND_URL, AUTENTICA_CLIENT_SECRET, SESSION_SECRET',
+  );
+} else {
+  auth = authService({
+    oidc: createOidcClient(
+      {
+        issuer: authConfig.autentica.issuer,
+        clientId: authConfig.autentica.clientId,
+        clientSecret: login.clientSecret,
+        redirectUri: login.redirectUri,
+        scope: login.scope,
+        allowInsecureRequests: login.allowInsecureRequests,
+      },
+      logger,
+    ),
+    sessions,
+    login,
+    autentica: authConfig.autentica,
+    roles: authConfig.roles,
+    keys: remoteKeySet(authConfig.autenticaJwksUrl),
+    logger,
+  });
+}
 const authenticators = createAuthenticators({
   config: authConfig,
   apiKeys: pgApiKeyRepository(pool),
+  sessions,
   logger,
 });
 
+// Exposed by T4.4 (/metrics).
+const metrics = deliveryMetrics();
+// The API changes a delivery's status only to fail an e-mail to a suppressed address at
+// once (T3.3); its webhook is recorded in the same transaction, as in the worker.
+const stateMachine = deliveryStateMachine({
+  pool,
+  events: deliveryEventBus(logger),
+  metrics,
+  logger,
+  inTransaction: [webhookRecorder(pgWebhookRepository(), pgBossWebhookQueue(queue))],
+});
+
+const notifications = notificationService({
+  pool,
+  notifications: pgNotificationRepository(pool),
+  senders: pgSenderLookup(pool),
+  templates: pgTemplateLookup(pool),
+  templateService: templateService(),
+  queue: pgBossDeliveryQueue(queue),
+  suppressions: pgSuppressionLookup(pool),
+  stateMachine,
+  logger,
+  contentRetentionDays: env.CONTENT_RETENTION_DAYS,
+  smsMaxParts: env.SMS_MAX_PARTS,
+  metrics,
+  limits: usageLimits({ defaults: limitDefaultsFromEnv(env), logger }),
+});
+
+// The admin API (T4.1), behind the Avisa-Frontend session.
+const institutionApi = institutionApiConfigFromEnv(env);
+if (institutionApi === null) {
+  logger.warn(
+    'INSTITUTION_API_KEY, PDI_CONSUMER_KEY and PDI_CONSUMER_SECRET are not set: an admin ' +
+      'cannot refresh the institutions list',
+  );
+}
 const features = createFeatures({
-  notifications: notificationService({
+  notifications,
+  admin: {
     pool,
-    notifications: pgNotificationRepository(pool),
-    senders: pgSenderLookup(pool),
-    templates: pgTemplateLookup(pool),
-    templateService: templateService(),
-    queue: pgBossDeliveryQueue(queue),
-    logger,
-    contentRetentionDays: env.CONTENT_RETENTION_DAYS,
-    smsMaxParts: env.SMS_MAX_PARTS,
-    // Exposed by T4.4 (/metrics).
-    metrics: deliveryMetrics(),
-  }),
+    roles: authConfig.roles,
+    institutions: institutionSync({
+      pool,
+      source: institutionApi === null ? null : institutionApiClient(institutionApi),
+      logger,
+    }),
+    systems: systemService({
+      pool,
+      webhookSecrets: webhookSecretService(
+        pool,
+        env.WEBHOOK_SECRETS_KEY === undefined ? undefined : parseMasterKey(env.WEBHOOK_SECRETS_KEY),
+      ),
+    }),
+    senders: senderAdminService({ pool, allowedDomains: env.EMAIL_SENDER_ALLOWED_DOMAINS }),
+    templates: templateAdminService({
+      pool,
+      notifications,
+      testSendDailyLimit: env.ADMIN_TEST_SEND_DAILY_LIMIT,
+    }),
+    testSendDailyLimit: env.ADMIN_TEST_SEND_DAILY_LIMIT,
+  },
 });
 
 let shuttingDown = false;
@@ -75,8 +178,26 @@ const app = createApp({
   isShuttingDown: () => shuttingDown,
   authenticators,
   features,
+  auth: {
+    ...(auth === undefined ? {} : { service: auth }),
+    ...(login === undefined ? {} : { login }),
+  },
   apiDocs: apiDocsEnabled(env),
 });
+
+// Expired sessions are refused on every lookup; this only keeps the table small.
+const sessionPurge = setInterval(() => {
+  if (login === undefined) return;
+  sessions.purgeExpired().then(
+    (count) => {
+      if (count > 0) logger.info('expired sessions deleted', { count });
+    },
+    (error: unknown) => {
+      logger.warn('session purge failed', { error });
+    },
+  );
+}, SESSION_PURGE_INTERVAL_MS);
+sessionPurge.unref();
 
 const server = app.listen(env.PORT, (error?: Error) => {
   if (error !== undefined) {
@@ -115,6 +236,7 @@ async function shutdown(reason: string): Promise<void> {
 
   try {
     // Stops accepting connections, closes idle keep-alive ones, waits for the rest.
+    clearInterval(sessionPurge);
     await new Promise<void>((resolve) => {
       server.close(() => {
         resolve();

@@ -6,15 +6,26 @@
  * - The language is language.ts: {{variable}} only, no logic.
  * - Each version declares its variables with a type (variables.ts); a request with
  *   missing or invalid values gets one 400 listing all of them under /variables.
- * - Values are made safe per channel: HTML-escaped in e-mail HTML, percent-encoded in the
- *   in-app link, stripped of control characters everywhere (no line breaks where a line
- *   break could split a header or a title).
+ * - Values are made safe per channel: HTML-escaped in e-mail HTML (line breaks become
+ *   <br>), percent-encoded in the in-app link, stripped of control characters everywhere
+ *   (no line breaks where a line break could split a header or a title).
+ * - link and list values (variables.ts) are rendered by Avisa: a button and a table in
+ *   e-mail HTML (inline CSS, Avisa's colours), "text: url" and "label: value" lines
+ *   elsewhere. They may not be used in the subject, the in-app title or the in-app link.
+ * - E-mail content is the body only: the common layout (channels/email/layout.ts) wraps
+ *   it when the e-mail is sent.
  * - SMS text is transliterated to GSM-7 and its parts counted (channels/sms/gsm7.ts).
  *
  * A version that does not compile is Avisa's fault, not the caller's: render() then
  * throws TemplateDefinitionError (a 500). T4.1 runs validateTemplateVersion() before
  * storing a version, so this only happens to a version written some other way.
  */
+import {
+  EMAIL_COLOURS,
+  EMAIL_FONT,
+  emailButtonHtml,
+  escapeHtml,
+} from '../../channels/email/html.js';
 import { smsParts, toGsm7 } from '../../channels/sms/gsm7.js';
 import { ValidationError } from '../../http/errors.js';
 import {
@@ -25,8 +36,12 @@ import {
 } from './language.js';
 import type { TemplateVersionRecord } from './repository.js';
 import {
+  BLOCK_TYPES,
   checkVariables,
   declarationsSchema,
+  formatValue,
+  type FormattedValue,
+  type ListRow,
   type TemplateVariables,
   type VariableDeclaration,
 } from './variables.js';
@@ -118,6 +133,13 @@ export class TemplateDefinitionError extends Error {
 
 const HAS_CONTROL = /\p{Cc}/u;
 
+/** Fields of one line (a header, a title, an address): no link or list there. */
+const SINGLE_LINE_FIELDS: ReadonlySet<TextField> = new Set([
+  'emailSubject',
+  'inappTitle',
+  'inappLink',
+]);
+
 function compileDefinition(
   definition: TemplateDefinition,
 ): { version: CompiledVersion } | { problems: TemplateProblem[] } {
@@ -131,6 +153,21 @@ function compileDefinition(
     }
   }
   const names = new Set(declared.success ? declared.data.map((d) => d.name) : []);
+  const blocks = new Set(
+    declared.success ? declared.data.filter((d) => BLOCK_TYPES.has(d.type)).map((d) => d.name) : [],
+  );
+  if (declared.success) {
+    declared.data.forEach((declaration, index) => {
+      if (declaration.example === undefined) return;
+      const checked = formatValue(declaration.type, declaration.example);
+      if (typeof checked === 'object' && 'problem' in checked) {
+        problems.push({
+          field: 'variables',
+          detail: `O exemplo de «${declaration.name}» não serve: ${checked.problem} (${String(index)}.example)`,
+        });
+      }
+    });
+  }
 
   const fields = {} as Record<TextField, CompiledTemplate | null>;
   for (const field of TEXT_FIELDS) {
@@ -144,6 +181,11 @@ function compileDefinition(
         for (const name of compiled.variables) {
           if (!names.has(name)) {
             problems.push({ field, detail: `Usa a variável «${name}», que não está declarada.` });
+          } else if (blocks.has(name) && SINGLE_LINE_FIELDS.has(field)) {
+            problems.push({
+              field,
+              detail: `A variável «${name}» é uma ligação ou uma lista e não pode ser usada aqui.`,
+            });
           }
         }
       }
@@ -218,29 +260,56 @@ function lines(value: string): string {
     .replace(/[^\P{Cc}\n\t]/gu, '');
 }
 
-const HTML_ESCAPES: Record<string, string> = {
-  '&': '&amp;',
-  '<': '&lt;',
-  '>': '&gt;',
-  '"': '&quot;',
-  "'": '&#39;',
-};
-
-export function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (char) => HTML_ESCAPES[char] ?? char);
-}
+export { escapeHtml };
 
 type Escape = (value: string) => string;
+
+/** Text in e-mail HTML: escaped, with its line breaks kept as <br>. */
+function htmlText(value: string): string {
+  return escapeHtml(lines(value)).replace(/\n/g, '<br>\n');
+}
 
 const ESCAPES = {
   smsText: oneLine,
   emailSubject: oneLine,
   emailText: lines,
-  emailHtml: (value: string) => escapeHtml(lines(value)),
+  emailHtml: htmlText,
   inappTitle: oneLine,
   inappBody: lines,
   inappLink: (value: string) => encodeURIComponent(oneLine(value)),
 } satisfies Record<TextField, Escape>;
+
+function emailListHtml(rows: readonly ListRow[]): string {
+  const { muted, text, rule } = EMAIL_COLOURS;
+  const cell = `padding:8px 0;border-bottom:1px solid ${rule};font-family:${EMAIL_FONT};font-size:14px;line-height:20px;vertical-align:top`;
+  const body = rows
+    .map(
+      (row) =>
+        `<tr><td width="40%" style="${cell};padding-right:12px;color:${muted}">${htmlText(oneLine(row.label))}</td>` +
+        `<td style="${cell};color:${text};font-weight:bold">${htmlText(row.value)}</td></tr>`,
+    )
+    .join('');
+  return (
+    '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" ' +
+    `style="margin:16px 0;border-collapse:collapse;border-top:1px solid ${rule}">${body}</table>`
+  );
+}
+
+/** A link or list value in a field; escape() makes each piece safe for it. */
+function renderBlock(
+  field: TextField,
+  value: Exclude<FormattedValue, string>,
+  escape: Escape,
+): string {
+  if (field === 'emailHtml') {
+    return value.type === 'link'
+      ? emailButtonHtml(oneLine(value.text), value.url)
+      : emailListHtml(value.rows);
+  }
+  const separator = field === 'smsText' ? '; ' : '\n';
+  if (value.type === 'link') return escape(`${value.text}: ${value.url}`);
+  return value.rows.map((row) => escape(`${oneLine(row.label)}: ${row.value}`)).join(separator);
+}
 
 const CHANNEL_FIELDS: Record<TemplateChannel, readonly TextField[]> = {
   sms: ['smsText'],
@@ -294,7 +363,10 @@ export function templateService(options: TemplateServiceOptions = {}): TemplateS
         const source = version.fields[field];
         if (source === null) return null;
         const escape: Escape = ESCAPES[field];
-        return renderTemplate(source, (name) => escape(values.get(name) ?? ''));
+        return renderTemplate(source, (name) => {
+          const value = values.get(name) ?? '';
+          return typeof value === 'string' ? escape(value) : renderBlock(field, value, escape);
+        });
       };
       const required = (field: TextField): string => {
         const text = fill(field);

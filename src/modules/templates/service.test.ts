@@ -257,3 +257,127 @@ describe('templateChannels', () => {
     expect([...templateChannels(version({ smsText: null }))]).toEqual(['email', 'inapp']);
   });
 });
+
+describe('link and list variables (T3.3)', () => {
+  const blocks = version({
+    variables: [
+      { name: 'mensagem', type: 'string' },
+      { name: 'acao', type: 'link' },
+      { name: 'detalhes', type: 'list', required: false },
+    ],
+    smsText: '{{mensagem}} {{acao}} {{detalhes}}',
+    emailSubject: 'Aviso',
+    emailText: '{{mensagem}}\n\n{{detalhes}}\n\n{{acao}}',
+    emailHtml: '<p>{{mensagem}}</p>{{detalhes}}{{acao}}',
+    inappTitle: null,
+    inappBody: '{{mensagem}}\n{{acao}}',
+    inappLink: null,
+  });
+  const given = {
+    mensagem: 'Linha 1\nLinha <2>',
+    acao: { text: 'Pagar & sair', url: 'https://govpay.gov.st/p?a=1&b=2' },
+    detalhes: [
+      { label: 'Referência', value: 'GP-42' },
+      { label: 'Valor', value: '<b>1 500</b>' },
+    ],
+  };
+
+  it('renders a button and a table in e-mail HTML, escaped, with line breaks as <br>', async () => {
+    const { email } = await service.render(blocks, given, ['email']);
+    expect(email?.html).toContain('<p>Linha 1<br>\nLinha &lt;2&gt;</p>');
+    expect(email?.html).toContain('href="https://govpay.gov.st/p?a=1&amp;b=2"');
+    expect(email?.html).toContain('>Pagar &amp; sair</a>');
+    expect(email?.html).toContain('background-color:#0B2559');
+    expect(email?.html).toContain('>Referência</td>');
+    expect(email?.html).toContain('>&lt;b&gt;1 500&lt;/b&gt;</td>');
+    expect(email?.html).not.toContain('<b>1 500</b>');
+  });
+
+  it('renders text lines elsewhere', async () => {
+    const content = await service.render(blocks, given, ['sms', 'email', 'inapp']);
+    expect(content.email?.text).toBe(
+      'Linha 1\nLinha <2>\n\nReferência: GP-42\nValor: <b>1 500</b>\n\n' +
+        'Pagar & sair: https://govpay.gov.st/p?a=1&b=2',
+    );
+    expect(content.sms?.text).toBe(
+      'Linha 1 Linha <2> Pagar & sair: https://govpay.gov.st/p?a=1&b=2 ' +
+        'Referencia: GP-42; Valor: <b>1 500</b>',
+    );
+    expect(content.inapp?.body).toBe(
+      'Linha 1\nLinha <2>\nPagar & sair: https://govpay.gov.st/p?a=1&b=2',
+    );
+  });
+
+  it('leaves an optional list out when it is not given', async () => {
+    const { email } = await service.render(blocks, { mensagem: 'Olá', acao: given.acao }, [
+      'email',
+    ]);
+    expect(email?.html).not.toContain('<td width="40%"');
+  });
+
+  it.each([
+    ['acao', { text: 'Pagar', url: 'http://govpay.gov.st/p' }],
+    ['acao', { text: 'Pagar', url: 'javascript:alert(1)' }],
+    ['acao', { text: 'Pagar', url: 'https://user:pw@govpay.gov.st/' }],
+    ['acao', { text: '', url: 'https://govpay.gov.st/p' }],
+    ['acao', { text: 'Pa\ngar', url: 'https://govpay.gov.st/p' }],
+    ['acao', { text: 'Pagar', url: 'https://govpay.gov.st/p', extra: 1 }],
+    ['acao', 'https://govpay.gov.st/p'],
+    ['detalhes', []],
+    ['detalhes', [{ label: 'A' }]],
+    ['detalhes', [{ label: 'A', value: 1 }]],
+    ['detalhes', Array.from({ length: 31 }, () => ({ label: 'A', value: 'B' }))],
+    ['detalhes', { label: 'A', value: 'B' }],
+  ])('refuses %s = %j', async (name, value) => {
+    const values = { ...given, [name]: value } as never;
+    await expect(service.render(blocks, values, ['email'])).rejects.toMatchObject({
+      errors: [expect.objectContaining({ pointer: `/variables/${name}` })],
+    });
+  });
+
+  it('may not be used in the subject, the in-app title or the in-app link', () => {
+    const problems = validateTemplateVersion({
+      variables: [{ name: 'acao', type: 'link' }],
+      smsText: null,
+      emailSubject: 'Ver {{acao}}',
+      emailText: '{{acao}}',
+      emailHtml: null,
+      inappTitle: '{{acao}}',
+      inappBody: 'x',
+      inappLink: 'https://govpay.gov.st/{{acao}}',
+    });
+    expect(problems.map((p) => p.field)).toEqual(['emailSubject', 'inappTitle', 'inappLink']);
+  });
+});
+
+describe('example values (T3.3)', () => {
+  const definition: TemplateDefinition = {
+    variables: [],
+    smsText: '{{a}}',
+    emailSubject: null,
+    emailText: null,
+    emailHtml: null,
+    inappTitle: null,
+    inappBody: null,
+    inappLink: null,
+  };
+
+  it('accepts an example of the declared type', () => {
+    expect(
+      validateTemplateVersion({
+        ...definition,
+        variables: [{ name: 'a', type: 'money', example: '1500.50' }],
+      }),
+    ).toEqual([]);
+  });
+
+  it('refuses one that is not', () => {
+    const problems = validateTemplateVersion({
+      ...definition,
+      variables: [{ name: 'a', type: 'date', example: '31/12/2026' }],
+    });
+    expect(problems).toHaveLength(1);
+    expect(problems[0]?.field).toBe('variables');
+    expect(problems[0]?.detail).toContain('O exemplo de «a» não serve');
+  });
+});

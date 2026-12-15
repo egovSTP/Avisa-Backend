@@ -1,4 +1,4 @@
-# 0006. Hourly e-mail rate: a gate before the fetch, a sliding window, a priority reserve
+# 0007. Hourly e-mail rate: a gate before the fetch, a sliding window, a priority reserve
 
 - Status: accepted
 - Date: 2026-12-14

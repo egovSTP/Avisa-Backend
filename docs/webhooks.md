@@ -26,6 +26,12 @@ inicial `queued` não gera webhook (já vem na resposta 202 do `POST /notificati
 Nem todos os canais confirmam a entrega: uma SMS pode ficar em `sent` se a operadora não enviar
 a confirmação.
 
+O email também fica em `sent`: o servidor de email não confirma a entrega. Passa a `failed` se a
+mensagem for devolvida (bounce), com `errorCode` `BOUNCE_<estado>`, por exemplo `BOUNCE_5.1.1`
+(a caixa de correio não existe). Um endereço com devoluções definitivas fica suprimido: um pedido
+seguinte para ele é aceite (202), mas o canal email falha logo, com `errorCode`
+`EMAIL_SUPPRESSED`, e recebe o webhook dessa falha.
+
 ## Para onde vai
 
 Para o `callbackUrl` indicado no pedido `POST /notifications`, se o indicou; senão, para o

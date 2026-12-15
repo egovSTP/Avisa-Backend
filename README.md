@@ -24,9 +24,9 @@ Rules and conventions for anyone working here (people and Claude Code) are in
 ```sh
 npm ci
 cp infra/.env.example infra/.env   # choose local passwords
-npm run infra:up                   # PostgreSQL, Mailpit, Unitel simulator
+npm run infra:up                   # PostgreSQL, Mailpit, Unitel simulator, Keycloak
 npm run infra:smoke                # check that all three answer
-cp .env.example .env      # then adjust the values (the database URLs must match infra/.env)
+cp .env.example .env      # set SESSION_SECRET; the database URLs must match infra/.env
 npm run db:migrate        # apply the migrations, as avisa_migrator
 npm run dev               # API process, restarts on change
 npm run dev:worker        # worker process, restarts on change
@@ -70,7 +70,7 @@ npm run infra:reset                # stop and wipe the database volume (then inf
 | Unitel simulator | 4010                  | Fake Unitel A2P SMS API, from `tools/unitel-sim`                |
 
 Every port can be changed in `infra/.env` (`POSTGRES_PORT`, `MAILPIT_SMTP_PORT`,
-`MAILPIT_UI_PORT`, `UNITEL_SIM_PORT`), for example when another project already uses 5432. Keep `DATABASE_URL` in the root `.env` in step with it.
+`MAILPIT_UI_PORT`, `UNITEL_SIM_PORT`, `KEYCLOAK_PORT`), for example when another project already uses 5432. Keep `DATABASE_URL` in the root `.env` in step with it.
 
 ### Database roles
 
@@ -132,6 +132,11 @@ Change its behaviour while it runs, without a restart:
 curl -X PATCH http://localhost:4010/admin/behaviour -H 'content-type: application/json' \
   -d '{"sendMode":"code","responseCode":-100}'
 
+# Accept, but answer 70001 "Queued for later delivery", as Unitel does for a phone that
+# cannot take the SMS at the time (Avisa: sent, waiting for confirmation)
+curl -X PATCH http://localhost:4010/admin/behaviour -H 'content-type: application/json' \
+  -d '{"sendMode":"later"}'
+
 # Check the accounts and the caller's IP, like Unitel: a wrong token gets -2, another IP -100
 curl -X PATCH http://localhost:4010/admin/behaviour -H 'content-type: application/json' \
   -d '{"sendMode":"ok","accounts":{"c1":"t"},"allowedIps":["10.0.0.5"]}'
@@ -180,27 +185,47 @@ browse every endpoint, its request and response shapes and its errors. To try
 production unless `API_DOCS_ENABLED=true`. It only shows the public document; calls made
 from it are authenticated like any other.
 
-**Authentication** ([src/auth](src/auth), [ADR 0004](docs/adr/0004-how-identity-reaches-avisa.md))
-has two ways in, and each feature declares one as its `access`:
+**Authentication** ([src/auth](src/auth), [ADR 0004](docs/adr/0004-how-identity-reaches-avisa.md),
+[ADR 0006](docs/adr/0006-avisa-frontend-login-bff.md)) has two ways in, and each feature
+declares one as its `access`:
 
-| `access`   | Routes           | Credential                                                     |
-| ---------- | ---------------- | -------------------------------------------------------------- |
-| `pdi`      | `/notifications` | `X-API-Key`: the system's Avisa API key, through the PDI       |
-| `frontend` | `/admin`, `/me`  | `Authorization: Bearer` with the user's Autentica access token |
+| `access`   | Routes           | Credential                                                       |
+| ---------- | ---------------- | ---------------------------------------------------------------- |
+| `pdi`      | `/notifications` | `X-API-Key`: the system's Avisa API key, through the PDI         |
+| `frontend` | `/admin`, `/me`  | The `__Host-avisa-session` cookie Avisa set at login (plus CSRF) |
+
+**Avisa-Frontend login** ([src/modules/auth](src/modules/auth), ADR 0006). Avisa is the
+confidential OIDC client of Autentica and keeps the session in `user_sessions`; the
+browser only holds an opaque cookie. Avisa-Frontend proxies its `/api/*` to this API, so
+the browser sees one origin:
+
+| Route                           | What it does                                                          |
+| ------------------------------- | --------------------------------------------------------------------- |
+| `GET /auth/login?returnTo=`     | Redirects to Autentica (code + PKCE S256), with a signed login cookie |
+| `GET /auth/callback`            | Checks state and tokens, creates the session, back to `returnTo`      |
+| `GET /auth/me`                  | Name, e-mail, institution and profiles of the session (401 without)   |
+| `POST /auth/logout`             | Ends the session; returns `{logoutUrl}` to end Autentica's session    |
+| `POST /auth/backchannel-logout` | Autentica, server to server: ends the sessions of that `sid` or `sub` |
+
+State-changing requests with the session cookie need `Origin` equal to `FRONTEND_URL` (or
+`Sec-Fetch-Site: same-origin`) and `X-Requested-With: XMLHttpRequest`. The login is off
+(503) until `FRONTEND_URL`, `AUTENTICA_CLIENT_SECRET` and `SESSION_SECRET` are set.
 
 The authenticator puts a typed principal on `req.principal`: `{kind: 'system',
 systemId, institutionId, apiKeyPrefix}` or `{kind: 'user', userId, roles,
 institutionId}`. Guards (`requireSystem()`, `requireUser()`, `requireAdmin(roles)`,
 `requireInstitutionManager(roles)`) answer 403. Header names, the Autentica issuer and
 client, claim names and role names are configuration (the `API_KEY_HEADER`, `PDI_*`,
-`AUTENTICA_*` and `AUTH_*` variables in `.env.example`). Tests use real keys held in
-memory and mint Autentica tokens with a local key pair; see
-[tests/support/auth.ts](tests/support/auth.ts).
+`AUTENTICA_*`, `SESSION_*` and `AUTH_*` variables in `.env.example`). Tests use real keys
+held in memory, mint Autentica tokens with a local key pair and fake Autentica's OIDC
+endpoints; see [tests/support/auth.ts](tests/support/auth.ts) and
+[tests/support/sessions.ts](tests/support/sessions.ts).
 
 **API keys.** A system gets its key from Avisa, then registers on the PDI as usual;
 WSO2 checks its PDI token and passes the call on with the key. Avisa stores only the
-key's SHA-256 hash and a public prefix (`avisa_` and 8 characters). Until the admin API
-(T4.1) exists, use the CLI (in the container image: `node dist/cli/api-keys.js`):
+key's SHA-256 hash and a public prefix (`avisa_` and 8 characters). Admins issue and
+revoke keys in the admin API (`/admin/systems/{id}/api-keys`), or with the CLI (in the
+container image: `node dist/cli/api-keys.js`):
 
 ```sh
 npm run api-keys -- issue govpay "produção" --expires 2027-12-31   # prints the key once
@@ -252,7 +277,32 @@ curl -X POST "$AVISA/notifications" -H "X-API-Key: $KEY" -H "Idempotency-Key: go
 - SMS usage is counted in `sms_usage_daily` per UTC day, system, institution and Sender
   ID (one Unitel account each), in the transaction that moves the delivery to `sent`:
   messages and parts. A failed or retried SMS is not counted; a delivered one is not
-  counted twice.
+  counted twice. E-mails are counted the same way in `usage_daily.emails`, when the SMTP
+  server accepts them.
+
+**Limits per system** (T4.2, [src/modules/usage/limits.ts](src/modules/usage/limits.ts)).
+`POST /notifications` checks four limits in the transaction that stores the notification,
+after writing it and before enqueueing it. Over one, it answers 429 problem+json with
+`Retry-After`, and `limit` names which one (`requests-per-minute`,
+`messages-per-recipient-per-hour`, `sms-parts-per-day`, `emails-per-day`). The whole
+transaction rolls back: nothing is stored and nothing counts.
+
+- Each limit is the system's own (admin API: `requestsPerMinuteLimit`,
+  `recipientHourlyLimit`, `smsDailyLimit`, `emailDailyLimit`), or `LIMIT_*` from the
+  configuration when null.
+- The two windows slide (the last 60 s, the last hour) and are counted from
+  `notifications`. A repeated request (same idempotency key) writes no row, so it never
+  counts, even at the limit. Per recipient, any one of phone, e-mail or user id matching
+  counts.
+- The daily limits (UTC) add what was sent today (`sms_usage_daily` over all the system's
+  senders, `usage_daily.emails`) to what is still queued (`usage_pending`, kept by a
+  trigger on `deliveries`). Without the queued part, a burst would pass before the
+  workers sent the first. A daily limit applies only to a request that uses its channel.
+- Several API instances: each request takes a PostgreSQL advisory lock for its system
+  first, so a system's requests decide one at a time. Other systems are not held up.
+- Reaching 80% and 100% of a daily limit logs a warning, `alert: "usage-limit"`, with
+  `limit`, `percent`, `used` and `max`, for monitoring (T4.4).
+- Admin test sends have their own limit and do not count here.
 
 **Templates** ([src/modules/templates](src/modules/templates)). A template version is
 immutable: its declared variables and its content per channel (SMS text; e-mail subject,
@@ -263,18 +313,37 @@ text and HTML; in-app title, body and an optional link).
   about sixty lines, instead of a Mustache library, whose extra features are exactly what
   we refuse.
 - Variables are declared with a type, `[{"name": "valor", "type": "money"}]`: `string`
-  (default), `number`, `date` (`2026-12-14`, or a date-time with its offset) or `money`
-  (dobras, at most two decimals). Values are shown as in São Tomé and Príncipe:
-  `14/12/2026`, `1 500,00 STN`. A missing, mistyped or undeclared variable gives one 400
-  with a pointer per variable; a required variable is required only by the channels that
-  use it.
-- Values are made safe per channel: HTML-escaped in e-mail HTML, percent-encoded in the
+  (default), `number`, `date` (`2026-12-14`, or a date-time with its offset), `money`
+  (dobras, at most two decimals), `link` (`{"text": "Pagar agora", "url": "https://…"}`)
+  or `list` (`[{"label": "Referência", "value": "GP-42"}]`, 1 to 30 rows). Values are shown
+  as in São Tomé and Príncipe: `14/12/2026`, `1 500,00 STN`. Avisa renders `link` and
+  `list` itself: a button and a table in e-mail HTML, `text: url` and `label: value` lines
+  elsewhere; they cannot go in a subject, an in-app title or link. A declaration may carry
+  an `example` of its type, for previews and test sends. A missing, mistyped or
+  undeclared variable gives one 400 with a pointer per variable; a required variable is
+  required only by the channels that use it.
+- Values are made safe per channel: HTML-escaped in e-mail HTML (line breaks become
+  `<br>`), percent-encoded in the
   in-app link (whose `https://` origin is fixed by the template), and stripped of control
   characters everywhere, with no line breaks in a subject, a title or an SMS.
 - Templates are created by the admin API (T4.1), which checks each version with
   `validateTemplateVersion()`. Until then, `npm run templates:seed -- <system>` adds two
   examples to a system outside production: `ordem-pagamento` (SMS) and
   `recibo-pagamento` (e-mail).
+- A version is a draft until published (`template_versions.published_at`): drafts are
+  never used for notifications, by number or as "the latest".
+- **Ready-to-use e-mail templates** (T3.3): `aviso-simples` (title and message),
+  `pedido-de-acao` (message, deadline, a button) and `comprovativo` (message, a table of
+  details, an optional button). They are base templates, without a system
+  (`templates.system_id IS NULL`), created by a migration from
+  [base-templates.ts](src/modules/templates/base-templates.ts) (`npm run templates:base-sql`
+  writes that SQL) and read-only for `avisa_app` (row-level security). They are never sent
+  as they are: `copyBaseTemplate()` ([copy.ts](src/modules/templates/copy.ts), exposed by
+  T4.1) copies one into a system as its own template, version 1 as a draft, with
+  `based_on_template_id`; later changes to the base do not reach the copy.
+- `npm run email:preview -- [--system GovPay] [--logo https://…/logo.png] [--reply-to]`
+  writes every base and example e-mail template, with its examples and in the common
+  layout, to `tmp/` (`tmp/index.html` lists them).
 
 **pg-boss and readiness.** The API starts pg-boss with `migrate: false` and
 `createSchema: false`: the runtime role `avisa_app` has data privileges only. The
@@ -341,10 +410,21 @@ stored on the delivery. `SMTP_DEFAULT_FROM` is a last resort, used only if the d
 has no default sender at all.
 
 - From: `"<System display name>" <sender address>`; Reply-To: `systems.email_reply_to`, if set.
+- Return-Path (the SMTP envelope sender): `SMTP_RETURN_PATH`, `bounces@avisa.gov.st` by
+  default, so that bounces reach the mailbox the bounce job reads. `sender` keeps each
+  e-mail's From address instead, for an SMTP server that refuses any other.
 - Always an HTML and a text part (the missing one is made from the other), a Message-ID
   `<delivery id>@avisa.gov.st` that is the same on every attempt and becomes the provider
   reference, and the headers `Auto-Submitted: auto-generated`,
   `X-Auto-Response-Suppress: All` and `X-Avisa-Notification: <notification id>`.
+- **The common layout** ([layout.ts](src/channels/email/layout.ts), T3.3) frames every
+  e-mail, from a template or raw text: the system's name (and `systems.email_logo_url`,
+  https, if set) at the top, Avisa's footer "Enviado pelo Avisa, o serviço de
+  notificações do Governo de São Tomé e Príncipe." and "Não responda a este email." (or,
+  with a Reply-To, that replies reach the system). Tables and inline CSS, at most 600 px,
+  readable without images; navy `#0B2559` for headings and buttons, text `#0F172A` on
+  white. Templates hold only the body; a raw `text.emailHtml` that is a whole document is
+  reduced to its `<body>`.
 
 | SMTP answer                              | Outcome  | Error code                         |
 | ---------------------------------------- | -------- | ---------------------------------- |
@@ -360,7 +440,7 @@ has no default sender at all.
 A refused login is retried rather than failed because it is Avisa's configuration, not
 the message: every e-mail would fail the same way until someone fixes it.
 
-**Hourly e-mail rate (T3.2, [ADR 0006](docs/adr/0006-email-rate-limit.md)).** SiteGround,
+**Hourly e-mail rate (T3.2, [ADR 0007](docs/adr/0007-email-rate-limit.md)).** SiteGround,
 INIC's mail hosting, caps outgoing e-mail per hosted site and per hour (400 or 800, every
 recipient counted) and refuses mail above it. Avisa stays below that cap, summed over every
 worker instance:
@@ -393,7 +473,7 @@ start and refuses one that leaves no room for an e-mail.
   `effective` for a full hour it logs `alert: 'email-backlog'`: the hourly cap is too small
   for the load.
 
-**High-priority templates.** Until the admin API (T4.1) can set it, flag a template with SQL:
+**High-priority templates.** The admin API (T4.1) does not set this flag yet; flag a template with SQL:
 
 ```sql
 UPDATE templates SET high_priority = true WHERE system_id = '<system id>' AND key = '<template key>';
@@ -427,6 +507,31 @@ content. T4.4 folds them into `/metrics`. Never expose the worker port outside t
 **Deploying a change to the e-mail worker.** Workers from before T3.2 still run pg-boss
 `work()` on `deliver-email`, ungated: during a rolling deploy they would send past the
 hourly budget. Stop the old workers before the new ones start.
+**Bounces and the suppression list** (T3.3). SMTP never proves delivery, so an e-mail
+stays `sent` unless a bounce comes back. With `BOUNCE_IMAP_HOST` set, the worker reads the
+bounces mailbox over IMAPS every `BOUNCE_POLL_INTERVAL_SECONDS` (one worker at a time: a
+PostgreSQL advisory lock), with [imapflow](https://imapflow.com) and
+[mailparser](https://nodemailer.com/extras/mailparser/):
+
+- Each message is parsed as a DSN (RFC 3464, [dsn.ts](src/modules/bounces/dsn.ts)) and
+  matched to its delivery by the original Message-ID, else `X-Avisa-Notification`. The
+  DSN must name that delivery's recipient, or it is not believed.
+- `Action: failed` fails the delivery (`sent` -> `failed`) with `BOUNCE_<status>` (e.g.
+  `BOUNCE_5.1.1`) and the DSN status as provider status, with its webhook; a 4.x.x the
+  server gave up on too. `delayed` is recorded and the status stays. Every report is kept
+  in `email_bounces` (the remote server's words with addresses masked), once.
+- A hard bounce (5.x.x) suppresses the address: at once for 5.1.x (no such mailbox or
+  domain; not 5.1.7/5.1.8, which are about Avisa's sender), otherwise after
+  `BOUNCE_SUPPRESS_AFTER` (3) hard bounces in `BOUNCE_SUPPRESS_WINDOW_DAYS` (30).
+- A request to a suppressed address is still accepted (202), but its e-mail delivery
+  fails at once with `EMAIL_SUPPRESSED` (with its webhook) and is never queued; the other
+  channels go ahead. Admins remove an address from the list (T4.1); bounces before the
+  removal no longer count.
+- Processed bounces are moved to `BOUNCE_IMAP_PROCESSED_FOLDER`, anything else (auto
+  replies, read receipts, reports about nothing of ours) to `BOUNCE_IMAP_IGNORED_FOLDER`.
+  Nothing is deleted. A message whose handling fails stays for the next run.
+
+Without `BOUNCE_IMAP_HOST` no bounce is read, and e-mails stay `sent`.
 
 **Worker health.** The worker serves `/health/live` and `/health/ready` on
 `WORKER_HEALTH_PORT` (default 4001): database, queue and, with SMTP, the login (connect,
@@ -470,13 +575,66 @@ parts?}`, never content or recipient, with `Avisa-Event-Id` (the dispatch id) an
 
 Secrets are generated by Avisa, shown once and stored encrypted (AES-256-GCM) with
 `WEBHOOK_SECRETS_KEY`; without that key the worker sends no webhook (they wait in the
-queue). Until the admin API (T4.1), issue them from the command line:
+queue). Admins issue and rotate them in the admin API
+(`/admin/systems/{id}/webhook-secrets`), or from the command line:
 
 ```sh
 npm run webhook-secrets -- issue govpay                    # first secret, printed once
 npm run webhook-secrets -- rotate govpay --grace-hours 24  # new one; the old signs 24 h more
 npm run webhook-secrets -- list govpay
 npm run webhook-secrets -- revoke whsec_AbCdEfGh            # stops signing at once
+```
+
+**The admin API** (T4.1, [src/modules/admin](src/modules/admin), tag `admin` in the
+OpenAPI document; not published on the PDI) is what the Avisa dashboard uses, with the
+session cookie. Two profiles, from the Autentica roles `AUTH_ROLE_ADMIN` and
+`AUTH_ROLE_INSTITUTION_MANAGER`:
+
+- **Admin** (INIC): everything, in every institution.
+- **Institution manager**: reads the systems, API keys, webhook secrets and notifications
+  of their own institution (the `InstitutionId` claim; another institution's answer 404),
+  and manages its templates. Senders, limits, keys and secrets are admin-only (403).
+  Every query is scoped in SQL, not only in the route.
+
+| Routes under `/admin`                                     | What for                                                        |
+| --------------------------------------------------------- | --------------------------------------------------------------- |
+| `GET /me`                                                 | Profile, institution, whether test sends are possible           |
+| `/institutions` (`POST /institutions/sync`)               | The cached Institutions API; its default e-mail sender          |
+| `/systems`, `/systems/{id}/sms-senders/{smsSenderId}`     | Systems, their senders, limits and effective e-mail sender      |
+| `/systems/{id}/api-keys`, `/systems/{id}/webhook-secrets` | Issue (shown once), list, revoke, rotate (with a grace period)  |
+| `/sms-senders`, `/email-senders`, `/settings/...`         | Senders and Avisa's default e-mail sender                       |
+| `/templates`, `/base-templates`                           | Drafts, versions, publish, preview, test send, copy a base      |
+| `POST /email-suppressions/search` and `/remove`           | The suppression list                                            |
+| `POST /notifications/search`, `GET /notifications/{id}`   | Search (no content; recipients masked) and events               |
+| `GET /usage?from&to&groupBy=institution\|system\|sender`  | Usage report (SMS, parts, e-mails); CSV with `Accept: text/csv` |
+
+Every write adds a row to `admin_audit_log` in its own transaction. Recipient and
+suppressed addresses travel in request bodies, never in URLs. A test send goes only to
+the person's own e-mail from Autentica (there is no phone number in the token, so no SMS
+test), through the normal queue, flagged `is_test`, with no webhook, at most
+`ADMIN_TEST_SEND_DAILY_LIMIT` per person per day (UTC).
+
+**Institutions** come from the Institutions API through the PDI
+(`INSTITUTION_API_URL`): a bearer token from Autentica (client credentials with
+`PDI_CONSUMER_KEY` and `PDI_CONSUMER_SECRET`) plus `INSTITUTION_API_KEY`. The worker
+refreshes the cache on `INSTITUTION_SYNC_CRON` (UTC, default 02:00); an admin can refresh
+it at once. Avisa never creates or edits an institution: one no longer listed becomes
+`inactive`, and an empty answer changes nothing. Without the three credentials, the
+refresh is off (503) and the worker logs a warning.
+
+**Bootstrap** before anyone can sign in to the dashboard, with `npm run admin` (in the
+container image: `node dist/cli/admin.js`). Writes are audited as `cli:<os user>`:
+
+```sh
+npm run admin -- institutions sync
+npm run admin -- institutions list --search finanças
+npm run admin -- system create govpay --display-name GovPay --institution <id>
+npm run admin -- sms-sender add GOVPAY
+npm run admin -- sms-sender assign GOVPAY govpay --default
+npm run admin -- email-sender add financas@avisa.gov.st --credential-ref SMTP_FINANCAS --display-name "Finanças"
+npm run admin -- email-sender default noreply@avisa.gov.st
+npm run admin -- email-sender override govpay financas@avisa.gov.st   # or: none
+npm run admin -- system show govpay
 ```
 
 **Errors** are RFC 9457 `application/problem+json`, with titles and details in pt-PT:
@@ -560,6 +718,7 @@ Integration tests need Docker: they start their own PostgreSQL 19 with Testconta
 | `openapi:export`            | Write the OpenAPI document to `dist/openapi.json` (no database needed)  |
 | `pgboss:sql`                | Print pg-boss's install or upgrade SQL, for a migration                 |
 | `templates:seed`            | Add the two example templates to a system (not in production)           |
+| `admin`                     | Bootstrap: institutions sync, first systems and senders (audited)       |
 | `webhook-secrets`           | Issue, rotate, list and revoke a system's webhook signing secrets       |
 | `senders:seed`              | Add the `UNITEL_SENDERS` Sender IDs; `-- --system <name>` assigns them  |
 | `db:migrate`                | Apply pending migrations (`prisma migrate deploy`, as avisa_migrator)   |
@@ -578,14 +737,14 @@ src/
   server.ts        API entry point: wiring, listen, graceful shutdown
   worker.ts        worker entry point
   config/          environment validation (env.ts)
-  cli/             operator commands (api-keys.ts, seed-templates.ts, webhook-secrets.ts)
+  cli/             operator commands (admin.ts, api-keys.ts, seed-templates.ts, webhook-secrets.ts)
   http/            errors (AppError), problem+json, OpenAPI, zod with pt-PT messages
   logging/         winston logger, request context, redaction
   modules/<feature>/{routes,service,repository,schemas}.ts
   channels/sms|email|inapp/
   queue/           pg-boss setup and job definitions
   db/              Prisma client and repositories (the only place allowed to import it)
-  auth/            authentication: system API keys, Autentica tokens, principal, guards
+  auth/            authentication: system API keys, sessions, OIDC client, principal, guards
   middleware/      request id, request log, validate(), 404 and error handler
 tests/
   integration/     *.int.test.ts against real services (supertest, Testcontainers)

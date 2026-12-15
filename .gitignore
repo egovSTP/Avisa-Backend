@@ -14,3 +14,6 @@ src/db/generated/
 
 .DS_Store
 Thumbs.db
+
+# Local previews (npm run email:preview).
+tmp/

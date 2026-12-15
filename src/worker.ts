@@ -18,11 +18,20 @@
  * handler is not worked, and its jobs wait in the queue.
  *
  * E-mail is sent at most EMAIL_RATE_LIMIT_PER_HOUR × EMAIL_RATE_SAFETY_MARGIN per hour,
- * summed over every worker instance (T3.2, ADR 0006): the deliver-email queue has no
+ * summed over every worker instance (T3.2, ADR 0007): the deliver-email queue has no
  * pg-boss work() worker but its own fetch loops (src/queue/email-worker.ts), which take a
  * job only when the rate gate (src/channels/email/rate-gate.ts) grants a send slot. Every
  * 5 minutes a check warns (alert email-backlog) if the e-mails waiting have stayed above
  * the hourly budget for a full hour.
+ *
+ * Bounces (T3.3): when BOUNCE_IMAP_HOST is set, the bounce job reads the bounces mailbox
+ * every BOUNCE_POLL_INTERVAL_SECONDS (one worker at a time: an advisory lock) and fails
+ * the e-mails that bounced; hard bounces suppress the address. Without it e-mail stays
+ * sent, as SMTP gives no proof either way.
+ *
+ * Institutions (T4.1): when INSTITUTION_API_KEY, PDI_CONSUMER_KEY and PDI_CONSUMER_SECRET
+ * are set, a pg-boss schedule (INSTITUTION_SYNC_CRON, UTC) refreshes the institutions
+ * cache from the Institutions API.
  *
  * Health: /health/live and /health/ready on WORKER_HEALTH_PORT (database, queue, and the
  * SMTP login when e-mail is real). The SMTP login is also checked once at start; a failure
@@ -36,6 +45,7 @@
  * pg-boss stops: settling their jobs needs pg-boss and the pool.
  */
 import { startEmailBacklogCheck, type EmailBacklogCheck } from './channels/email/backlog-check.js';
+import { imapBounceMailbox } from './channels/email/bounce-mailbox.js';
 import { smtpCheck } from './channels/email/health.js';
 import { emailRateBudget } from './channels/email/rate-budget.js';
 import { emailRateGate, type EmailRateGate } from './channels/email/rate-gate.js';
@@ -45,11 +55,15 @@ import { fakeChannelHandlers } from './channels/fake.js';
 import type { ChannelHandlers } from './channels/handler.js';
 import { createUnitelClient, type UnitelClient } from './channels/sms/unitel-client.js';
 import { unitelSmsHandler } from './channels/sms/unitel-handler.js';
+import { parseBounceConfig, type BounceConfig } from './config/bounces.js';
 import { EnvValidationError, loadEnvOrExit, type Env } from './config/env.js';
 import { parseSmtpConfig, type SmtpConfig } from './config/smtp.js';
 import { parseUnitelConfig, type UnitelConfig } from './config/unitel.js';
 import { createPool, databaseCheck } from './db/pool.js';
 import { createLogger, type Logger } from './logging/logger.js';
+import { bounceJob, type BounceJob } from './modules/bounces/job.js';
+import { bounceProcessor } from './modules/bounces/processor.js';
+import { deliveryConfirmation } from './modules/deliveries/confirmation.js';
 import { deliveryEventBus } from './modules/deliveries/events.js';
 import { deliveryMetrics } from './modules/deliveries/metrics.js';
 import { deliveryProcessor } from './modules/deliveries/processor.js';
@@ -63,6 +77,12 @@ import { pgWebhookRepository } from './modules/webhooks/repository.js';
 import { parseMasterKey } from './modules/webhooks/secrets.js';
 import { httpWebhookSender } from './modules/webhooks/sender.js';
 import { createQueueRuntime, queueCheck } from './queue/boss.js';
+import { startInstitutionSync } from './queue/institution-sync-worker.js';
+import {
+  institutionApiClient,
+  institutionApiConfigFromEnv,
+} from './modules/institutions/client.js';
+import { institutionSync } from './modules/institutions/sync.js';
 import type { DeliveryChannel } from './queue/delivery-queue.js';
 import { startDeliveryWorkers, type DeliveryWorkerConfig } from './queue/delivery-workers.js';
 import { startEmailWorker, type EmailWorker } from './queue/email-worker.js';
@@ -75,6 +95,8 @@ import { stopFetching } from './queue/worker-shutdown.js';
  * (EMAIL_STOP_TIMEOUT_MS), then up to 10 s for pg-boss's own workers (boss.ts).
  */
 const SHUTDOWN_TIMEOUT_MS = 25_000;
+/** How often the worker records the unconfirmed deliveries now due (T2.3). */
+const CONFIRMATION_SWEEP_INTERVAL_MS = 5 * 60_000;
 
 const env = loadEnvOrExit();
 const logger = createLogger({ level: env.LOG_LEVEL, service: 'avisa-worker' });
@@ -186,6 +208,10 @@ if (emailWorked) {
     cooldownMinutes: env.EMAIL_RATE_COOLDOWN_MINUTES,
   });
 }
+const bounces: BounceConfig | null = loadOrExit(() => parseBounceConfig(process.env, env.NODE_ENV));
+if (bounces === null && smtp !== null) {
+  logger.warn('BOUNCE_IMAP_HOST is not set: bounces are not read and e-mails stay sent');
+}
 
 // Every job holds one connection for its run (the delivery's row lock), plus a few spare.
 // Each e-mail loop also takes one for its reservations (and for a throttled job's
@@ -196,6 +222,10 @@ const connections =
   Object.values(config.channels).reduce((sum, c) => sum + c.concurrency, 0) +
   (emailWorked ? env.DELIVERY_EMAIL_CONCURRENCY : 0) +
   (webhooksEnabled ? env.WEBHOOK_CONCURRENCY : 0) +
+  // The bounce job: its advisory lock, and the transaction of the bounce it handles.
+  (bounces === null ? 0 : 2) +
+  // The institutions sync (T4.1): one transaction at a time.
+  1 +
   2;
 const pool = createPool({
   databaseUrl: env.DATABASE_URL,
@@ -207,7 +237,8 @@ const queue = createQueueRuntime({
   databaseUrl: env.DATABASE_URL,
   applicationName: 'avisa-worker-queue',
   logger,
-  boss: { supervise: true },
+  // schedule: the cron of the institutions sync (T4.1).
+  boss: { supervise: true, schedule: true },
 });
 
 const events = deliveryEventBus(logger);
@@ -219,22 +250,64 @@ const maxAttempts = {
 };
 const webhookRepository = pgWebhookRepository();
 const webhookQueue = pgBossWebhookQueue(queue);
+const stateMachine = deliveryStateMachine({
+  pool,
+  events,
+  metrics,
+  logger,
+  // Recorded even while webhooks are disabled: they wait for WEBHOOK_SECRETS_KEY.
+  inTransaction: [webhookRecorder(webhookRepository, webhookQueue)],
+});
 const processor = deliveryProcessor({
   pool,
   repository: pgDeliveryRepository(),
-  stateMachine: deliveryStateMachine({
-    pool,
-    events,
-    metrics,
-    logger,
-    // Recorded even while webhooks are disabled: they wait for WEBHOOK_SECRETS_KEY.
-    inTransaction: [webhookRecorder(webhookRepository, webhookQueue)],
-  }),
+  stateMachine,
   handlers,
   metrics,
   logger,
   maxAttempts,
+  // Only SMS waits for proof: SMTP gives none, in-app is delivered at once.
+  confirmationWindowMs: { sms: env.DELIVERY_CONFIRMATION_WINDOW_HOURS * 3_600_000 },
 });
+const confirmation = deliveryConfirmation({ pool, stateMachine, logger });
+
+/** Unconfirmed deliveries: safe with several workers (SKIP LOCKED); a failure waits for the next. */
+function sweepUnconfirmed(): void {
+  confirmation.sweepUnconfirmed().catch((error: unknown) => {
+    logger.error('confirmation sweep failed', { error });
+  });
+}
+const confirmationSweep = setInterval(sweepUnconfirmed, CONFIRMATION_SWEEP_INTERVAL_MS);
+confirmationSweep.unref();
+
+let bounceReader: BounceJob | undefined;
+if (bounces !== null) {
+  bounceReader = bounceJob({
+    pool,
+    mailbox: imapBounceMailbox(bounces),
+    processor: bounceProcessor({
+      pool,
+      stateMachine,
+      logger,
+      messageIdDomain: smtp?.messageIdDomain ?? 'avisa.gov.st',
+      suppressAfter: bounces.suppressAfter,
+      windowDays: bounces.windowDays,
+    }),
+    logger,
+    intervalMs: bounces.pollIntervalSeconds * 1_000,
+  });
+  bounceReader.start();
+  logger.info('bounce job on', {
+    host: bounces.host,
+    mailbox: bounces.mailbox,
+    everySeconds: bounces.pollIntervalSeconds,
+  });
+  if (bounces.tlsAllowUntrusted) {
+    logger.warn(
+      'IMAP certificates are not checked (BOUNCE_IMAP_TLS_ALLOW_UNTRUSTED): local use only',
+    );
+  }
+}
 
 readiness.push(databaseCheck(pool), queueCheck(queue));
 if (smtpReadiness !== undefined) {
@@ -302,6 +375,13 @@ if (webhooks === undefined) {
   logger.warn('WEBHOOK_SECRETS_KEY is not set: status webhooks wait in their queue');
 }
 
+// The institutions cache (T4.1): refreshed on a schedule, when the API is configured.
+const institutionApi = institutionApiConfigFromEnv(env);
+const institutions =
+  institutionApi === null
+    ? null
+    : institutionSync({ pool, source: institutionApiClient(institutionApi), logger });
+
 queue.start();
 queue
   .started()
@@ -338,6 +418,7 @@ queue
       });
       emailBacklog = startEmailBacklogCheck({ status: () => gate.status(), logger });
     }
+    await startInstitutionSync(boss, institutions, env.INSTITUTION_SYNC_CRON, logger);
     return started;
   })
   .then((started) => {
@@ -370,12 +451,14 @@ async function shutdown(reason: string, code = 0): Promise<void> {
     void exit(logger, 1);
   }, SHUTDOWN_TIMEOUT_MS + 2_000);
   deadline.unref();
+  clearInterval(confirmationSweep);
   try {
     emailBacklog?.stop();
     // Every queue stops fetching now, not only once the e-mail runs are over. The e-mail
     // loops are waited for before pg-boss and the pool close: they settle their jobs with both.
+    // The bounce job stops meanwhile; it also needs the pool.
     const boss = queue.isStarted ? await queue.started() : undefined;
-    await stopFetching({ boss, emailWorker, logger });
+    await Promise.all([stopFetching({ boss, emailWorker, logger }), bounceReader?.stop()]);
     await queue.stop();
     health.close();
     unitelClient?.close();

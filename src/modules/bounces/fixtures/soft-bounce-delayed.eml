@@ -1,0 +1,38 @@
+Return-path: <>
+From: Mail Delivery System <Mailer-Daemon@sgp1.siteground.asia>
+To: bounces@avisa.gov.st
+Subject: Warning: message 1tMdef-0002Ab-3R delayed 24 hours
+Message-Id: <E1tMxyz-0003Cd-4S@sgp1.siteground.asia>
+Date: Tue, 15 Dec 2026 10:00:05 +0000
+Auto-Submitted: auto-replied
+MIME-Version: 1.0
+Content-Type: multipart/report; report-type=delivery-status; boundary=1734256805-eximdsn-846930886
+
+--1734256805-eximdsn-846930886
+Content-type: text/plain; charset=us-ascii
+
+This message was created automatically by mail delivery software.
+A message that you sent has not yet been delivered to one or more of its
+recipients after more than 24 hours on the queue. No action is required on your part.
+
+--1734256805-eximdsn-846930886
+Content-type: message/delivery-status
+
+Reporting-MTA: dns; sgp1.siteground.asia
+
+Action: delayed
+Final-Recipient: rfc822;pedro@example.org
+Status: 4.4.7
+Remote-MTA: dns; mx.example.org
+Will-Retry-Until: Thu, 17 Dec 2026 10:00:00 +0000
+
+--1734256805-eximdsn-846930886
+Content-type: text/rfc822-headers
+
+From: GovPay <noreply@avisa.gov.st>
+To: pedro@example.org
+Subject: Pedido de pagamento
+Message-ID: <0193a7c0-0000-7000-8000-000000000002@avisa.gov.st>
+X-Avisa-Notification: 0193a7c0-0000-7000-8000-0000000000bb
+
+--1734256805-eximdsn-846930886--

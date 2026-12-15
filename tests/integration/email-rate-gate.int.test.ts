@@ -19,9 +19,13 @@ import {
   type Reservation,
 } from '../../src/channels/email/rate-gate.js';
 import { createPool } from '../../src/db/pool.js';
+import { deliveryEventBus } from '../../src/modules/deliveries/events.js';
+import { deliveryMetrics } from '../../src/modules/deliveries/metrics.js';
+import { deliveryStateMachine } from '../../src/modules/deliveries/state-machine.js';
 import { pgNotificationRepository } from '../../src/modules/notifications/repository.js';
 import { notificationService } from '../../src/modules/notifications/service.js';
 import { pgSenderLookup } from '../../src/modules/senders/repository.js';
+import { pgSuppressionLookup } from '../../src/modules/suppressions/repository.js';
 import { pgTemplateLookup } from '../../src/modules/templates/repository.js';
 import { templateService } from '../../src/modules/templates/service.js';
 import { createQueueRuntime, type QueueRuntime } from '../../src/queue/boss.js';
@@ -118,6 +122,13 @@ beforeAll(async () => {
     templates: pgTemplateLookup(pool),
     templateService: templateService(),
     queue: recordingQueue,
+    suppressions: pgSuppressionLookup(pool),
+    stateMachine: deliveryStateMachine({
+      pool,
+      events: deliveryEventBus(logger),
+      metrics: deliveryMetrics(),
+      logger,
+    }),
     logger,
     contentRetentionDays: 90,
   });

@@ -93,7 +93,8 @@ export function notificationsFeature(service: NotificationService): Feature {
         description:
           'Valida, guarda e põe em fila uma notificação (um envio por canal), e responde 202 ' +
           'sem esperar pelo envio. Repetir o pedido com a mesma Idempotency-Key devolve a ' +
-          'notificação original e não envia nada de novo; a mesma chave com outro pedido dá 409.',
+          'notificação original e não envia nada de novo (nem conta para os limites); a mesma ' +
+          'chave com outro pedido dá 409. Acima de um limite do sistema, 429 com Retry-After.',
         security,
         request: {
           headers: z.object({
@@ -126,6 +127,20 @@ export function notificationsFeature(service: NotificationService): Feature {
           400: problemResponse('O pedido não é válido; errors indica cada campo.'),
           ...authProblems,
           409: problemResponse('A Idempotency-Key já foi usada para um pedido diferente.'),
+          429: {
+            ...problemResponse(
+              'Um limite do sistema foi atingido: limit diz qual (requests-per-minute, ' +
+                'messages-per-recipient-per-hour, sms-parts-per-day ou emails-per-day), max o ' +
+                'valor e retryAfter os segundos de espera. Nada foi guardado; repetir o pedido ' +
+                'com a mesma Idempotency-Key depois de Retry-After é seguro.',
+            ),
+            headers: {
+              'Retry-After': {
+                description: 'Segundos até o pedido poder ser aceite.',
+                schema: { type: 'integer' },
+              },
+            },
+          },
           503: problemResponse('A fila de envio não está disponível; repita mais tarde.'),
         },
       });

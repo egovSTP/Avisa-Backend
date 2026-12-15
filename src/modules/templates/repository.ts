@@ -1,7 +1,10 @@
 /**
  * Template versions in PostgreSQL, looked up for one system only: a system never sees
- * or uses another system's templates (CLAUDE.md, rule 5). Plain SQL on the shared pool
- * until the Prisma client arrives (see modules/api-keys/repository.ts).
+ * or uses another system's templates (CLAUDE.md, rule 5), nor a base template (T3.3,
+ * which has no system: it is copied first). Only published versions are used: a draft
+ * (published_at IS NULL) is not "the highest version", and asking for it by number
+ * finds nothing. Plain SQL on the shared pool until the Prisma client arrives (see
+ * modules/api-keys/repository.ts).
  */
 import type { Queryable } from '../../db/transaction.js';
 
@@ -26,7 +29,7 @@ export interface TemplateVersionRecord {
 }
 
 export interface TemplateLookup {
-  /** The given version, or the highest one; null if the system has no such template. */
+  /** The given version, or the highest one, published; null if the system has no such template. */
   findVersion(
     systemId: string,
     key: string,
@@ -61,6 +64,7 @@ export function pgTemplateLookup(db: Queryable): TemplateLookup {
            FROM templates t
            JOIN template_versions v ON v.template_id = t.id AND v.system_id = t.system_id
           WHERE t.system_id = $1 AND t.key = $2 AND ($3::int IS NULL OR v.version = $3)
+            AND v.published_at IS NOT NULL
           ORDER BY v.version DESC
           LIMIT 1`,
         [systemId, key, version ?? null],
