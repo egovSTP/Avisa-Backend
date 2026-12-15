@@ -6,11 +6,16 @@
  *
  * A recipient can be searched for exactly (the whole number or address), so support can
  * answer "was something sent to this person?" without anyone reading the list in clear.
+ * After the retention purge only the recipient's masked form and keyed hash are stored
+ * (T4.3): the search matches the hash too, given RECIPIENT_HASH_KEY.
+ *
+ * The detail adds each delivery event and the webhook calls that reported it (T5.4).
  */
 import type pg from 'pg';
 import { BadRequestError, NotFoundError } from '../../http/errors.js';
 import { maskEmail, maskPhone } from '../../logging/redact.js';
 import type { Scope } from '../admin/access.js';
+import { recipientHash, type RecipientHashKey } from '../retention/recipient-hash.js';
 import { normalizeStpPhone } from './phone.js';
 import type { Channel, DeliveryStatus } from './schemas.js';
 
@@ -33,6 +38,8 @@ export interface DeliveryLine {
   status: DeliveryStatus;
   attempts: number;
   lastError: string | null;
+  /** SMS parts billed; null for other channels and before the SMS is sent. */
+  smsParts: number | null;
   sentAt: Date | null;
   deliveredAt: Date | null;
   failedAt: Date | null;
@@ -60,6 +67,22 @@ export interface DeliveryEventLine {
   kind: 'status_change' | 'unconfirmed';
   occurredAt: Date;
   recordedAt: Date;
+  /** The webhook that reported this event to the system; null when none was due. */
+  webhook: WebhookLine | null;
+}
+
+export type WebhookStatus = 'pending' | 'succeeded' | 'failed';
+
+/** Never the URL (the system's configuration) nor any response body. */
+export interface WebhookLine {
+  status: WebhookStatus;
+  attempts: {
+    attempt: number;
+    startedAt: Date;
+    durationMs: number;
+    responseStatus: number | null;
+    error: string | null;
+  }[];
 }
 
 export interface NotificationDetail extends NotificationLine {
@@ -129,7 +152,7 @@ const SELECT = `
          n.recipient_user_id, n.is_test,
          coalesce((SELECT json_agg(json_build_object(
                      'channel', d.channel, 'status', d.status, 'attempts', d.attempts,
-                     'lastError', d.last_error, 'sentAt', d.sent_at,
+                     'lastError', d.last_error, 'smsParts', d.sms_parts, 'sentAt', d.sent_at,
                      'deliveredAt', d.delivered_at, 'failedAt', d.failed_at,
                      'updatedAt', d.updated_at) ORDER BY d.channel)
                      FROM deliveries d WHERE d.notification_id = n.id), '[]'::json) AS deliveries
@@ -152,20 +175,44 @@ function decodeCursor(cursor: string): { createdAt: Date; id: string } {
   return { createdAt, id };
 }
 
-/** The recipient searched for, in the form it is stored; null: matches nothing. */
-function recipientFilter(value: string): { phone: string | null; email: string | null } {
-  if (value.includes('@')) return { phone: null, email: value.trim().toLowerCase() };
+interface RecipientFilter {
+  /** As stored before the purge. */
+  phone: string | null;
+  email: string | null;
+  /** The keyed hash stored after the purge; null without the key or a valid recipient. */
+  phoneHash: string | null;
+  emailHash: string | null;
+}
+
+/** The recipient searched for, in the forms it is stored. */
+function recipientFilter(value: string, key: RecipientHashKey | null): RecipientFilter {
+  if (value.includes('@')) {
+    const email = value.trim().toLowerCase();
+    return {
+      phone: null,
+      email,
+      phoneHash: null,
+      emailHash: key === null ? null : recipientHash(key, email),
+    };
+  }
   const phone = normalizeStpPhone(value);
-  return { phone: phone.ok ? phone.e164 : value.trim(), email: null };
+  return {
+    phone: phone.ok ? phone.e164 : value.trim(),
+    email: null,
+    phoneHash: key === null || !phone.ok ? null : recipientHash(key, phone.e164),
+    emailHash: null,
+  };
 }
 
 export async function searchNotifications(
   pool: Pick<pg.Pool, 'query'>,
   scope: Scope,
   search: NotificationSearch,
+  hashKey: RecipientHashKey | null = null,
 ): Promise<{ items: NotificationLine[]; nextCursor: string | null }> {
   const after = search.cursor === undefined ? null : decodeCursor(search.cursor);
-  const recipient = search.recipient === undefined ? null : recipientFilter(search.recipient);
+  const recipient =
+    search.recipient === undefined ? null : recipientFilter(search.recipient, hashKey);
   const { rows } = await pool.query<Row>(
     `${SELECT}
       WHERE ($1::text IS NULL OR y.institution_id = $1)
@@ -173,8 +220,10 @@ export async function searchNotifications(
         AND ($3::text IS NULL OR y.institution_id = $3)
         AND ($4::timestamptz IS NULL OR n.created_at >= $4)
         AND ($5::timestamptz IS NULL OR n.created_at < $5)
-        AND ($6::text IS NULL OR n.recipient_phone = $6)
-        AND ($7::text IS NULL OR n.recipient_email = $7)
+        AND ($6::text IS NULL OR n.recipient_phone = $6
+             OR ($14::text IS NOT NULL AND n.recipient_phone_hash = $14))
+        AND ($7::text IS NULL OR n.recipient_email = $7
+             OR ($15::text IS NOT NULL AND n.recipient_email_hash = $15))
         AND ($8::boolean IS NULL OR n.is_test = $8)
         AND ($9::delivery_status IS NULL AND $10::channel IS NULL
              OR EXISTS (SELECT 1 FROM deliveries d
@@ -198,6 +247,8 @@ export async function searchNotifications(
       after?.createdAt ?? null,
       after?.id ?? null,
       search.limit + 1,
+      recipient?.phoneHash ?? null,
+      recipient?.emailHash ?? null,
     ],
   );
   const items = rows.slice(0, search.limit).map(toLine);
@@ -231,10 +282,26 @@ export async function findNotificationDetail(
     kind: 'status_change' | 'unconfirmed';
     occurred_at: Date;
     recorded_at: Date;
+    webhook_status: WebhookStatus | null;
+    webhook_attempts:
+      | {
+          attempt: number;
+          startedAt: string;
+          durationMs: number;
+          responseStatus: number | null;
+          error: string | null;
+        }[]
+      | null;
   }>(
     `SELECT d.channel, e.from_status, e.to_status, e.provider_status, e.detail, e.applied, e.kind,
-            e.occurred_at, e.recorded_at
+            e.occurred_at, e.recorded_at, w.status AS webhook_status,
+            (SELECT json_agg(json_build_object(
+                      'attempt', a.attempt, 'startedAt', a.started_at,
+                      'durationMs', a.duration_ms, 'responseStatus', a.response_status,
+                      'error', a.error) ORDER BY a.attempt)
+               FROM webhook_attempts a WHERE a.dispatch_id = w.id) AS webhook_attempts
        FROM delivery_events e JOIN deliveries d ON d.id = e.delivery_id
+       LEFT JOIN webhook_dispatches w ON w.delivery_event_id = e.id
       WHERE d.notification_id = $1
       ORDER BY e.occurred_at, e.id`,
     [id],
@@ -251,6 +318,16 @@ export async function findNotificationDetail(
       kind: e.kind,
       occurredAt: e.occurred_at,
       recordedAt: e.recorded_at,
+      webhook:
+        e.webhook_status === null
+          ? null
+          : {
+              status: e.webhook_status,
+              attempts: (e.webhook_attempts ?? []).map((a) => ({
+                ...a,
+                startedAt: new Date(a.startedAt),
+              })),
+            },
     })),
   };
 }

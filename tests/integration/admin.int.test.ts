@@ -22,6 +22,10 @@ import { deliveryStateMachine } from '../../src/modules/deliveries/state-machine
 import type { SourceInstitution } from '../../src/modules/institutions/client.js';
 import { institutionSync } from '../../src/modules/institutions/sync.js';
 import { pgNotificationRepository } from '../../src/modules/notifications/repository.js';
+import {
+  parseRecipientHashKey,
+  recipientHash,
+} from '../../src/modules/retention/recipient-hash.js';
 import { notificationService } from '../../src/modules/notifications/service.js';
 import { senderAdminService } from '../../src/modules/senders/admin.js';
 import { pgSenderLookup } from '../../src/modules/senders/repository.js';
@@ -30,6 +34,7 @@ import { systemService } from '../../src/modules/systems/service.js';
 import { templateAdminService } from '../../src/modules/templates/admin.js';
 import { pgTemplateLookup } from '../../src/modules/templates/repository.js';
 import { templateService } from '../../src/modules/templates/service.js';
+import type { LimitDefaults } from '../../src/modules/usage/limits.js';
 import { pgWebhookRepository } from '../../src/modules/webhooks/repository.js';
 import { webhookSecretService } from '../../src/modules/webhooks/secret-service.js';
 import { parseMasterKey } from '../../src/modules/webhooks/secrets.js';
@@ -54,6 +59,13 @@ const FIN = 'inst-financas';
 const SAU = 'inst-saude';
 const EDU = 'inst-educacao';
 const TEST_SEND_LIMIT = 2;
+const HASH_KEY = parseRecipientHashKey(randomBytes(32).toString('base64'));
+const LIMITS: LimitDefaults = {
+  requestsPerMinute: 1000,
+  messagesPerRecipientPerHour: 1000,
+  smsPartsPerDay: 1000,
+  emailsPerDay: 1000,
+};
 
 let database: TestDatabase;
 let superuser: pg.Client;
@@ -216,6 +228,8 @@ beforeAll(async () => {
           testSendDailyLimit: TEST_SEND_LIMIT,
         }),
         testSendDailyLimit: TEST_SEND_LIMIT,
+        limits: LIMITS,
+        recipientHashKey: HASH_KEY,
       },
     }),
   });
@@ -630,6 +644,177 @@ describe('notifications', () => {
     expect(detail.body).toMatchObject({ id: own.id });
     expect(Array.isArray((detail.body as { events: unknown }).events)).toBe(true);
     expect((await as(cookies.admin, 'get', `/admin/notifications/${other.id}`)).status).toBe(200);
+  });
+
+  it('finds a recipient by its hash once the content is purged', async () => {
+    const sent = await request(app)
+      .post('/notifications')
+      .set('X-API-Key', govpayKey)
+      .set('Idempotency-Key', randomUUID())
+      .send({
+        channels: ['email'],
+        recipient: { email: 'purgada@example.org' },
+        text: { emailSubject: 'Aviso', emailText: 'Texto.' },
+      });
+    expect(sent.status).toBe(202);
+    const id = (sent.body as { id: string }).id;
+    // Its retention over, then what the purge job does (retention/purge.ts): the key never
+    // reaches PostgreSQL.
+    await superuser.query(
+      `UPDATE notification_contents SET purge_after = now() - interval '1 day'
+        WHERE notification_id = $1`,
+      [id],
+    );
+    await pool.query(`SELECT * FROM retention_purge_apply($1::uuid[], $2::text[], $3::text[])`, [
+      [id],
+      [null],
+      [recipientHash(HASH_KEY, 'purgada@example.org')],
+    ]);
+    const stored = await one<{ recipient_email: string }>(
+      'SELECT recipient_email FROM notifications WHERE id = $1',
+      [id],
+    );
+    expect(stored.recipient_email).not.toBe('purgada@example.org');
+
+    const search = await as(cookies.finManager, 'post', '/admin/notifications/search', {
+      recipient: 'Purgada@Example.org',
+    });
+    expect(search.status).toBe(200);
+    const items = (search.body as { items: { id: string; recipient: { email: string } }[] }).items;
+    expect(items.map((i) => i.id)).toEqual([id]);
+    expect(JSON.stringify(search.body)).not.toContain('purgada@example.org');
+  });
+
+  it('shows SMS parts, and the webhook calls that reported each event', async () => {
+    const sent = await request(app)
+      .post('/notifications')
+      .set('X-API-Key', govpayKey)
+      .set('Idempotency-Key', randomUUID())
+      .send({
+        channels: ['sms'],
+        recipient: { phone: '+2399912345' },
+        text: { sms: 'Aviso.' },
+      });
+    expect(sent.status).toBe(202);
+    const id = (sent.body as { id: string }).id;
+    const event = await one<{ id: string }>(
+      `SELECT e.id FROM delivery_events e JOIN deliveries d ON d.id = e.delivery_id
+        WHERE d.notification_id = $1`,
+      [id],
+    );
+    // As the webhook worker records them (webhooks/repository.ts), as the superuser: the
+    // app may only insert, and these rows need no worker here.
+    const dispatch = (
+      await superuser.query<{ id: string }>(
+        `INSERT INTO webhook_dispatches (delivery_event_id, notification_id, url, status, attempts)
+         VALUES ($1, $2, 'https://govpay.gov.st/hooks?token=segredo', 'failed', 2) RETURNING id`,
+        [event.id, id],
+      )
+    ).rows[0]?.id;
+    await superuser.query(
+      `INSERT INTO webhook_attempts (dispatch_id, attempt, started_at, duration_ms, response_status, error)
+       VALUES ($1, 1, '2026-12-15T10:00:00Z', 120, 500, 'HTTP_500'),
+              ($1, 2, '2026-12-15T10:01:00Z', 10000, NULL, 'TIMEOUT')`,
+      [dispatch],
+    );
+    await superuser.query(`UPDATE deliveries SET sms_parts = 2 WHERE notification_id = $1`, [id]);
+
+    const detail = await as(cookies.finManager, 'get', `/admin/notifications/${id}`);
+    expect(detail.status).toBe(200);
+    const body = detail.body as {
+      deliveries: { smsParts: number | null }[];
+      events: { webhook: unknown }[];
+    };
+    expect(body.deliveries[0]?.smsParts).toBe(2);
+    expect(body.events[0]?.webhook).toEqual({
+      status: 'failed',
+      attempts: [
+        {
+          attempt: 1,
+          startedAt: '2026-12-15T10:00:00.000Z',
+          durationMs: 120,
+          responseStatus: 500,
+          error: 'HTTP_500',
+        },
+        {
+          attempt: 2,
+          startedAt: '2026-12-15T10:01:00.000Z',
+          durationMs: 10000,
+          responseStatus: null,
+          error: 'TIMEOUT',
+        },
+      ],
+    });
+    // The system's webhook URL is its configuration, and may carry a token.
+    expect(JSON.stringify(detail.body)).not.toContain('segredo');
+  });
+});
+
+describe('overview', () => {
+  it("counts today's deliveries per channel, and lists the systems near a daily limit", async () => {
+    const before = await as(cookies.finManager, 'get', '/admin/overview');
+    expect(before.status).toBe(200);
+    // GovPay (FIN) used 85% of its e-mails today; SIHS (SAU) 90%.
+    await superuser.query(
+      `INSERT INTO usage_daily (day, system_id, institution_id, emails)
+       VALUES ((now() AT TIME ZONE 'UTC')::date, $1, $2, 850 - $3),
+              ((now() AT TIME ZONE 'UTC')::date, $4, $5, 900)
+       ON CONFLICT (day, system_id, institution_id) DO UPDATE SET emails = EXCLUDED.emails`,
+      [
+        ids.govpay,
+        FIN,
+        (
+          await one<{ n: number }>(
+            'SELECT COALESCE(sum(emails), 0)::int AS n FROM usage_pending WHERE system_id = $1',
+            [ids.govpay],
+          )
+        ).n,
+        ids.sihs,
+        SAU,
+      ],
+    );
+    const failed = await one<{ n: number }>(
+      `SELECT count(*)::int AS n FROM deliveries d JOIN notifications n ON n.id = d.notification_id
+         JOIN systems y ON y.id = n.system_id
+        WHERE y.institution_id = $1 AND d.status = 'failed' AND NOT n.is_test
+          AND n.created_at >= (now() AT TIME ZONE 'UTC')::date::timestamp AT TIME ZONE 'UTC'`,
+      [FIN],
+    );
+
+    const fin = await as(cookies.finManager, 'get', '/admin/overview');
+    expect(fin.status).toBe(200);
+    const body = fin.body as {
+      channels: { channel: string; total: number; failed: number; failureRate: number | null }[];
+      alertPercent: number;
+      systemsNearLimit: { system: { id: string }; limit: string; percent: number }[];
+    };
+    expect(body.channels.map((c) => c.channel)).toEqual(['sms', 'email', 'inapp']);
+    const email = body.channels.find((c) => c.channel === 'email');
+    expect(email?.total).toBeGreaterThanOrEqual(3);
+    expect(email?.failed).toBe(failed.n);
+    expect(email?.failureRate).toBe(failed.n / (email?.total ?? 1));
+    expect(body.channels.find((c) => c.channel === 'inapp')).toMatchObject({
+      total: 0,
+      failureRate: null,
+    });
+    expect(body.alertPercent).toBe(80);
+    // Only the manager's own institution.
+    expect(body.systemsNearLimit).toEqual([
+      expect.objectContaining({
+        system: expect.objectContaining({ id: ids.govpay }) as unknown,
+        limit: 'emails-per-day',
+        used: 850,
+        max: 1000,
+        percent: 85,
+      }),
+    ]);
+
+    const all = await as(cookies.admin, 'get', '/admin/overview');
+    const near = (all.body as typeof body).systemsNearLimit;
+    expect(near.map((s) => [s.system.id, s.percent])).toEqual([
+      [ids.sihs, 90],
+      [ids.govpay, 85],
+    ]);
   });
 });
 

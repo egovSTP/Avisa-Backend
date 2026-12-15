@@ -2,7 +2,8 @@
  * /admin/notifications (T4.1): search, and one notification with its delivery events.
  * Scoped: a manager sees their institution's systems' notifications only (404 for the
  * others). Never the content; recipients masked. The search goes in the body, so a
- * recipient searched for never reaches the access log.
+ * recipient searched for never reaches the access log; it is matched as stored and, after
+ * the retention purge, by its keyed hash (with RECIPIENT_HASH_KEY).
  */
 import type { Router } from 'express';
 import type pg from 'pg';
@@ -12,6 +13,7 @@ import { validate } from '../../middleware/validate.js';
 import { actorOf, scopeOf } from '../admin/access.js';
 import { ADMIN_SECURITY, ADMIN_TAG, adminProblems } from '../admin/openapi.js';
 import { idParamsSchema, timestamp, uuidParam } from '../admin/schemas.js';
+import type { RecipientHashKey } from '../retention/recipient-hash.js';
 import { findNotificationDetail, searchNotifications } from './admin.js';
 import { CHANNELS, DELIVERY_STATUSES } from './schemas.js';
 
@@ -29,9 +31,17 @@ const searchBodySchema = z
       .datetime({ offset: true })
       .optional()
       .transform((v) => (v === undefined ? undefined : new Date(v))),
-    recipient: z.string().trim().min(3).max(254).optional().openapi({
-      description: 'Um número de telemóvel ou e-mail completo: só as notificações para ele.',
-    }),
+    recipient: z
+      .string()
+      .trim()
+      .min(3)
+      .max(254)
+      .optional()
+      .openapi({
+        description:
+          'Um número de telemóvel ou e-mail completo: só as notificações para ele, também ' +
+          'depois de o conteúdo ser purgado (pelo hash do destinatário).',
+      }),
     test: z
       .boolean()
       .optional()
@@ -49,7 +59,14 @@ const deliveryLineSchema = z.object({
   channel: z.enum(CHANNELS),
   status: z.enum(DELIVERY_STATUSES),
   attempts: z.int(),
-  lastError: z.string().nullable(),
+  lastError: z
+    .string()
+    .nullable()
+    .openapi({ description: 'O código do último erro, e.g. UNITEL_HTTP_503 ou SMTP_550.' }),
+  smsParts: z
+    .int()
+    .nullable()
+    .openapi({ description: 'Partes de SMS faturadas; null nos outros canais.' }),
   sentAt: timestamp.nullable(),
   deliveredAt: timestamp.nullable(),
   failedAt: timestamp.nullable(),
@@ -95,6 +112,29 @@ const detailSchema = lineSchema
         kind: z.enum(['status_change', 'unconfirmed']),
         occurredAt: timestamp,
         recordedAt: timestamp,
+        webhook: z
+          .object({
+            status: z.enum(['pending', 'succeeded', 'failed']),
+            attempts: z.array(
+              z.object({
+                attempt: z.int(),
+                startedAt: timestamp,
+                durationMs: z.int(),
+                responseStatus: z
+                  .int()
+                  .nullable()
+                  .openapi({ description: 'O estado HTTP da resposta; null sem resposta.' }),
+                error: z
+                  .string()
+                  .nullable()
+                  .openapi({ description: 'e.g. HTTP_500, TIMEOUT, URL_NOT_ALLOWED.' }),
+              }),
+            ),
+          })
+          .nullable()
+          .openapi({
+            description: 'O webhook que comunicou este evento ao sistema; null se não houve.',
+          }),
       }),
     ),
   })
@@ -103,7 +143,7 @@ const detailSchema = lineSchema
 export function registerAdminNotificationRoutes(
   router: Router,
   openapi: OpenAPIRegistry,
-  deps: { pool: pg.Pool },
+  deps: { pool: pg.Pool; recipientHashKey: RecipientHashKey | null },
 ): void {
   const common = { tags: [ADMIN_TAG], security: ADMIN_SECURITY };
 
@@ -124,7 +164,9 @@ export function registerAdminNotificationRoutes(
     },
   });
   router.post('/notifications/search', validate({ body: searchBodySchema }), async (req, res) => {
-    res.json(await searchNotifications(deps.pool, scopeOf(actorOf(res)), req.body));
+    res.json(
+      await searchNotifications(deps.pool, scopeOf(actorOf(res)), req.body, deps.recipientHashKey),
+    );
   });
 
   openapi.registerPath({

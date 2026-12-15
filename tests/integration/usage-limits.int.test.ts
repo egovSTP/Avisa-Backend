@@ -152,6 +152,8 @@ async function startInstance(name: string): Promise<Instance> {
         senders: senderAdminService({ pool, allowedDomains: ['avisa.gov.st'] }),
         templates: templateAdminService({ pool, notifications, testSendDailyLimit: 0 }),
         testSendDailyLimit: 0,
+        limits: DEFAULTS,
+        recipientHashKey: null,
       },
     }),
   });
