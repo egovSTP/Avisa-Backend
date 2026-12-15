@@ -18,7 +18,7 @@
  * handler is not worked, and its jobs wait in the queue.
  *
  * E-mail is sent at most EMAIL_RATE_LIMIT_PER_HOUR × EMAIL_RATE_SAFETY_MARGIN per hour,
- * summed over every worker instance (T3.2, ADR 0007): the deliver-email queue has no
+ * summed over every worker instance (T3.2, ADR 0008): the deliver-email queue has no
  * pg-boss work() worker but its own fetch loops (src/queue/email-worker.ts), which take a
  * job only when the rate gate (src/channels/email/rate-gate.ts) grants a send slot. Every
  * 5 minutes a check warns (alert email-backlog) if the e-mails waiting have stayed above
@@ -96,6 +96,10 @@ import { startRetentionPurge } from './queue/retention-purge-worker.js';
 import { pgBossWebhookQueue } from './queue/webhook-queue.js';
 import { startWebhookWorkers } from './queue/webhook-workers.js';
 import { stopFetching } from './queue/worker-shutdown.js';
+import { createMetrics, type ProviderProbe } from './modules/metrics/registry.js';
+import { smtpProbe, unitelProbe } from './modules/metrics/probes.js';
+import { limitDefaultsFromEnv } from './modules/usage/limits.js';
+import type { PgBoss } from 'pg-boss';
 
 /**
  * The shutdown's budget, below the usual 30 s grace: up to 15 s for the e-mail loops
@@ -233,6 +237,8 @@ const connections =
   (bounces === null ? 0 : 2) +
   // The institutions sync (T4.1) and the retention purge (T4.3): one transaction each.
   2 +
+  // The /metrics reads (T4.4): one short query at a time, cached.
+  1 +
   2;
 const pool = createPool({
   databaseUrl: env.DATABASE_URL,
@@ -338,7 +344,39 @@ let emailGate: EmailRateGate | undefined;
 let emailWorker: EmailWorker | undefined;
 let emailBacklog: EmailBacklogCheck | undefined;
 
+// /metrics (T4.4): the counters, the queues and, for this worker, its providers.
+let startedBoss: PgBoss | undefined;
+queue.started().then(
+  (started) => {
+    startedBoss = started;
+  },
+  () => undefined,
+);
+const providerProbes: ProviderProbe[] = [];
+if (unitel !== null) providerProbes.push(unitelProbe(unitel.baseUrl));
+if (smtpReadiness !== undefined) providerProbes.push(smtpProbe(smtpReadiness));
+if (env.METRICS_TOKEN === undefined && production) {
+  logger.warn('METRICS_TOKEN is not set: /metrics answers 404 and this worker is not monitored');
+}
+const prometheus = createMetrics({
+  logger,
+  deliveries: metrics,
+  pool,
+  boss: () => startedBoss,
+  limits: limitDefaultsFromEnv(env),
+  providers: providerProbes,
+  ...(emailWorked
+    ? {
+        emailRate: () =>
+          emailGate === undefined
+            ? Promise.reject(new Error('the e-mail rate gate has not started yet'))
+            : emailGate.status(),
+      }
+    : {}),
+});
+
 const health = workerHealthServer({
+  metrics: { metrics: prometheus, token: env.METRICS_TOKEN },
   logger,
   readiness,
   isShuttingDown: () => shuttingDown,

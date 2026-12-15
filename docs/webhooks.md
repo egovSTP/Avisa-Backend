@@ -20,6 +20,11 @@ queued → sent → delivered
 - `delivered`: o fornecedor confirmou a entrega.
 - `failed`: a mensagem não foi entregue; `errorCode` diz porquê.
 
+Uma exceção: depois de uma avaria do fornecedor, o INIC pode repetir entregas `failed` que o
+fornecedor nunca recebeu. A entrega volta a `queued` e recebe um webhook com `status`
+`queued` e `previousStatus` `failed`; seguem-se os webhooks normais (`sent`, ...). Nunca se
+repete uma entrega que o fornecedor possa já ter enviado.
+
 Recebe um webhook por cada mudança: por exemplo `sent` e, mais tarde, `delivered`. O estado
 inicial `queued` não gera webhook (já vem na resposta 202 do `POST /notifications`).
 
@@ -69,7 +74,7 @@ Avisa-Signature: t=1765707600,v1=5f0c...e91a
 | `notificationId` | O identificador devolvido pelo `POST /notifications`.                                |
 | `reference`      | A sua referência, se a enviou no pedido; senão `null`.                               |
 | `channel`        | `sms`, `email` ou `inapp`.                                                           |
-| `status`         | O novo estado: `sent`, `delivered` ou `failed`.                                      |
+| `status`         | O novo estado: `sent`, `delivered` ou `failed` (`queued` só numa repetição).         |
 | `previousStatus` | O estado anterior.                                                                   |
 | `at`             | Quando aconteceu (UTC, ISO 8601), pelo relógio do fornecedor quando o indica.        |
 | `errorCode`      | Só em `failed`: o motivo, por exemplo `UNITEL_INVALID_NUMBER`.                       |

@@ -101,3 +101,48 @@ describe('worker health server: GET /health/email-rate', () => {
     expect(response.status).toBe(200);
   });
 });
+
+describe('worker health server: GET /metrics', () => {
+  const TOKEN = 'm'.repeat(40);
+  const metrics = {
+    contentType: 'text/plain; version=0.0.4; charset=utf-8',
+    render: () => Promise.resolve('avisa_deliveries_total{channel="sms",event="sent"} 3\n'),
+  };
+
+  it('does not exist without a token configured', async () => {
+    const { url } = await serve({ metrics: { metrics, token: undefined } });
+    expect((await fetch(url('/metrics'))).status).toBe(404);
+  });
+
+  it('answers 401 with WWW-Authenticate to a missing or wrong token', async () => {
+    const { url } = await serve({ metrics: { metrics, token: TOKEN } });
+    const missing = await fetch(url('/metrics'));
+    expect(missing.status).toBe(401);
+    expect(missing.headers.get('www-authenticate')).toBe('Bearer realm="avisa-metrics"');
+    expect(missing.headers.get('content-type')).toBe('application/problem+json');
+    const wrong = await fetch(url('/metrics'), {
+      headers: { Authorization: `Bearer ${'x'.repeat(40)}` },
+    });
+    expect(wrong.status).toBe(401);
+  });
+
+  it('serves the metrics in the Prometheus text format to the right token', async () => {
+    const { url } = await serve({ metrics: { metrics, token: TOKEN } });
+    const response = await fetch(url('/metrics'), {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toBe(metrics.contentType);
+    expect(await response.text()).toContain('avisa_deliveries_total');
+  });
+
+  it('answers 503 when the metrics cannot be rendered', async () => {
+    const failing = { ...metrics, render: () => Promise.reject(new Error('boom')) };
+    const { url, logger } = await serve({ metrics: { metrics: failing, token: TOKEN } });
+    const response = await fetch(url('/metrics'), {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    expect(response.status).toBe(503);
+    expect(logger.error).toHaveBeenCalledWith('cannot render the metrics', expect.anything());
+  });
+});

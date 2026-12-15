@@ -12,7 +12,11 @@
  * unconfirmed event and leaves the status alone (confirmation.ts); a report that comes
  * later still settles it.
  *
- * delivered and failed are final. Each change is written with its delivery_events row in
+ * delivered and failed are final, with one exception: an operator may replay a failed
+ * delivery the provider never took (reopenIn(), ADR 0008): failed -> queued, recorded as a
+ * replayed event. No provider report and no worker can make that change.
+ *
+ * Each change is written with its delivery_events row in
  * the same transaction, and the UPDATE only applies while the status is still the one
  * read (optimistic locking): of two concurrent changes, one applies and the other sees
  * the new status. A change to the status the delivery already has is a duplicate: nothing
@@ -83,9 +87,28 @@ export type TransitionResult =
   | { kind: 'ignored'; status: DeliveryStatus; eventId: string }
   | { kind: 'missing' };
 
+/** An operator's replay of one failed delivery (ADR 0008). */
+export interface Reopening {
+  deliveryId: string;
+  /** Stored as the replayed event's detail: who and why. Never content or recipient. */
+  detail: string;
+}
+
+export type ReopenResult =
+  | { kind: 'applied'; event: DeliveryStatusChanged }
+  /** Not failed, or the provider may have the message: nothing written. */
+  | { kind: 'refused'; reason: 'not-failed' | 'provider-may-have-it' }
+  | { kind: 'missing' };
+
 export interface DeliveryStateMachine {
   /** Within the caller's transaction; the caller calls publish() after its commit. */
   transitionIn(client: pg.PoolClient, change: StatusChange): Promise<TransitionResult>;
+  /**
+   * failed -> queued, within the caller's transaction, which must also enqueue its job.
+   * Only for a delivery the provider never took: no provider reference and no ambiguous
+   * attempt. Its attempts start again from zero; the history stays in delivery_events.
+   */
+  reopenIn(client: pg.PoolClient, reopening: Reopening): Promise<ReopenResult>;
   publish(results: readonly TransitionResult[]): void;
   /** In a transaction of its own, published once committed (delivery reports, T2.3). */
   transition(change: StatusChange): Promise<TransitionResult>;
@@ -246,6 +269,53 @@ export function deliveryStateMachine(deps: StateMachineDeps): DeliveryStateMachi
     throw new Error(`delivery ${change.deliveryId} kept changing during a status change`);
   }
 
+  async function reopenIn(client: pg.PoolClient, reopening: Reopening): Promise<ReopenResult> {
+    const current = (
+      await client.query<CurrentRow & { taken: boolean }>(
+        `SELECT d.status, d.channel, d.notification_id, n.system_id, d.sms_parts,
+                (d.provider_reference IS NOT NULL OR d.ambiguous_attempts > 0) AS taken
+           FROM deliveries d JOIN notifications n ON n.id = d.notification_id
+          WHERE d.id = $1
+          FOR NO KEY UPDATE OF d`,
+        [reopening.deliveryId],
+      )
+    ).rows[0];
+    if (current === undefined) return { kind: 'missing' };
+    if (current.status !== 'failed') return { kind: 'refused', reason: 'not-failed' };
+    if (current.taken) return { kind: 'refused', reason: 'provider-may-have-it' };
+
+    await client.query(
+      `UPDATE deliveries SET
+         status = 'queued', failed_at = NULL, last_error = NULL, attempts = 0,
+         next_attempt_at = NULL, updated_at = now()
+       WHERE id = $1`,
+      [reopening.deliveryId],
+    );
+    const { rows } = await client.query<{ id: string; occurred_at: Date }>(
+      `INSERT INTO delivery_events (delivery_id, from_status, to_status, detail, kind)
+       VALUES ($1, 'failed', 'queued', $2, 'replayed')
+       RETURNING id::text AS id, occurred_at`,
+      [reopening.deliveryId, reopening.detail],
+    );
+    const row = rows[0];
+    if (row === undefined) throw new Error('INSERT INTO delivery_events returned no row');
+    const applied: DeliveryStatusChanged = {
+      eventId: row.id,
+      deliveryId: reopening.deliveryId,
+      notificationId: current.notification_id,
+      systemId: current.system_id,
+      channel: current.channel,
+      from: 'failed',
+      to: 'queued',
+      occurredAt: row.occurred_at,
+      providerStatus: null,
+      errorCode: null,
+      parts: current.sms_parts,
+    };
+    for (const hook of deps.inTransaction ?? []) await hook(client, applied);
+    return { kind: 'applied', event: applied };
+  }
+
   function publish(results: readonly TransitionResult[]): void {
     for (const result of results) {
       if (result.kind !== 'applied') continue;
@@ -266,6 +336,7 @@ export function deliveryStateMachine(deps: StateMachineDeps): DeliveryStateMachi
 
   return {
     transitionIn,
+    reopenIn,
     publish,
     async transition(change) {
       const result = await withTransaction(deps.pool, (client) => transitionIn(client, change));

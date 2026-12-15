@@ -91,8 +91,8 @@ hour.
 
 The counters sit under `/health` on the worker's internal health port
 (`WORKER_HEALTH_PORT`), beside `/health/live` and `/health/ready`, which CLAUDE.md rule 1
-exempts from authentication. They carry no ids, recipients or content. T4.4 folds them into
-`/metrics`. The platform must not expose the worker port publicly.
+exempts from authentication. They carry no ids, recipients or content. T4.4 also exports
+them on the token-protected `/metrics` as `avisa_email_rate_*` (ADR 0009). The platform must not expose the worker port publicly.
 
 **Delivery row lock.** A run holds its delivery row `FOR NO KEY UPDATE NOWAIT`, not
 `FOR UPDATE`. Two runs still exclude each other, but a send slot (whose foreign key points

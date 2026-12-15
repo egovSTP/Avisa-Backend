@@ -1,0 +1,50 @@
+# Avisa's PostgreSQL on its database VM (T4.4). One per environment (staging, production).
+# Skip this file if INIC's DBAs run PostgreSQL: the roles and grants it creates are in
+# docs/deployment.md, to be applied on their server.
+#
+# Variables from deploy/db/.env (root, 0600; copy compose.env.example). On the first start
+# with an empty volume it creates the database and the roles avisa_migrator, avisa_app
+# (infra/postgres/init, shared with local development) and avisa_backup (./init).
+name: avisa-db
+
+services:
+  postgres:
+    image: postgres:19
+    restart: unless-stopped
+    shm_size: 256m
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/db/.env}
+      POSTGRES_DB: postgres
+      AVISA_DB_NAME: ${AVISA_DB_NAME:-avisa}
+      AVISA_MIGRATOR_PASSWORD: ${AVISA_MIGRATOR_PASSWORD:?set AVISA_MIGRATOR_PASSWORD}
+      AVISA_APP_PASSWORD: ${AVISA_APP_PASSWORD:?set AVISA_APP_PASSWORD}
+      AVISA_BACKUP_PASSWORD: ${AVISA_BACKUP_PASSWORD:?set AVISA_BACKUP_PASSWORD}
+    command:
+      - postgres
+      - -c
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-200}
+      - -c
+      - password_encryption=scram-sha-256
+    # The application VMs and the backup job reach it on the private address only.
+    ports:
+      - '${BIND_ADDRESS:?set BIND_ADDRESS in deploy/db/.env}:${DB_PORT:-5432}:5432'
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ../../infra/postgres/init/10-avisa-roles.sh:/docker-entrypoint-initdb.d/10-avisa-roles.sh:ro
+      - ./init/20-avisa-backup-role.sh:/docker-entrypoint-initdb.d/20-avisa-backup-role.sh:ro
+      - ../../infra/postgres/sql:/avisa/sql:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d "$${AVISA_DB_NAME}"']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: 50m
+        max-file: '5'
+
+volumes:
+  postgres-data:

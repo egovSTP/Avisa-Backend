@@ -55,6 +55,7 @@ enum DeliveryStatus {
 enum DeliveryEventKind {
   status_change // the status changed (or a late report was refused: applied = false)
   unconfirmed // the confirmation window ended with no final status; the status stays
+  replayed // an operator put a failed delivery the provider never took back in the queue (ADR 0008)
 
   @@map("delivery_event_kind")
 }

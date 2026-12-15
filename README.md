@@ -502,7 +502,8 @@ pause runs, otherwise the longer of the wait for a slot and the rest of the paus
 `coolingDownUntil` is set during a pause; `waiting` is pg-boss's count of ready e-mail jobs
 (refreshed about once a minute). The counters sit under `/health` on the worker's internal
 port, which CLAUDE.md rule 1 leaves unauthenticated; they carry no ids, recipients or
-content. T4.4 folds them into `/metrics`. Never expose the worker port outside the cluster.
+content. `/metrics` carries the same values as `avisa_email_rate_*` (T4.4). Never expose the
+worker port outside the cluster.
 
 **Deploying a change to the e-mail worker.** Workers from before T3.2 still run pg-boss
 `work()` on `deliver-email`, ungated: during a rolling deploy they would send past the
@@ -710,6 +711,29 @@ accepting connections and waits for the requests in flight, then pg-boss and the
 database pool stop and the process exits 0. After 25 seconds the remaining connections
 are cut and it exits 1.
 
+## Deployment and operations
+
+Staging and production run in Docker Compose on INIC's VMs: two API instances behind an
+internal Nginx load balancer, two workers, migrations as a separate one-off container
+(`docker build --target migrator`). Installation and releases:
+[docs/deployment.md](docs/deployment.md). Day-to-day operation, alerts, replaying failed
+deliveries, rotating credentials, backups and restore, the failover test:
+[docs/runbook.md](docs/runbook.md). Publishing on the PDI: [docs/pdi.md](docs/pdi.md).
+
+**Metrics** ([ADR 0009](docs/adr/0009-metrics-and-operations-access.md)). With
+`METRICS_TOKEN` set, `GET /metrics` on the API (4000) and on the worker's health port
+(4001) answers Prometheus text to `Authorization: Bearer <METRICS_TOKEN>`; without the
+token, 401; with `METRICS_TOKEN` unset, 404. The load balancer and the PDI never expose it.
+It carries the delivery counters (`avisa_deliveries_total{channel,event}`), queue depth
+(`avisa_queue_jobs`), the e-mail rate gate (`avisa_email_rate_*`), the webhook backlog,
+daily-limit usage per system and channel, provider reachability (`avisa_provider_up`,
+worker only) and Node's process metrics. No recipients, no content, no ids. Prometheus,
+Alertmanager and the alert rules are in [deploy/monitoring/](deploy/monitoring).
+
+**Replaying failed deliveries** ([ADR 0008](docs/adr/0008-replaying-failed-deliveries.md)):
+`npm run deliveries:replay -- --since <ISO> [...]` lists, and with `--execute --reason
+<text>` replays, failed deliveries the provider never took.
+
 ## Testing and checks
 
 ```sh
@@ -742,6 +766,8 @@ Integration tests need Docker: they start their own PostgreSQL 19 with Testconta
 | `admin`                     | Bootstrap: institutions sync, first systems and senders (audited)       |
 | `webhook-secrets`           | Issue, rotate, list and revoke a system's webhook signing secrets       |
 | `recipients:lookup`         | What Avisa sent to a phone or address, before and after the purge       |
+| `deliveries:replay`         | Replay failed deliveries the provider never took (dry run by default)   |
+| `pdi:export`                | Write the WSO2 definition for the PDI from `dist/openapi.json`          |
 | `senders:seed`              | Add the `UNITEL_SENDERS` Sender IDs; `-- --system <name>` assigns them  |
 | `db:migrate`                | Apply pending migrations (`prisma migrate deploy`, as avisa_migrator)   |
 | `db:migrate:dev`            | Create and apply a migration from `prisma/schema.prisma` (development)  |

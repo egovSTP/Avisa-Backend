@@ -1,0 +1,10 @@
+[Unit]
+Description=Avisa database backup, nightly at 01:30 UTC (before the 03:30 retention purge)
+
+[Timer]
+OnCalendar=*-*-* 01:30:00 UTC
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

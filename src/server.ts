@@ -6,6 +6,7 @@
  * stop, the logs are flushed and the process exits 0. If that takes longer than
  * SHUTDOWN_TIMEOUT_MS, the remaining connections are cut and the process exits 1.
  */
+import type { PgBoss } from 'pg-boss';
 import { createApp } from './app.js';
 import { authConfigFromEnv, createAuthenticators, remoteKeySet } from './auth/index.js';
 import { createOidcClient } from './auth/oidc.js';
@@ -38,6 +39,7 @@ import { templateService } from './modules/templates/service.js';
 import { webhookRecorder } from './modules/webhooks/recorder.js';
 import { pgWebhookRepository } from './modules/webhooks/repository.js';
 import { createLogger, type Logger } from './logging/logger.js';
+import { createMetrics } from './modules/metrics/registry.js';
 import { createQueueRuntime, queueCheck } from './queue/boss.js';
 import { pgBossDeliveryQueue } from './queue/delivery-queue.js';
 import { pgBossWebhookQueue } from './queue/webhook-queue.js';
@@ -106,7 +108,7 @@ const authenticators = createAuthenticators({
   logger,
 });
 
-// Exposed by T4.4 (/metrics).
+// Counted by the state machine and the notification service; served at /metrics (T4.4).
 const metrics = deliveryMetrics();
 // The API changes a delivery's status only to fail an e-mail to a suppressed address at
 // once (T3.3); its webhook is recorded in the same transaction, as in the worker.
@@ -171,6 +173,24 @@ const features = createFeatures({
 
 let shuttingDown = false;
 
+let boss: PgBoss | undefined;
+queue.started().then(
+  (started) => {
+    boss = started;
+  },
+  () => undefined,
+);
+if (env.METRICS_TOKEN === undefined && env.NODE_ENV === 'production') {
+  logger.warn('METRICS_TOKEN is not set: /metrics answers 404 and this instance is not monitored');
+}
+const prometheus = createMetrics({
+  logger,
+  deliveries: metrics,
+  pool,
+  boss: () => boss,
+  limits: limitDefaultsFromEnv(env),
+});
+
 const app = createApp({
   nodeEnv: env.NODE_ENV,
   logger,
@@ -183,6 +203,7 @@ const app = createApp({
     ...(login === undefined ? {} : { login }),
   },
   apiDocs: apiDocsEnabled(env),
+  metrics: { metrics: prometheus, token: env.METRICS_TOKEN },
 });
 
 // Expired sessions are refused on every lookup; this only keeps the table small.

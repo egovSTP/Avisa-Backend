@@ -1,0 +1,4 @@
+# targets/api.yml: each API instance (application VM private address, port 4000).
+- targets: ['10.20.0.11:4000', '10.20.0.12:4000']
+  labels:
+    env: production

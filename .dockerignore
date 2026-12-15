@@ -6,6 +6,9 @@
 !tsconfig.json
 !tsconfig.build.json
 !src/
+# The migrator target (T4.4).
+!prisma/
+!prisma.config.ts
 !tools/unitel-sim/package.json
 src/**/*.test.ts
 # Generated locally by npm run db:generate; never part of the build context.

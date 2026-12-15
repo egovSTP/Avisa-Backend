@@ -1,0 +1,11 @@
+# Weekly restore test of the newest backup (deploy/backup/avisa-restore-test.sh).
+[Unit]
+Description=Avisa restore test (newest backup into a scratch database)
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/avisa/backup.env
+ExecStart=/opt/avisa/deploy/backup/avisa-restore-test.sh
+Nice=10

@@ -13,12 +13,15 @@ workers: Node.js LTS, TypeScript (strict), Express 5, PostgreSQL, Prisma, pg-bos
    Avisa is the OIDC client of Autentica and keeps their session; the browser holds
    only an opaque HttpOnly cookie, and /auth/* creates and ends it. Every other route
    except /health and /openapi.json is authenticated one way or the other; anything
-   else is rejected. Never trust a system or user id taken from the body or query.
+   else is rejected. /metrics is for Prometheus only: a bearer token (METRICS_TOKEN),
+   never on the PDI or the load balancer (ADR 0009). Never trust a system or user id taken from the body or query.
 2. The API never sends anything itself. POST /notifications validates, stores and
    enqueues in one transaction, then answers 202. Workers deliver.
 3. Per channel, a delivery moves queued -> sent -> delivered | failed and every
    transition is stored as an event. "sent" means accepted by the provider;
    "delivered" needs proof from the provider. Never report success you did not get.
+   The one way back: an operator may replay a failed delivery the provider never
+   took (failed -> queued, an event of kind replayed; ADR 0008).
 4. Idempotency: (system_id, idempotency_key) is unique. A repeated request returns
    the original notification; it never sends twice. Retries reuse the same
    provider message reference where the provider supports it.

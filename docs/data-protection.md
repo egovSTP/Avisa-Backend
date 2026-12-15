@@ -142,6 +142,21 @@ the worker and wherever the lookup command runs, and kept in the vault in produc
   they came from are gone. If the key leaks, the hashes of numbers can be reversed. Treat
   it like the webhook secrets key.
 
+### Backups
+
+The nightly backup (T4.4, [runbook.md](runbook.md#backups)) is a full `pg_dump`: it holds
+the content and recipients of every notification not yet purged on that night. A purge
+therefore reaches the backups only when the dumps taken before it rotate out
+(`BACKUP_KEEP_DAYS`, 14 by default, on `db` and off-site). Content is gone from every copy
+at most `CONTENT_RETENTION_DAYS` + `BACKUP_KEEP_DAYS` after a notification was created.
+
+- Dumps are root-only on `db`; the off-site copy is encrypted to `BACKUP_GPG_RECIPIENT`
+  when set (set it in production).
+- An erasure request is applied to the live database; restored backups are older, so after
+  a restore, re-apply the erasures made since the dump's date.
+- The restore test restores into a scratch database and drops it at once; it prints row
+  counts only.
+
 ## Answering a data subject request
 
 A person asks what Avisa sent them, or asks for it to be erased. Check their identity

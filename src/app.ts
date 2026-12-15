@@ -5,6 +5,8 @@
  * Order matters:
  *   helmet, request id, request log      every request
  *   GET /health/*, GET /openapi.json     public: outside authentication
+ *   GET /metrics                         Prometheus, with METRICS_TOKEN (ADR 0009); 404
+ *                                        without one. Not in the OpenAPI document.
  *   GET /docs                            public, when apiDocs is on: Swagger UI for /openapi.json
  *   /auth/*                              the Avisa-Frontend login (ADR 0006): these routes
  *                                        create, read and end the session themselves
@@ -32,6 +34,9 @@ import { requestLogger } from './middleware/request-logger.js';
 import { authRouter, type AuthRouterDeps } from './modules/auth/routes.js';
 import { healthRouter } from './modules/health/routes.js';
 import type { ReadinessCheck } from './modules/health/service.js';
+import { METRICS_PATH, metricsAccess } from './modules/metrics/auth.js';
+import type { Metrics } from './modules/metrics/registry.js';
+import { UnauthorizedError } from './http/errors.js';
 
 export const BODY_LIMIT = '256kb';
 
@@ -61,6 +66,8 @@ export interface AppDeps {
   auth?: Omit<AuthRouterDeps, 'logger'>;
   /** Serve Swagger UI at /docs (apiDocsEnabled(env) in the server). Default: off. */
   apiDocs?: boolean;
+  /** GET /metrics for Prometheus; without a token it answers 404 (ADR 0009). */
+  metrics?: { metrics: Metrics; token: string | undefined };
 }
 
 export const OPENAPI_PATH = '/openapi.json';
@@ -89,6 +96,34 @@ export function createApp(deps: AppDeps): express.Express {
       openapi,
     ),
   );
+
+  const metrics = deps.metrics;
+  if (metrics !== undefined) {
+    app.get(METRICS_PATH, (req, res, next) => {
+      const access = metricsAccess(metrics.token, req.get('authorization'));
+      if (access === 'off') {
+        next();
+        return;
+      }
+      res.set('Cache-Control', 'no-store');
+      if (access === 'unauthorized') {
+        next(
+          new UnauthorizedError('Credenciais de métricas em falta ou inválidas.', {
+            headers: { 'WWW-Authenticate': 'Bearer realm="avisa-metrics"' },
+          }),
+        );
+        return;
+      }
+      metrics.metrics.render().then(
+        (body) => {
+          res.type(metrics.metrics.contentType).send(body);
+        },
+        (error: unknown) => {
+          next(error);
+        },
+      );
+    });
+  }
 
   app.use('/auth', authRouter({ ...deps.auth, logger: deps.logger }, openapi));
 

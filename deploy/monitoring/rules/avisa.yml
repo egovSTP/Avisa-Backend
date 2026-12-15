@@ -1,0 +1,137 @@
+# Avisa alert rules (T4.4). Tested by tests/avisa.test.yml:
+#   docker run --rm -v "$PWD/deploy/monitoring:/m" --entrypoint promtool \
+#     prom/prometheus:v3.5.0 test rules /m/tests/avisa.test.yml
+#
+# Gauges read from the database (queues, webhooks, usage, e-mail rate) are the same on
+# every instance: rules take max without(instance). Counters are per process: rules sum.
+# severity: critical pages the on-call; warning goes to the team's mailbox.
+groups:
+  - name: avisa-availability
+    rules:
+      - alert: AvisaInstanceDown
+        expr: up{job=~"avisa-api|avisa-worker"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Instância {{ $labels.job }} {{ $labels.instance }} em baixo'
+          description: 'O Prometheus não consegue ler /metrics há 2 minutos. A outra instância continua a servir. docs/runbook.md#instance-down'
+
+      - alert: AvisaServiceDown
+        expr: sum by (job) (up{job=~"avisa-api|avisa-worker"}) == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Todas as instâncias de {{ $labels.job }} em baixo'
+          description: 'Nenhuma instância responde. avisa-api: os sistemas não conseguem pedir envios. avisa-worker: nada é enviado. docs/runbook.md#instance-down'
+
+      - alert: AvisaMetricsSourceDown
+        expr: max without (instance) (avisa_metrics_source_up) == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Métricas de {{ $labels.source }} ilegíveis'
+          description: 'Nenhuma instância consegue ler a fonte {{ $labels.source }} (base de dados ou fila) há 10 minutos: os alertas que dela dependem estão cegos. docs/runbook.md#instance-down'
+
+  - name: avisa-delivery
+    rules:
+      # The ready jobs of a delivery queue have grown throughout the last 10 minutes.
+      - alert: AvisaQueueGrowing
+        expr: |
+          max without (instance) (avisa_queue_jobs{queue=~"deliver-(sms|email|inapp)", state="ready"}) > 20
+          and
+          deriv(max without (instance) (avisa_queue_jobs{queue=~"deliver-(sms|email|inapp)", state="ready"})[5m:30s]) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Fila {{ $labels.queue }} a crescer há 10 minutos ({{ $value | printf "%.0f" }})'
+          description: 'Entram mais envios do que os workers despacham. Ver se os workers estão de pé e se o fornecedor responde. docs/runbook.md#queue-growing'
+
+      # Share of deliveries that ended failed, per channel, over 15 minutes, with at least
+      # 20 outcomes in that window. In-app is delivered at once; SMS and e-mail leave queued
+      # for sent (or failed).
+      - alert: AvisaDeliveryFailureRateHigh
+        expr: |
+          (
+            sum by (channel) (increase(avisa_deliveries_total{event="failed"}[15m]))
+            /
+            sum by (channel) (
+              increase(avisa_deliveries_total{event=~"sent|failed"}[15m])
+              or increase(avisa_deliveries_total{channel="inapp", event="delivered"}[15m])
+            )
+          ) > 0.10
+          and
+          sum by (channel) (
+            increase(avisa_deliveries_total{event=~"sent|failed"}[15m])
+            or increase(avisa_deliveries_total{channel="inapp", event="delivered"}[15m])
+          ) >= 20
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Mais de 10% dos envios por {{ $labels.channel }} falham ({{ $value | humanizePercentage }})'
+          description: 'Ver o código de erro mais frequente nos registos (last_error). Depois de resolvido, os envios falhados podem ser repetidos. docs/runbook.md#delivery-failure-rate'
+
+      - alert: AvisaProviderUnreachable
+        expr: max by (provider) (avisa_provider_up) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $labels.provider }} inacessível a partir de todos os workers'
+          description: 'Os envios por este fornecedor ficam em fila e, esgotadas as tentativas, falham. docs/runbook.md#provider-unreachable'
+
+      - alert: AvisaProviderUnreachableFromInstance
+        expr: avisa_provider_up == 0 and on (provider) max by (provider) (avisa_provider_up) == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.provider }} inacessível a partir de {{ $labels.instance }}'
+          description: 'Só esta instância não chega ao fornecedor: rede ou firewall da VM. docs/runbook.md#provider-unreachable'
+
+      - alert: AvisaEmailBacklog
+        expr: |
+          max without (instance) (avisa_email_rate_waiting)
+            > max without (instance) (avisa_email_rate_effective)
+          and on () max without (instance) (avisa_metrics_source_up{source="email-rate"}) == 1
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: 'E-mails à espera acima do limite horário há 1 hora'
+          description: 'Há mais e-mails prontos do que o servidor SMTP aceita numa hora (T3.2). docs/runbook.md#e-mail-backlog'
+
+  - name: avisa-usage
+    rules:
+      - alert: AvisaDailyLimitNear
+        expr: max without (instance) (avisa_daily_limit_usage_ratio) >= 0.8
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.system }} usou {{ $value | humanizePercentage }} do limite diário de {{ $labels.channel }}'
+          description: 'Ao chegar a 100%, novos pedidos deste canal são recusados (429) até à meia-noite UTC. O limite do sistema muda-se no painel. docs/runbook.md#daily-limits'
+
+      - alert: AvisaDailyLimitReached
+        expr: max without (instance) (avisa_daily_limit_usage_ratio) >= 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.system }} atingiu o limite diário de {{ $labels.channel }}'
+          description: 'Os pedidos deste canal são recusados com 429 até à meia-noite UTC. docs/runbook.md#daily-limits'
+
+  - name: avisa-webhooks
+    rules:
+      - alert: AvisaWebhookBacklogOld
+        expr: max without (instance) (avisa_webhook_oldest_pending_seconds) > 3600
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Webhooks de estado por entregar há mais de 1 hora ({{ $value | humanizeDuration }})'
+          description: 'Um sistema não responde aos webhooks, ou os workers não os enviam (WEBHOOK_SECRETS_KEY). docs/runbook.md#webhooks-behind'

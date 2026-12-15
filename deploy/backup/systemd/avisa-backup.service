@@ -1,0 +1,13 @@
+# Nightly backup of Avisa's database (deploy/backup/avisa-backup.sh). docs/runbook.md.
+[Unit]
+Description=Avisa database backup (pg_dump)
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/avisa/backup.env
+ExecStart=/opt/avisa/deploy/backup/avisa-backup.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

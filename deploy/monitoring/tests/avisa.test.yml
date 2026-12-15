@@ -1,0 +1,176 @@
+# promtool unit tests for rules/avisa.yml (CI job "Deploy config"; how to run: rules file).
+rule_files:
+  - ../rules/avisa.yml
+
+evaluation_interval: 30s
+
+tests:
+  - name: one API instance down warns; both down is critical
+    interval: 30s
+    input_series:
+      - series: 'up{job="avisa-api", instance="app1:4000"}'
+        values: '1 1 0x10'
+      - series: 'up{job="avisa-api", instance="app2:4000"}'
+        values: '1x6 0x6'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: AvisaInstanceDown
+        exp_alerts:
+          - exp_labels: { severity: warning, job: avisa-api, instance: 'app1:4000' }
+            exp_annotations:
+              summary: 'Instância avisa-api app1:4000 em baixo'
+              description: 'O Prometheus não consegue ler /metrics há 2 minutos. A outra instância continua a servir. docs/runbook.md#instance-down'
+      - eval_time: 3m
+        alertname: AvisaServiceDown
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: AvisaServiceDown
+        exp_alerts:
+          - exp_labels: { severity: critical, job: avisa-api }
+            exp_annotations:
+              summary: 'Todas as instâncias de avisa-api em baixo'
+              description: 'Nenhuma instância responde. avisa-api: os sistemas não conseguem pedir envios. avisa-worker: nada é enviado. docs/runbook.md#instance-down'
+
+  - name: a delivery queue growing for 10 minutes alerts; a steady one does not
+    interval: 30s
+    input_series:
+      # Reported by both instances (the same database).
+      - series: 'avisa_queue_jobs{queue="deliver-sms", state="ready", instance="w1"}'
+        values: '30+5x40'
+      - series: 'avisa_queue_jobs{queue="deliver-sms", state="ready", instance="w2"}'
+        values: '30+5x40'
+      - series: 'avisa_queue_jobs{queue="deliver-email", state="ready", instance="w1"}'
+        values: '500x40'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: AvisaQueueGrowing
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: AvisaQueueGrowing
+        exp_alerts:
+          - exp_labels: { severity: warning, queue: deliver-sms, state: ready }
+            exp_annotations:
+              summary: 'Fila deliver-sms a crescer há 10 minutos (200)'
+              description: 'Entram mais envios do que os workers despacham. Ver se os workers estão de pé e se o fornecedor responde. docs/runbook.md#queue-growing'
+
+  - name: SMS failing above 10% alerts per channel; e-mail at 5% does not
+    interval: 30s
+    input_series:
+      # Two workers. SMS: 3 failed and 7 sent per 30 s each.
+      - series: 'avisa_deliveries_total{channel="sms", event="failed", instance="w1"}'
+        values: '0+3x60'
+      - series: 'avisa_deliveries_total{channel="sms", event="sent", instance="w1"}'
+        values: '0+7x60'
+      - series: 'avisa_deliveries_total{channel="sms", event="failed", instance="w2"}'
+        values: '0+3x60'
+      - series: 'avisa_deliveries_total{channel="sms", event="sent", instance="w2"}'
+        values: '0+7x60'
+      - series: 'avisa_deliveries_total{channel="email", event="failed", instance="w1"}'
+        values: '0+1x60'
+      - series: 'avisa_deliveries_total{channel="email", event="sent", instance="w1"}'
+        values: '0+19x60'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: AvisaDeliveryFailureRateHigh
+        exp_alerts:
+          - exp_labels: { severity: critical, channel: sms }
+            exp_annotations:
+              summary: 'Mais de 10% dos envios por sms falham (30%)'
+              description: 'Ver o código de erro mais frequente nos registos (last_error). Depois de resolvido, os envios falhados podem ser repetidos. docs/runbook.md#delivery-failure-rate'
+
+  - name: too few outcomes never alert, whatever the share
+    interval: 30s
+    input_series:
+      - series: 'avisa_deliveries_total{channel="sms", event="failed", instance="w1"}'
+        values: '0x20 1x40'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: AvisaDeliveryFailureRateHigh
+        exp_alerts: []
+
+  - name: a provider no worker reaches is critical; one worker alone is a warning
+    interval: 30s
+    input_series:
+      - series: 'avisa_provider_up{provider="unitel", instance="w1"}'
+        values: '0x40'
+      - series: 'avisa_provider_up{provider="unitel", instance="w2"}'
+        values: '0x40'
+      - series: 'avisa_provider_up{provider="smtp", instance="w1"}'
+        values: '0x40'
+      - series: 'avisa_provider_up{provider="smtp", instance="w2"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: AvisaProviderUnreachable
+        exp_alerts:
+          - exp_labels: { severity: critical, provider: unitel }
+            exp_annotations:
+              summary: 'unitel inacessível a partir de todos os workers'
+              description: 'Os envios por este fornecedor ficam em fila e, esgotadas as tentativas, falham. docs/runbook.md#provider-unreachable'
+      - eval_time: 11m
+        alertname: AvisaProviderUnreachableFromInstance
+        exp_alerts:
+          - exp_labels: { severity: warning, provider: smtp, instance: w1 }
+            exp_annotations:
+              summary: 'smtp inacessível a partir de w1'
+              description: 'Só esta instância não chega ao fornecedor: rede ou firewall da VM. docs/runbook.md#provider-unreachable'
+
+  - name: daily limits near and reached
+    interval: 1m
+    input_series:
+      - series: 'avisa_daily_limit_usage_ratio{system="impostos", channel="sms", instance="a1"}'
+        values: '0.5 0.85 0.85 1 1'
+      - series: 'avisa_daily_limit_usage_ratio{system="impostos", channel="email", instance="a1"}'
+        values: '0.1x4'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: AvisaDailyLimitNear
+        exp_alerts:
+          - exp_labels: { severity: warning, system: impostos, channel: sms }
+            exp_annotations:
+              summary: 'impostos usou 85% do limite diário de sms'
+              description: 'Ao chegar a 100%, novos pedidos deste canal são recusados (429) até à meia-noite UTC. O limite do sistema muda-se no painel. docs/runbook.md#daily-limits'
+      - eval_time: 2m
+        alertname: AvisaDailyLimitReached
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: AvisaDailyLimitReached
+        exp_alerts:
+          - exp_labels: { severity: warning, system: impostos, channel: sms }
+            exp_annotations:
+              summary: 'impostos atingiu o limite diário de sms'
+              description: 'Os pedidos deste canal são recusados com 429 até à meia-noite UTC. docs/runbook.md#daily-limits'
+
+  - name: the e-mail backlog alerts only while its source is read
+    interval: 5m
+    input_series:
+      - series: 'avisa_email_rate_waiting{instance="w1"}'
+        values: '900x20'
+      - series: 'avisa_email_rate_effective{instance="w1"}'
+        values: '320x20'
+      - series: 'avisa_metrics_source_up{source="email-rate", instance="w1"}'
+        values: '1x20'
+      - series: 'avisa_email_rate_waiting{instance="w9"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: AvisaEmailBacklog
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: 'E-mails à espera acima do limite horário há 1 hora'
+              description: 'Há mais e-mails prontos do que o servidor SMTP aceita numa hora (T3.2). docs/runbook.md#e-mail-backlog'
+
+  - name: an old webhook backlog warns
+    interval: 1m
+    input_series:
+      - series: 'avisa_webhook_oldest_pending_seconds{instance="w1"}'
+        values: '4000+60x20'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: AvisaWebhookBacklogOld
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: 'Webhooks de estado por entregar há mais de 1 hora (1h 17m 40s)'
+              description: 'Um sistema não responde aos webhooks, ou os workers não os enviam (WEBHOOK_SECRETS_KEY). docs/runbook.md#webhooks-behind'
