@@ -52,6 +52,8 @@ export function documentationOnlyDeps(): FeatureDeps {
       senders: refusing(),
       templates: refusing(),
       testSendDailyLimit: 0,
+      limits: refusing(),
+      recipientHashKey: null,
     },
   };
 }

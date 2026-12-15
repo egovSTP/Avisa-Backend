@@ -16,6 +16,7 @@
  *   /admin/email-suppressions    search, remove
  *   /admin/notifications         search, view with events
  *   /admin/usage                 usage report, JSON or CSV (T4.2)
+ *   /admin/overview              today at a glance, for the home page (T5.4)
  */
 import type pg from 'pg';
 import type { Feature } from '../../app.js';
@@ -24,6 +25,8 @@ import { registerInstitutionRoutes } from '../institutions/routes.js';
 import { findInstitution } from '../institutions/repository.js';
 import type { InstitutionSync } from '../institutions/sync.js';
 import { registerAdminNotificationRoutes } from '../notifications/admin-routes.js';
+import { registerOverviewRoutes } from '../overview/routes.js';
+import type { RecipientHashKey } from '../retention/recipient-hash.js';
 import type { SenderAdminService } from '../senders/admin.js';
 import { registerSenderRoutes } from '../senders/routes.js';
 import { registerSuppressionRoutes } from '../suppressions/routes.js';
@@ -31,6 +34,7 @@ import { registerSystemRoutes } from '../systems/routes.js';
 import type { SystemService } from '../systems/service.js';
 import type { TemplateAdminService } from '../templates/admin.js';
 import { registerTemplateRoutes } from '../templates/routes.js';
+import type { LimitDefaults } from '../usage/limits.js';
 import { registerUsageRoutes } from '../usage/routes.js';
 import { ALL_INSTITUTIONS, actorOf, requireDashboardProfile } from './access.js';
 import { ADMIN_SECURITY, ADMIN_TAG, adminProblems } from './openapi.js';
@@ -44,6 +48,10 @@ export interface AdminDeps {
   senders: SenderAdminService;
   templates: TemplateAdminService;
   testSendDailyLimit: number;
+  /** The default daily limits, for the systems near them (overview). */
+  limits: LimitDefaults;
+  /** Finds purged notifications by recipient; null: only those not yet purged. */
+  recipientHashKey: RecipientHashKey | null;
 }
 
 export function adminFeature(deps: AdminDeps): Feature {
@@ -101,8 +109,12 @@ export function adminFeature(deps: AdminDeps): Feature {
       registerSenderRoutes(router, openapi, deps.senders);
       registerTemplateRoutes(router, openapi, deps.templates);
       registerSuppressionRoutes(router, openapi, { pool: deps.pool });
-      registerAdminNotificationRoutes(router, openapi, { pool: deps.pool });
+      registerAdminNotificationRoutes(router, openapi, {
+        pool: deps.pool,
+        recipientHashKey: deps.recipientHashKey,
+      });
       registerUsageRoutes(router, openapi, { pool: deps.pool });
+      registerOverviewRoutes(router, openapi, { pool: deps.pool, limits: deps.limits });
     },
   };
 }

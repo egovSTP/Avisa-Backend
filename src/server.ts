@@ -21,6 +21,7 @@ import { deliveryMetrics } from './modules/deliveries/metrics.js';
 import { deliveryStateMachine } from './modules/deliveries/state-machine.js';
 import { pgNotificationRepository } from './modules/notifications/repository.js';
 import { notificationService } from './modules/notifications/service.js';
+import { parseRecipientHashKey } from './modules/retention/recipient-hash.js';
 import { limitDefaultsFromEnv, usageLimits } from './modules/usage/limits.js';
 import {
   institutionApiClient,
@@ -168,6 +169,9 @@ const features = createFeatures({
       testSendDailyLimit: env.ADMIN_TEST_SEND_DAILY_LIMIT,
     }),
     testSendDailyLimit: env.ADMIN_TEST_SEND_DAILY_LIMIT,
+    limits: limitDefaultsFromEnv(env),
+    recipientHashKey:
+      env.RECIPIENT_HASH_KEY === undefined ? null : parseRecipientHashKey(env.RECIPIENT_HASH_KEY),
   },
 });
 
