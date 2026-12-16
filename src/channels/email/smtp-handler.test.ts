@@ -168,6 +168,7 @@ describe('smtpEmailHandler logging', () => {
     providerSerial: '1',
     ambiguousAttempts: 0,
     highPriority: false,
+    confidential: false,
     recipient: { phone: null, email: 'joana@example.org', userId: null },
     smsSenderId: null,
     smsSenderName: null,

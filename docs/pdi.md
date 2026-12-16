@@ -8,16 +8,17 @@ decision is in [ADR 0003](adr/0003-access-only-through-the-pdi.md) and
 
 Two groups of resources, all secured with a PDI application token:
 
-| Method | Resource                         | Who calls it                 | Avisa headers                 |
-| ------ | -------------------------------- | ---------------------------- | ----------------------------- |
-| POST   | `/notifications`                 | State systems                | `X-API-Key`                   |
-| GET    | `/notifications/{id}`            | State systems                | `X-API-Key`                   |
-| GET    | `/me/notifications`              | Portal backends (proxies)    | `X-API-Key`, `X-User-Token`   |
-| GET    | `/me/notifications/unread-count` | Portal backends              | `X-API-Key`, `X-User-Token`   |
-| GET    | `/me/notifications/stream`       | Portal backends (SSE stream) | the same, and `Last-Event-ID` |
-| POST   | `/me/notifications/read-all`     | Portal backends              | `X-API-Key`, `X-User-Token`   |
-| POST   | `/me/notifications/{id}/read`    | Portal backends              | `X-API-Key`, `X-User-Token`   |
-| DELETE | `/me/notifications/{id}`         | Portal backends              | `X-API-Key`, `X-User-Token`   |
+| Method | Resource                         | Who calls it                                                          | Avisa headers                 |
+| ------ | -------------------------------- | --------------------------------------------------------------------- | ----------------------------- |
+| POST   | `/notifications`                 | State systems                                                         | `X-API-Key`                   |
+| GET    | `/notifications/{id}`            | State systems                                                         | `X-API-Key`                   |
+| GET    | `/me/notifications`              | Portal backends (proxies)                                             | `X-API-Key`, `X-User-Token`   |
+| GET    | `/me/notifications/unread-count` | Portal backends                                                       | `X-API-Key`, `X-User-Token`   |
+| GET    | `/me/notifications/stream`       | Portal backends (SSE stream)                                          | the same, and `Last-Event-ID` |
+| POST   | `/me/notifications/read-all`     | Portal backends                                                       | `X-API-Key`, `X-User-Token`   |
+| GET    | `/me/notifications/{id}`         | Portal backends (one item; a confidential one always without content) | `X-API-Key`, `X-User-Token`   |
+| POST   | `/me/notifications/{id}/read`    | Portal backends                                                       | `X-API-Key`, `X-User-Token`   |
+| DELETE | `/me/notifications/{id}`         | Portal backends                                                       | `X-API-Key`, `X-User-Token`   |
 
 Nothing else of Avisa is published. `/admin` and `/auth` belong to Avisa-Frontend, which
 calls Avisa directly (it also uses `/me` directly, with its session cookie); `/health` and

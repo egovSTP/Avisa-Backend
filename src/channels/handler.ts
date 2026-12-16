@@ -63,6 +63,11 @@ export interface DeliveryToSend {
   ambiguousAttempts: number;
   /** The notification's template is flagged high priority (false for raw text). */
   highPriority: boolean;
+  /**
+   * A confidential message (T9.2): content below is already opened by the processor. SMS
+   * and e-mail hold only the fixed notice; the inbox seals the item again (inbox-handler).
+   */
+  confidential: boolean;
   recipient: {
     phone: string | null;
     email: string | null;

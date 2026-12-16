@@ -27,15 +27,21 @@
  * So, unlike a single person's item, a group's items may be in inboxes before the delivery
  * is marked delivered (ADR 0010).
  *
+ * A confidential message (T9.2) reaches one person, never a group: its title, body and link
+ * are sealed again for the item (AES-256-GCM, bound to the notification and the person),
+ * and nothing of them is stored in clear. Without CONTENT_ENCRYPTION_KEY: 'retry'
+ * (CONTENT_KEY_UNAVAILABLE).
+ *
  * Never logs the content, the link, or who is in a group.
  */
 import type pg from 'pg';
+import { aad, seal, type ContentKeyring } from '../../modules/confidential/content-cipher.js';
 import { withTransaction } from '../../db/transaction.js';
 import type { Logger } from '../../logging/logger.js';
 import type { GroupResolver } from '../../modules/groups/resolver.js';
 import type { InboxEventBus } from '../../modules/inbox/events.js';
 import { isAllowedInappLink } from '../../modules/inbox/links.js';
-import type { InboxRepository } from '../../modules/inbox/repository.js';
+import type { InboxRepository, NewInboxItem } from '../../modules/inbox/repository.js';
 import type { ChannelHandler, DeliveryToSend, HandlerResult } from '../handler.js';
 
 export const INBOX_PROVIDER_STATUS = 'STORED';
@@ -55,6 +61,10 @@ export const INBOX_ERRORS = {
   groupRoleNotFound: 'GROUP_ROLE_NOT_FOUND',
   /** Nobody of the institution holds the role. */
   groupEmpty: 'GROUP_EMPTY',
+  /** A confidential item, but this worker has no CONTENT_ENCRYPTION_KEY: retried. */
+  contentKeyUnavailable: 'CONTENT_KEY_UNAVAILABLE',
+  /** A confidential notification to a group: never accepted, never delivered. */
+  confidentialGroup: 'CONFIDENTIAL_GROUP',
 } as const;
 
 export const DEFAULT_FANOUT_CHUNK_SIZE = 250;
@@ -75,6 +85,8 @@ export interface InboxHandlerDeps {
   linkDomains: readonly string[];
   /** Group recipients (T6.2); without it a group delivery fails (GROUPS_NOT_CONFIGURED). */
   groups?: InboxGroupDeps;
+  /** Seals confidential items (T9.2). */
+  contentKeyring?: ContentKeyring | null;
 }
 
 type Group = NonNullable<DeliveryToSend['recipient']['group']>;
@@ -181,10 +193,31 @@ export function inboxHandler(deps: InboxHandlerDeps): ChannelHandler {
       };
       if (person === null) {
         if (group == null) throw new Error('unreachable: checked above');
+        if (delivery.confidential) {
+          return { outcome: 'failed', errorCode: INBOX_ERRORS.confidentialGroup };
+        }
         return fanOut(delivery, group, content, db, signal);
       }
+      let stored: Omit<NewInboxItem, 'userId' | 'notificationId' | 'systemId'> = content;
+      if (delivery.confidential) {
+        const keyring = deps.contentKeyring ?? null;
+        if (keyring === null) {
+          return { outcome: 'retry', errorCode: INBOX_ERRORS.contentKeyUnavailable };
+        }
+        stored = {
+          title: null,
+          body: null,
+          link: null,
+          priority: content.priority,
+          sealed: seal(keyring, aad.inboxItem(delivery.notificationId, person), {
+            title: content.title,
+            body: content.body,
+            link: content.link,
+          }),
+        };
+      }
       const item = await deps.repository.insert(db, {
-        ...content,
+        ...stored,
         userId: person,
         notificationId: delivery.notificationId,
         systemId: delivery.systemId,

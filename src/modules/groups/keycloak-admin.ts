@@ -115,6 +115,8 @@ export interface KeycloakPerson {
 export interface KeycloakPeopleApi {
   /** Users whose e-mail is exactly this one (case ignored); usually none or one. */
   usersByEmail(email: string): Promise<KeycloakPerson[]>;
+  /** The user with this id (sub), or null (T9.2: a confidential message's recipient). */
+  userById(id: string): Promise<KeycloakPerson | null>;
 }
 
 const tokenSchema = z.object({
@@ -285,6 +287,23 @@ export function keycloakAdminClient(
         what,
       );
       return list(body, groupSchema, what);
+    },
+
+    async userById(id) {
+      const what = 'user by id';
+      const body = await get(`/users/${encodeURIComponent(id)}`, {}, what);
+      if (body === null) return null;
+      const parsed = personSchema.safeParse(body);
+      if (!parsed.success) throw new KeycloakAdminError(`${what} is not a user as documented`);
+      const user = parsed.data;
+      return {
+        id: user.id,
+        enabled: user.enabled === true,
+        email: user.email ?? null,
+        firstName: user.firstName ?? null,
+        lastName: user.lastName ?? null,
+        attributes: user.attributes ?? null,
+      };
     },
 
     async usersByEmail(email) {

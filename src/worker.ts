@@ -92,6 +92,7 @@ import { workerHealthServer } from './modules/health/worker-server.js';
 import { webhookProcessor } from './modules/webhooks/processor.js';
 import { webhookRecorder } from './modules/webhooks/recorder.js';
 import { retentionPurge } from './modules/retention/purge.js';
+import { contentKeyringFromEnv } from './modules/confidential/content-cipher.js';
 import { parseRecipientHashKey } from './modules/retention/recipient-hash.js';
 import { pgWebhookRepository } from './modules/webhooks/repository.js';
 import { parseMasterKey } from './modules/webhooks/secrets.js';
@@ -187,10 +188,21 @@ const groupMembers =
       });
 // The inbox is Avisa's own table, not a remote provider: real everywhere (T6.1).
 // inbox.created is published in this process; real time (T6.4) will listen to it.
+// Confidential messages (T9.2): opened to deliver them, sealed again in the inbox.
+const contentKeyring = contentKeyringFromEnv(env);
+if (contentKeyring === null) {
+  logger.warn('CONTENT_ENCRYPTION_KEY is not set: confidential messages cannot be delivered');
+} else {
+  logger.info('confidential content key', {
+    keyId: contentKeyring.current.id,
+    previousKeyIds: contentKeyring.previous.map((key) => key.id),
+  });
+}
 const inboxDeps = {
   repository: pgInboxRepository(),
   events: inboxEvents,
   linkDomains: env.INAPP_LINK_DOMAINS,
+  contentKeyring,
 };
 handlers.inapp = inboxHandler(inboxDeps);
 let unitelClient: UnitelClient | undefined;
@@ -336,6 +348,7 @@ const processor = deliveryProcessor({
   maxAttempts,
   // Only SMS waits for proof: SMTP gives none, in-app is delivered once stored.
   confirmationWindowMs: { sms: env.DELIVERY_CONFIRMATION_WINDOW_HOURS * 3_600_000 },
+  contentKeyring,
 });
 const confirmation = deliveryConfirmation({ pool, stateMachine, logger });
 

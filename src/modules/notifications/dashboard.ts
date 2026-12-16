@@ -10,16 +10,39 @@
  * queue jobs (NotificationService.submitFromDashboard). The notification records origin
  * dashboard and who sent it. Nothing here logs or returns the content.
  *
+ * A confidential send (T9.2) needs its person in Autentica: found by id through the
+ * Keycloak Admin client, enabled, and (for a manager) of their institution, by the rule the
+ * people lookup applies; anyone else is "not found" (404). The notice e-mail goes to the
+ * address Autentica holds for them; without one, e-mail cannot be chosen (400).
+ *
  * preview() renders free text per channel as it would arrive: the SMS in GSM-7 with its
  * parts, the e-mail in the common layout with the system's name and logo, the in-app item.
  */
 import type pg from 'pg';
 import { layOutEmail } from '../../channels/email/message.js';
 import { smsSize, toGsm7 } from '../../channels/sms/gsm7.js';
-import { ConflictError, ForbiddenError, NotFoundError } from '../../http/errors.js';
+import {
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  ServiceUnavailableError,
+  ValidationError,
+} from '../../http/errors.js';
+import type { Logger } from '../../logging/logger.js';
 import { isAdmin, type AdminActor } from '../admin/access.js';
+import {
+  KeycloakAdminError,
+  type KeycloakPeopleApi,
+  type KeycloakPerson,
+} from '../groups/keycloak-admin.js';
+import { userBelongsToInstitution } from '../groups/membership.js';
 import type { DashboardSendRequest } from './schemas.js';
-import { DEFAULT_SMS_MAX_PARTS, type NotificationService, type SubmitResult } from './service.js';
+import {
+  DEFAULT_SMS_MAX_PARTS,
+  type ConfidentialSend,
+  type NotificationService,
+  type SubmitResult,
+} from './service.js';
 
 export interface DashboardPreviewRequest {
   systemId: string;
@@ -50,6 +73,14 @@ export interface DashboardSendsDeps {
   notifications: NotificationService;
   /** SMS_MAX_PARTS, as the notification service has it. */
   smsMaxParts?: number;
+  /**
+   * People in Autentica, for confidential sends (T9.2). Null when AUTENTICA_ADMIN_CLIENT_ID
+   * is not set: a confidential send is then a 503.
+   */
+  directory?: KeycloakPeopleApi | null;
+  /** AUTENTICA_INSTITUTION_ATTRIBUTE: which people a manager may reach. */
+  institutionAttribute?: string;
+  logger?: Logger;
 }
 
 interface SystemRow {
@@ -82,10 +113,67 @@ export function dashboardSends(deps: DashboardSendsDeps): DashboardSends {
     return system;
   }
 
+  /** A confidential message's person, checked in Autentica, and their address there. */
+  async function confidentialFor(
+    actor: AdminActor,
+    system: SystemRow,
+    body: DashboardSendRequest,
+  ): Promise<ConfidentialSend> {
+    const directory = deps.directory ?? null;
+    const userId = body.recipient.userId;
+    if (directory === null || userId === undefined) {
+      throw new ServiceUnavailableError(
+        'As mensagens confidenciais não estão disponíveis neste Avisa: falta a ligação ao ' +
+          'Autentica.',
+      );
+    }
+    let person: KeycloakPerson | null;
+    try {
+      person = await directory.userById(userId);
+    } catch (error) {
+      if (!(error instanceof KeycloakAdminError)) throw error;
+      deps.logger?.warn('confidential send: Autentica lookup failed', {
+        actor: actor.sub,
+        reason: error.reason,
+      });
+      throw new ServiceUnavailableError(
+        'Não foi possível consultar o Autentica. Tente de novo dentro de momentos.',
+        { cause: error },
+      );
+    }
+    const reachable =
+      person?.enabled === true &&
+      (isAdmin(actor) ||
+        userBelongsToInstitution(
+          person,
+          actor.institutionId,
+          deps.institutionAttribute ?? 'institutionId',
+        ));
+    if (person === null || !reachable) {
+      throw new NotFoundError('Não há nenhuma pessoa ativa no Autentica com este identificador.');
+    }
+    let recipientEmail: string | null = null;
+    if (body.channels.includes('email')) {
+      recipientEmail = person.email?.toLowerCase() ?? null;
+      if (recipientEmail === null || !/^[^\s@]+@[^\s@]+$/.test(recipientEmail)) {
+        throw new ValidationError([
+          {
+            location: 'body',
+            pointer: '/channels',
+            detail:
+              'Esta pessoa não tem e-mail no Autentica: o aviso não pode ir por e-mail. ' +
+              'Retire o canal email.',
+          },
+        ]);
+      }
+    }
+    return { systemDisplayName: system.display_name, recipientEmail };
+  }
+
   return {
     async send(actor, body) {
-      // The API's request is the body without the system and the key.
-      const { systemId, idempotencyKey, ...request } = body;
+      // The API's request is the body without the system, the key and the flag.
+      const { systemId, idempotencyKey, confidential, ...request } = body;
       const system = await systemFor(actor, systemId);
       if (system.status !== 'active') {
         throw new ConflictError(
@@ -100,6 +188,7 @@ export function dashboardSends(deps: DashboardSendsDeps): DashboardSends {
         sentBy: { sub: actor.sub, name: actor.name },
         idempotencyKey,
         request,
+        confidential: confidential === true ? () => confidentialFor(actor, system, body) : null,
       });
     },
 

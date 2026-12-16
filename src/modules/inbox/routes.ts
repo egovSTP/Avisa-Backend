@@ -5,6 +5,8 @@
  *   GET    /me/notifications/unread-count   {count, bySystem}: cheap enough to poll
  *   POST   /me/notifications/{id}/read      mark as read (idempotent)
  *   POST   /me/notifications/read-all       all, or one system's
+ *   GET    /me/notifications/{id}           one item; a confidential one with its content,
+ *                                           for its owner on Avisa-Frontend (T9.2)
  *   DELETE /me/notifications/{id}           remove from the inbox (the row stays)
  *   GET    /me/notifications/stream         new items as they arrive, Server-Sent Events
  *                                           (T6.4, stream.ts)
@@ -25,6 +27,7 @@ import { z } from '../../http/zod.js';
 import { validate } from '../../middleware/validate.js';
 import {
   inboxItemParamsSchema,
+  inboxItemSchema,
   inboxListQuerySchema,
   inboxPageSchema,
   ME_TAG,
@@ -209,6 +212,38 @@ export function meFeature(service: MeInboxService, streams?: InboxStreams): Feat
         async (req, res) => {
           await service.markRead(userOf(req), req.params.id);
           res.status(204).end();
+        },
+      );
+
+      openapi.registerPath({
+        method: 'get',
+        path: '/me/notifications/{id}',
+        tags: [ME_TAG],
+        summary: 'Uma notificação',
+        description:
+          'Como na lista. Uma mensagem confidencial vem aqui com o conteúdo (título, texto, ' +
+          'ligação), só para a própria pessoa com a sessão do Avisa; a primeira abertura fica ' +
+          'registada (openedAt) e a mensagem passa a lida. Pelos portais do Estado, uma ' +
+          'mensagem confidencial vem sempre sem conteúdo.',
+        security,
+        request: { params: inboxItemParamsSchema },
+        responses: {
+          200: {
+            description: 'A notificação.',
+            content: { 'application/json': { schema: inboxItemSchema } },
+          },
+          ...problems,
+          ...notFound,
+          503: problemResponse(
+            'Não foi possível validar o token, ou abrir a mensagem confidencial, neste momento.',
+          ),
+        },
+      });
+      router.get(
+        '/notifications/:id',
+        validate({ params: inboxItemParamsSchema }),
+        async (req, res) => {
+          res.json(await service.open(userOf(req), req.params.id));
         },
       );
 

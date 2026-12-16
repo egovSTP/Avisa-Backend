@@ -7,6 +7,7 @@
  */
 import type pg from 'pg';
 import type { Queryable } from '../../db/transaction.js';
+import type { Sealed } from '../confidential/content-cipher.js';
 import type { Channel, DeliveryStatus } from './schemas.js';
 
 export interface NewNotification {
@@ -28,6 +29,8 @@ export interface NewNotification {
    * A test send is a dashboard one too, without it (origin dashboard, testRequestedBy).
    */
   sentBy?: { sub: string; name: string | null } | null;
+  /** A confidential message (T9.2): its content goes in with insertSealedContent(). */
+  confidential?: boolean;
 }
 
 export interface NewContent {
@@ -107,6 +110,16 @@ export interface NotificationRepository {
    */
   insertNotification(client: pg.PoolClient, notification: NewNotification): Promise<string | null>;
   insertContent(client: pg.PoolClient, notificationId: string, content: NewContent): Promise<void>;
+  /**
+   * A confidential notification's content (T9.2): only the ciphertext and its key id, every
+   * clear column null; purged after retentionDays.
+   */
+  insertSealedContent(
+    client: pg.PoolClient,
+    notificationId: string,
+    sealed: Sealed,
+    retentionDays: number,
+  ): Promise<void>;
   /** Each delivery starts queued, with its first event (null -> queued). */
   insertQueuedDeliveries(
     client: pg.PoolClient,
@@ -219,10 +232,10 @@ export function pgNotificationRepository(db: Queryable): NotificationRepository 
                                     template_version_id, callback_url, is_test,
                                     test_requested_by, recipient_group_client_id,
                                     recipient_group_role, recipient_group_institution_id,
-                                    origin, sent_by_sub, sent_by_name)
+                                    origin, sent_by_sub, sent_by_name, confidential)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text IS NOT NULL, $10, $11, $12, $13,
                  CASE WHEN $10::text IS NOT NULL OR $14::text IS NOT NULL
-                      THEN 'dashboard' ELSE 'api' END::notification_origin, $14, $15)
+                      THEN 'dashboard' ELSE 'api' END::notification_origin, $14, $15, $16)
          ON CONFLICT (system_id, idempotency_key) DO NOTHING
          RETURNING id`,
         [
@@ -241,6 +254,7 @@ export function pgNotificationRepository(db: Queryable): NotificationRepository 
           n.recipientGroup?.institutionId ?? null,
           n.sentBy?.sub ?? null,
           n.sentBy?.name ?? null,
+          n.confidential === true,
         ],
       );
       return rows[0]?.id ?? null;
@@ -264,6 +278,14 @@ export function pgNotificationRepository(db: Queryable): NotificationRepository 
           c.inappLink,
           c.retentionDays,
         ],
+      );
+    },
+
+    async insertSealedContent(client, notificationId, sealed, retentionDays) {
+      await client.query(
+        `INSERT INTO notification_contents (notification_id, sealed, key_id, purge_after)
+         VALUES ($1, $2, $3, now() + make_interval(days => $4))`,
+        [notificationId, sealed.data, sealed.keyId, retentionDays],
       );
     },
 

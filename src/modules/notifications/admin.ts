@@ -66,6 +66,8 @@ export interface NotificationLine {
   origin: 'api' | 'dashboard';
   /** Who sent it from the dashboard (not a test send); null otherwise. */
   sentBy: { sub: string; name: string | null } | null;
+  /** A confidential message (T9.2): its content is never shown, as no content is. */
+  confidential: boolean;
   deliveries: DeliveryLine[];
 }
 
@@ -120,6 +122,7 @@ interface Row {
   origin: 'api' | 'dashboard';
   sent_by_sub: string | null;
   sent_by_name: string | null;
+  confidential: boolean;
   deliveries: (Omit<DeliveryLine, 'sentAt' | 'deliveredAt' | 'failedAt' | 'updatedAt'> & {
     sentAt: string | null;
     deliveredAt: string | null;
@@ -158,6 +161,7 @@ function toLine(row: Row): NotificationLine {
     test: row.is_test,
     origin: row.origin,
     sentBy: row.sent_by_sub === null ? null : { sub: row.sent_by_sub, name: row.sent_by_name },
+    confidential: row.confidential,
     deliveries: row.deliveries.map((d) => ({
       ...d,
       sentAt: date(d.sentAt),
@@ -173,7 +177,7 @@ const SELECT = `
          y.institution_id, n.reference, n.created_at, t.key AS template_key,
          v.version AS template_version, n.recipient_phone, n.recipient_email,
          n.recipient_user_id, n.recipient_group_role, n.recipient_group_institution_id,
-         n.is_test, n.origin, n.sent_by_sub, n.sent_by_name,
+         n.is_test, n.origin, n.sent_by_sub, n.sent_by_name, n.confidential,
          coalesce((SELECT json_agg(json_build_object(
                      'channel', d.channel, 'status', d.status, 'attempts', d.attempts,
                      'lastError', d.last_error, 'smsParts', d.sms_parts,

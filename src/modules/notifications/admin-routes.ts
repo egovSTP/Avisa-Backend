@@ -107,6 +107,9 @@ const lineSchema = z
       })
       .nullable()
       .openapi({ description: 'Quem a enviou do painel; null nas outras e nos envios de teste.' }),
+    confidential: z.boolean().openapi({
+      description: 'Mensagem confidencial (T9.2): só a pessoa a lê, na sua caixa.',
+    }),
     deliveries: z.array(deliveryLineSchema),
   })
   .openapi('AdminNotification');

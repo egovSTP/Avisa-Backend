@@ -61,7 +61,9 @@ Secrets live in root-only files on each VM, never in an image or in this reposit
 at least: `DATABASE_URL` (avisa_app), `AUTENTICA_*`, `FRONTEND_URL`,
 `AUTENTICA_CLIENT_SECRET`, `SESSION_SECRET`, `PDI_GATEWAY_SECRET` (behind the load balancer
 `PDI_ALLOWED_IPS` cannot work), `METRICS_TOKEN`, the `UNITEL_*` and `SMTP_*` and
-`BOUNCE_IMAP_*` blocks, `WEBHOOK_SECRETS_KEY`, `RECIPIENT_HASH_KEY`, the Institutions API
+`BOUNCE_IMAP_*` blocks, `WEBHOOK_SECRETS_KEY`, `RECIPIENT_HASH_KEY`,
+`CONTENT_ENCRYPTION_KEY` (confidential messages: back it up apart, losing it loses the
+unread ones; rotation in [data-protection.md](data-protection.md)), the Institutions API
 trio. `NODE_ENV=production` is set by the compose file. When INIC has a vault, it renders
 the same files; nothing else changes.
 

@@ -1,7 +1,7 @@
 # 0011. Sending from the dashboard, and confidential messages
 
 - Status: proposed
-- Date: 2026-12-16 (T9.1 decisions added 2026-12-16)
+- Date: 2026-12-16 (T9.1 and T9.2 decisions added 2026-12-16)
 
 ## Context
 
@@ -81,6 +81,37 @@ ADR 0010); a published template with its variables, or free text.
 
 A person without an Autentica account cannot receive a confidential message: accepted,
 since reading it needs a sign-in.
+
+**How confidential messages behave (T9.2).**
+
+1. **The request.** `confidential: true` on `POST /admin/notifications`. It needs
+   `recipient.userId` and the `inapp` channel; a group, a typed `recipient.email` and text
+   for SMS or e-mail are refused (400): the notice is Avisa's, and its address is
+   Autentica's. A template needs only in-app content; only that is rendered. The flag is
+   part of the request's fingerprint: the same key in clear is another request (409).
+2. **The person is checked in Autentica when the send is accepted** (after the
+   idempotency check, so a repeat still returns the original): found by id through the
+   Keycloak Admin client, enabled, and for a manager of their institution (the people
+   lookup's rule); anyone else is 404. With e-mail chosen and no address in Autentica, 400.
+3. **What is sealed.** The whole content row (variables, in-app title, body and link, and
+   the notice texts), as one AES-256-GCM ciphertext bound to the notification's id; the
+   inbox item's title, body and link, bound to the notification and the person. Every clear
+   column stays null (CHECK). The worker opens it under the delivery's lock and gives each
+   channel only its own part: the SMS and e-mail handlers never see the message.
+4. **Keys.** The key id is derived from the key (a SHA-256 prefix), so the API and the
+   worker agree with nothing more to set. Rotation keeps earlier keys in
+   `CONTENT_ENCRYPTION_PREVIOUS_KEYS` for the retention period and never re-encrypts: every
+   row expires within it (docs/data-protection.md). Without a key that opens a row, a
+   delivery is retried, then failed with `CONTENT_KEY_UNAVAILABLE` (replayable, ADR 0008);
+   an opening answers 503. Without `CONTENT_ENCRYPTION_KEY` a confidential send is 503.
+5. **Reading it.** The list keeps its path: `GET /me/notifications` shows the item without
+   content ("Mensagem confidencial de <sistema>"; "Mensagem expirada" once purged), and the
+   new `GET /me/notifications/{id}` gives the content. Opening records `opened_at` and
+   marks it read.
+6. **Only on Avisa-Frontend.** A State portal reads `/me` on the person's behalf, with its
+   own API key: it gets a confidential item without content, always, and its request does
+   not count as opening. The bell shows that a message came and sends the person to the
+   Avisa inbox page (the notice's link).
 
 ## Consequences
 

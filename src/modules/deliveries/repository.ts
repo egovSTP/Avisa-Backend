@@ -4,6 +4,7 @@
  */
 import type pg from 'pg';
 import type { DeliveryToSend } from '../../channels/handler.js';
+import type { Sealed } from '../confidential/content-cipher.js';
 import type { DeliveryChannel } from '../../queue/delivery-queue.js';
 import type { DeliveryStatus } from '../notifications/schemas.js';
 
@@ -15,6 +16,11 @@ export interface LockedDelivery extends DeliveryToSend {
   /** False when the notification has no content row. The retention purge (T4.3) keeps the
    * row and nulls its columns, which hasContentFor() in the processor sees. */
   hasContent: boolean;
+  /**
+   * A confidential notification's content, still sealed (T9.2): content is all null until
+   * the processor opens it. Null for any other notification, and once purged.
+   */
+  sealed: Sealed | null;
 }
 
 interface LockedRow {
@@ -43,6 +49,9 @@ interface LockedRow {
   recipient_group_role: string | null;
   recipient_group_institution_id: string | null;
   has_content: boolean;
+  confidential: boolean;
+  sealed: Buffer | null;
+  key_id: string | null;
   sms_text: string | null;
   email_subject: string | null;
   email_text: string | null;
@@ -91,7 +100,8 @@ export function pgDeliveryRepository(): DeliveryRepository {
                 n.recipient_phone, n.recipient_email, n.recipient_user_id,
                 n.recipient_group_client_id, n.recipient_group_role,
                 n.recipient_group_institution_id,
-                c.notification_id IS NOT NULL AS has_content,
+                c.notification_id IS NOT NULL AS has_content, n.confidential,
+                c.sealed, c.key_id,
                 c.sms_text, c.email_subject, c.email_text, c.email_html, c.inapp_title, c.inapp_body,
                 c.inapp_link
            FROM deliveries d
@@ -151,6 +161,11 @@ export function pgDeliveryRepository(): DeliveryRepository {
                 credentialRef: row.email_sender_credential_ref,
               },
         hasContent: row.has_content,
+        confidential: row.confidential,
+        sealed:
+          row.sealed === null || row.key_id === null
+            ? null
+            : { keyId: row.key_id, data: row.sealed },
         content: {
           smsText: row.sms_text,
           emailSubject: row.email_subject,

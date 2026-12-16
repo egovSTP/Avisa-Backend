@@ -149,6 +149,7 @@ erDiagram
         notification_origin origin "api or dashboard (T9.1)"
         text sent_by_sub "dashboard send: Autentica sub"
         text sent_by_name "their name then"
+        boolean confidential "T9.2: one person, sealed"
         timestamptz created_at
     }
     notification_contents {
@@ -161,6 +162,8 @@ erDiagram
         text inapp_title
         text inapp_body
         text inapp_link
+        bytea sealed "confidential: all of it, AES-256-GCM"
+        text key_id "the key that sealed it"
         timestamptz purge_after
         timestamptz purged_at "content nulled"
     }
@@ -177,6 +180,10 @@ erDiagram
         timestamptz read_at
         timestamptz deleted_at
         timestamptz purged_at
+        boolean confidential "T9.2"
+        bytea sealed "confidential: title, body, link"
+        text key_id
+        timestamptz opened_at "confidential: first opening"
     }
     deliveries {
         uuid id PK
@@ -302,7 +309,7 @@ erDiagram
 | `templates`              | A message template owned by one system, addressed by a key unique within that system; or, without a system, a ready-to-use base template (T3.3), read-only, copied into a system to be used (`based_on_template_id`). `high_priority` lets its e-mails use the reserved share of the hourly allowance (T3.2).                                                                                                                                                                                                                                            |
 | `template_versions`      | An immutable version of a template: declared variables (with examples) and content per channel. Its channels are those with content. A draft until `published_at` is set; drafts are never sent.                                                                                                                                                                                                                                                                                                                                                         |
 | `notifications`          | One accepted request: system, idempotency key and request hash, the caller's reference, recipient, template version, callback. `is_test`: a test send from the admin API, to the person who asked (`test_requested_by`), with no webhook. `origin`: `api` (a system, through the PDI) or `dashboard` (T9.1: a person sending on behalf of a system, `sent_by_sub` and `sent_by_name`; test sends too); a dashboard send gets no webhook. A group recipient (T6.2, inapp only) is stored as its Keycloak client, role and institution, never its members. |
-| `notification_contents`  | The personal content of a notification (variables, rendered text per channel). The retention purge (T4.3) nulls it and sets `purged_at`; the row stays.                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `notification_contents`  | The personal content of a notification (variables, rendered text per channel). The retention purge (T4.3) nulls it and sets `purged_at`; the row stays. A confidential notification (T9.2) keeps all of it in `sealed` (AES-256-GCM, key `key_id`) and nothing in clear, and is purged after `CONFIDENTIAL_RETENTION_DAYS`.                                                                                                                                                                                                                              |
 | `deliveries`             | One channel of one notification: status, sender used, provider reference, the serial Avisa gives the provider (Unitel's SerialNo), attempts and ambiguous attempts, last error, SMS parts, timestamps. `recipient_count` (inapp only): the people whose inbox got it (T6.2).                                                                                                                                                                                                                                                                             |
 | `delivery_events`        | Append-only history of every status change of a delivery, with the provider's raw status code; `applied = false` marks a late update that did not change the status. `kind = unconfirmed` records that the confirmation window ended with no proof (T2.3): the status stays, no webhook. `kind = replayed` records an operator's replay of a failed delivery, `failed → queued`, with who and why in `detail` (T4.4, ADR 0008). Never the message body.                                                                                                  |
 | `system_webhook_secrets` | The secrets that sign a system's webhooks (T1.6, ADR 0005): encrypted with AES-256-GCM, a public prefix, expiry. Two sign at once during a rotation.                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -317,7 +324,7 @@ erDiagram
 | `sms_usage_daily`        | SMS (messages and parts) accepted by Unitel per day (UTC), system, institution and Sender ID (one Unitel account each), counted in the transaction that moves the delivery to `sent`.                                                                                                                                                                                                                                                                                                                                                                    |
 | `user_sessions`          | A person's Avisa-Frontend session (ADR 0006): SHA-256 of the cookie, identity and roles read at login, Keycloak `sid`, the ID token (logout hint only). No access or refresh token.                                                                                                                                                                                                                                                                                                                                                                      |
 | `admin_audit_log`        | Append-only: one row per admin write (T4.1), in the write's transaction: who (Autentica `sub` or `cli:<user>`, profile), what (`action`, target, institution), the changed fields (`diff`; never a secret or message body) and the request id.                                                                                                                                                                                                                                                                                                           |
-| `inbox_items`            | A person's in-app inbox (T6.1): one item per notification and person, written by the inapp channel in the transaction that marks its delivery `delivered`; for a group (T6.2), in chunks that commit before it (ADR 0010). A copy of the in-app content (title, body, link), the template's priority, read and deleted dates. The retention purge empties it (title `Notificação expirada`); the row stays.                                                                                                                                              |
+| `inbox_items`            | A person's in-app inbox (T6.1): one item per notification and person, written by the inapp channel in the transaction that marks its delivery `delivered`; for a group (T6.2), in chunks that commit before it (ADR 0010). A copy of the in-app content (title, body, link), the template's priority, read and deleted dates. The retention purge empties it (title `Notificação expirada`); the row stays. A confidential item (T9.2) has its title, body and link only in `sealed`; `opened_at` records its owner's first opening.                     |
 | `seen_logout_tokens`     | The `jti` of each accepted back-channel logout token, until it expires, so a replay is refused (ADR 0006).                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `people_lookups`         | One row per lookup of a person by e-mail in the dashboard (T9.1): who asked and when, for the hourly limit per person (`PEOPLE_LOOKUP_HOURLY_LIMIT`). Never the address looked up. A person's rows older than an hour are deleted when they look again.                                                                                                                                                                                                                                                                                                  |
 
@@ -398,7 +405,7 @@ table needs:
 | `email_rate_buckets`                                                   | SELECT, INSERT, UPDATE         |
 | `retention_purge_due()`, `retention_purge_apply()` (SECURITY DEFINER)  | EXECUTE                        |
 | `inbox_items`                                                          | SELECT, INSERT                 |
-| `inbox_items` (columns `read_at`, `deleted_at` only)                   | UPDATE                         |
+| `inbox_items` (columns `read_at`, `deleted_at`, `opened_at` only)      | UPDATE                         |
 | `user_sessions`                                                        | SELECT, INSERT, UPDATE, DELETE |
 | `seen_logout_tokens`, `people_lookups`                                 | SELECT, INSERT, DELETE         |
 | `deliveries`, `webhook_dispatches`, `usage_daily`, `sms_usage_daily`   | SELECT, INSERT, UPDATE         |

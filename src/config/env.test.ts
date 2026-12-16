@@ -77,6 +77,8 @@ describe('parseEnv', () => {
       SESSION_IDLE_MINUTES: 30,
       SESSION_ABSOLUTE_MINUTES: 600,
       CONTENT_RETENTION_DAYS: 90,
+      CONFIDENTIAL_RETENTION_DAYS: 30,
+      INBOX_PAGE_PATH: '/mensagens',
       SMS_MAX_PARTS: 3,
       DELIVERY_SMS_CONCURRENCY: 5,
       DELIVERY_EMAIL_CONCURRENCY: 5,
@@ -158,6 +160,42 @@ describe('parseEnv', () => {
         'CONTENT_RETENTION_DAYS: must be a whole number of days between 1 and 3650',
       ]);
     }
+  });
+
+  describe('confidential messages (T9.2)', () => {
+    const key = Buffer.alloc(32, 7).toString('base64');
+
+    it('keeps confidential content no longer than other content', () => {
+      expect(
+        parseEnv({ ...valid, CONTENT_RETENTION_DAYS: '20', CONFIDENTIAL_RETENTION_DAYS: '20' })
+          .CONFIDENTIAL_RETENTION_DAYS,
+      ).toBe(20);
+      expect(validationError({ ...valid, CONTENT_RETENTION_DAYS: '20' }).problems).toEqual([
+        'CONFIDENTIAL_RETENTION_DAYS: must not be more than CONTENT_RETENTION_DAYS (20)',
+      ]);
+    });
+
+    it('takes a 32-byte key and earlier keys', () => {
+      const env = parseEnv({
+        ...valid,
+        CONTENT_ENCRYPTION_KEY: key,
+        CONTENT_ENCRYPTION_PREVIOUS_KEYS: `${Buffer.alloc(32, 1).toString('base64')}, `,
+      });
+      expect(env.CONTENT_ENCRYPTION_KEY).toBe(key);
+      expect(env.CONTENT_ENCRYPTION_PREVIOUS_KEYS).toHaveLength(1);
+      expect(
+        validationError({ ...valid, CONTENT_ENCRYPTION_KEY: Buffer.alloc(16).toString('base64') })
+          .problems,
+      ).toEqual([
+        'CONTENT_ENCRYPTION_KEY: must be 32 bytes in base64 (e.g. openssl rand -base64 32)',
+      ]);
+    });
+
+    it('needs the current key with earlier ones', () => {
+      expect(validationError({ ...valid, CONTENT_ENCRYPTION_PREVIOUS_KEYS: key }).problems).toEqual(
+        ['CONTENT_ENCRYPTION_KEY: is required with CONTENT_ENCRYPTION_PREVIOUS_KEYS'],
+      );
+    });
   });
 
   it('coerces PORT and keeps explicit values', () => {

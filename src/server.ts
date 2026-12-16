@@ -31,6 +31,8 @@ import {
 import { dashboardSends } from './modules/notifications/dashboard.js';
 import { pgNotificationRepository } from './modules/notifications/repository.js';
 import { peopleService } from './modules/people/service.js';
+import { contentKeyringFromEnv } from './modules/confidential/content-cipher.js';
+import { inboxPageUrl } from './modules/confidential/notice.js';
 import { notificationService } from './modules/notifications/service.js';
 import { parseRecipientHashKey } from './modules/retention/recipient-hash.js';
 import { limitDefaultsFromEnv, usageLimits } from './modules/usage/limits.js';
@@ -136,6 +138,17 @@ const stateMachine = deliveryStateMachine({
   inTransaction: [webhookRecorder(pgWebhookRepository(), pgBossWebhookQueue(queue))],
 });
 
+// Confidential messages (T9.2, ADR 0011). Without the key they are refused (503).
+const contentKeyring = contentKeyringFromEnv(env);
+if (contentKeyring === null) {
+  logger.warn('CONTENT_ENCRYPTION_KEY is not set: confidential messages are refused');
+} else {
+  logger.info('confidential content key', {
+    keyId: contentKeyring.current.id,
+    previousKeyIds: contentKeyring.previous.map((key) => key.id),
+  });
+}
+
 const notifications = notificationService({
   pool,
   notifications: pgNotificationRepository(pool),
@@ -151,13 +164,18 @@ const notifications = notificationService({
   inappLinkDomains: env.INAPP_LINK_DOMAINS,
   // Group recipients (T6.2): the worker resolves them with the same credentials.
   groupsEnabled: env.AUTENTICA_ADMIN_CLIENT_ID !== undefined,
+  // Confidential messages (T9.2): sealed with CONTENT_ENCRYPTION_KEY, purged sooner.
+  contentKeyring,
+  confidentialRetentionDays: env.CONFIDENTIAL_RETENTION_DAYS,
+  inboxPageUrl:
+    env.FRONTEND_URL === undefined ? null : inboxPageUrl(env.FRONTEND_URL, env.INBOX_PAGE_PATH),
   metrics,
   limits: usageLimits({ defaults: limitDefaultsFromEnv(env), logger }),
 });
 
 // The inbox (T6.3) and its real time (T6.4): new items reach this instance through its
 // LISTEN connection on avisa_inbox, whichever worker stored them.
-const inbox = meInboxService(pgMeInboxRepository(pool));
+const inbox = meInboxService(pgMeInboxRepository(pool), { contentKeyring, logger });
 const streams = inboxStreams({
   service: inbox,
   config: {
@@ -186,6 +204,7 @@ const keycloakAdmin = keycloakAdminConfigFromEnv(env);
 if (keycloakAdmin === null) {
   logger.warn('AUTENTICA_ADMIN_CLIENT_ID is not set: the dashboard cannot find people by e-mail');
 }
+const peopleDirectory = keycloakAdmin === null ? null : keycloakAdminClient(keycloakAdmin);
 const institutionApi = institutionApiConfigFromEnv(env);
 if (institutionApi === null) {
   logger.warn(
@@ -223,11 +242,19 @@ const features = createFeatures({
     recipientHashKey:
       env.RECIPIENT_HASH_KEY === undefined ? null : parseRecipientHashKey(env.RECIPIENT_HASH_KEY),
     // Sends from the dashboard (T9.1): the API's rules, on behalf of a system in scope.
-    dashboardSends: dashboardSends({ pool, notifications, smsMaxParts: env.SMS_MAX_PARTS }),
+    dashboardSends: dashboardSends({
+      pool,
+      notifications,
+      smsMaxParts: env.SMS_MAX_PARTS,
+      // A confidential message's person, and their address, from Autentica (T9.2).
+      directory: peopleDirectory,
+      institutionAttribute: env.AUTENTICA_INSTITUTION_ATTRIBUTE,
+      logger,
+    }),
     // People by e-mail through the Keycloak Admin API client the worker uses for groups.
     people: peopleService({
       pool,
-      directory: keycloakAdmin === null ? null : keycloakAdminClient(keycloakAdmin),
+      directory: peopleDirectory,
       hourlyLimit: env.PEOPLE_LOOKUP_HOURLY_LIMIT,
       institutionAttribute: env.AUTENTICA_INSTITUTION_ATTRIBUTE,
       logger,

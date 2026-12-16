@@ -24,6 +24,13 @@
  *      DeliveryThrottledError is thrown after the commit, so the e-mail loop cools the
  *      gate down and reschedules the job. It is never 'failed', even on the last run.
  *
+ * A confidential notification's content is sealed (T9.2): it is opened here, under the
+ * delivery's lock, right before the handler is called, and never stored opened. A key this
+ * worker does not have (CONTENT_ENCRYPTION_KEY unset, or a previous key removed too early)
+ * or a ciphertext that does not open is an attempt to retry (CONTENT_KEY_UNAVAILABLE),
+ * counted, so it ends failed once the attempts run out; an operator can replay it once the
+ * key is back (ADR 0008).
+ *
  * The attempt counter only counts attempts that finished: a run cut short by a crash
  * rolls back. pg-boss counts every run (job.retryCount), so a delivery whose worker keeps
  * dying still ends: its job reaches the dead letter queue and processDeadLetter() fails it.
@@ -37,6 +44,12 @@ import type {
 } from '../../channels/handler.js';
 import { withTransaction } from '../../db/transaction.js';
 import type { Logger } from '../../logging/logger.js';
+import {
+  aad,
+  ContentKeyUnavailableError,
+  open,
+  type ContentKeyring,
+} from '../confidential/content-cipher.js';
 import type { DeliveryChannel, DeliveryJob } from '../../queue/delivery-queue.js';
 import type { DeliveryMetrics } from './metrics.js';
 import {
@@ -102,6 +115,7 @@ export const WORKER_ERRORS = {
   workerLost: 'WORKER_LOST',
   providerError: 'PROVIDER_ERROR',
   noPoll: 'AWAITING_DELIVERY_REPORT',
+  contentKeyUnavailable: 'CONTENT_KEY_UNAVAILABLE',
 } as const;
 
 export interface ProcessorDeps {
@@ -119,6 +133,8 @@ export interface ProcessorDeps {
    * recorded when its deliveries stay unconfirmed.
    */
   confirmationWindowMs?: Readonly<Partial<Record<DeliveryChannel, number>>>;
+  /** Opens confidential content (T9.2); null or absent: it cannot be delivered. */
+  contentKeyring?: ContentKeyring | null;
 }
 
 export interface DeliveryProcessor {
@@ -140,8 +156,59 @@ function hasContentFor(delivery: LockedDelivery): boolean {
   }
 }
 
+/** The sealed content as the notification service sealed it (NewContent). */
+interface SealedContent {
+  smsText: string | null;
+  emailSubject: string | null;
+  emailText: string | null;
+  emailHtml: string | null;
+  inappTitle: string | null;
+  inappBody: string | null;
+  inappLink: string | null;
+}
+
+const text = (value: unknown): string | null => (typeof value === 'string' ? value : null);
+
 export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
   const { repository, stateMachine, handlers, metrics, logger } = deps;
+
+  /**
+   * Opens a confidential delivery's content into delivery.content. False when it cannot
+   * be opened (logged, without the cause: it could quote what it failed on).
+   */
+  function openSealed(delivery: LockedDelivery): boolean {
+    if (delivery.sealed === null) return true;
+    let value: unknown;
+    try {
+      value = open(
+        deps.contentKeyring ?? null,
+        aad.notification(delivery.notificationId),
+        delivery.sealed,
+      );
+    } catch (error) {
+      if (!(error instanceof ContentKeyUnavailableError)) throw error;
+      logger.error('confidential content cannot be opened', {
+        deliveryId: delivery.deliveryId,
+        keyId: delivery.sealed.keyId,
+        reason: error.message,
+        alert: 'content-key',
+      });
+      return false;
+    }
+    const content = (value ?? {}) as Partial<Record<keyof SealedContent, unknown>>;
+    // Only this channel's part: the SMS and e-mail handlers never see the message itself.
+    const { channel } = delivery;
+    delivery.content = {
+      smsText: channel === 'sms' ? text(content.smsText) : null,
+      emailSubject: channel === 'email' ? text(content.emailSubject) : null,
+      emailText: channel === 'email' ? text(content.emailText) : null,
+      emailHtml: channel === 'email' ? text(content.emailHtml) : null,
+      inappTitle: channel === 'inapp' ? text(content.inappTitle) : null,
+      inappBody: channel === 'inapp' ? text(content.inappBody) : null,
+      inappLink: channel === 'inapp' ? text(content.inappLink) : null,
+    };
+    return true;
+  }
 
   /** A handler that throws is an attempt to retry; its error is logged, redacted. */
   async function call(
@@ -220,6 +287,10 @@ export function deliveryProcessor(deps: ProcessorDeps): DeliveryProcessor {
           countAttempt = false;
           job.onProviderCall?.();
           result = await call(handler, 'poll', delivery, job.signal, client);
+        } else if (!openSealed(delivery)) {
+          // Counted: without the key it would never end otherwise.
+          countAttempt = true;
+          result = { outcome: 'retry', errorCode: WORKER_ERRORS.contentKeyUnavailable };
         } else if (!delivery.hasContent || !hasContentFor(delivery)) {
           countAttempt = false;
           result = { outcome: 'failed', errorCode: WORKER_ERRORS.contentPurged };

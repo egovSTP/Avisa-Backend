@@ -77,7 +77,7 @@ test("every /me operation asks for the person's token as well as the API key", a
   const operations = Object.entries(paths)
     .filter(([path]) => path.startsWith('/me/'))
     .flatMap(([, item]) => Object.values(item));
-  expect(operations).toHaveLength(6);
+  expect(operations).toHaveLength(7);
   for (const operation of operations) {
     const headers = (operation.parameters as Json[])
       .filter((p) => p.in === 'header' && p.required === true)

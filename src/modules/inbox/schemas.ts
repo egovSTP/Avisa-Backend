@@ -58,19 +58,38 @@ export const inboxItemSchema = z
   .object({
     id: z.uuid(),
     system: inboxSystemSchema,
-    title: z.string().nullable().openapi({ description: 'Ausente numa mensagem sem título.' }),
+    title: z
+      .string()
+      .nullable()
+      .openapi({
+        description:
+          'Ausente numa mensagem sem título. Numa mensagem confidencial, na lista, sempre ' +
+          '«Mensagem confidencial de <sistema>» (ou «Mensagem expirada»).',
+      }),
     body: z
       .string()
       .nullable()
       .openapi({
         description:
           'null depois de expirado o prazo de conservação (o título passa a ' +
-          '«Notificação expirada»).',
+          '«Notificação expirada»). Numa mensagem confidencial, null exceto em ' +
+          'GET /me/notifications/{id}, para a própria pessoa.',
       }),
     link: z.string().nullable().openapi({ description: 'Ligação https, quando existe.' }),
     priority: z.enum(['normal', 'high']),
     createdAt: z.iso.datetime(),
     readAt: z.iso.datetime().nullable(),
+    confidential: z.boolean().openapi({
+      description:
+        'Mensagem confidencial: o conteúdo só vem em GET /me/notifications/{id}, no Avisa ' +
+        '(nunca pelos portais), e é apagado ao fim de 30 dias, lida ou não.',
+    }),
+    expired: z.boolean().openapi({
+      description: 'O conteúdo já foi apagado (prazo de conservação); a notificação fica.',
+    }),
+    openedAt: z.iso.datetime().nullable().openapi({
+      description: 'Só confidenciais: quando a pessoa a abriu pela primeira vez.',
+    }),
   })
   .openapi('InboxItem');
 

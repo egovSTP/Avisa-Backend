@@ -241,11 +241,18 @@ const notificationFields = {
 
 type NotificationFields = zod.output<zod.ZodObject<typeof notificationFields>>;
 
-/** The rules across fields, for the API's body and the dashboard's (T9.1). */
+/**
+ * The rules across fields, for the API's body and the dashboard's (T9.1). A confidential
+ * dashboard send (T9.2) has rules of its own: checkConfidential().
+ */
 function checkNotification(
-  body: Omit<NotificationFields, 'callbackUrl'>,
+  body: Omit<NotificationFields, 'callbackUrl'> & { confidential?: boolean | undefined },
   ctx: zod.RefinementCtx,
 ): void {
+  if (body.confidential === true) {
+    checkConfidential(body, ctx);
+    return;
+  }
   const issue = (path: PropertyKey[], message: string): void => {
     ctx.addIssue({ code: 'custom', path, message });
   };
@@ -311,6 +318,78 @@ function checkNotification(
   }
 }
 
+/**
+ * A confidential message (T9.2, ADR 0011): to one Autentica person (recipient.userId, never
+ * a group), always in their inbox (inapp), where its content goes and nowhere else. SMS and
+ * e-mail, if chosen, carry a fixed notice that Avisa writes: no text for them here. The
+ * notice e-mail goes to the address Autentica holds, never to one typed in the dashboard.
+ */
+function checkConfidential(
+  body: Omit<NotificationFields, 'callbackUrl'>,
+  ctx: zod.RefinementCtx,
+): void {
+  const issue = (path: PropertyKey[], message: string): void => {
+    ctx.addIssue({ code: 'custom', path, message });
+  };
+  body.channels.forEach((channel, index) => {
+    if (body.channels.indexOf(channel) !== index) issue(['channels', index], 'Canal repetido.');
+  });
+  const { recipient } = body;
+  if (recipient.group !== undefined) {
+    issue(
+      ['recipient', 'group'],
+      'Uma mensagem confidencial vai para uma só pessoa do Autentica (userId), nunca para um ' +
+        'grupo.',
+    );
+  }
+  if (recipient.userId === undefined) {
+    issue(
+      ['recipient', 'userId'],
+      'Uma mensagem confidencial precisa de uma pessoa do Autentica (userId): só ela a pode ' +
+        'ler, depois de entrar.',
+    );
+  }
+  if (recipient.email !== undefined) {
+    issue(
+      ['recipient', 'email'],
+      'Numa mensagem confidencial o aviso por e-mail vai para o endereço que o Autentica tem ' +
+        'da pessoa: não indique um endereço.',
+    );
+  }
+  if (!body.channels.includes('inapp')) {
+    issue(
+      ['channels'],
+      'Uma mensagem confidencial só se lê na caixa da pessoa no Avisa: inclua o canal inapp.',
+    );
+  }
+  if (body.channels.includes('sms') && recipient.phone === undefined) {
+    issue(['recipient', 'phone'], 'Obrigatório para o canal sms.');
+  }
+  if (recipient.phone !== undefined && !body.channels.includes('sms')) {
+    issue(['recipient', 'phone'], 'Só se indica com o canal sms.');
+  }
+
+  if ((body.template === undefined) === (body.text === undefined)) {
+    issue(['template'], 'Indique um modelo (template) ou o texto (text), mas não ambos.');
+    return;
+  }
+  if (body.text === undefined) return;
+  if (body.variables !== undefined) {
+    issue(['variables'], 'As variáveis só se usam com um modelo (template).');
+  }
+  const { text } = body;
+  if (text.inapp === undefined) issue(['text', 'inapp'], 'Obrigatório para o canal inapp.');
+  for (const field of ['sms', 'emailSubject', 'emailHtml', 'emailText'] as const) {
+    if (text[field] !== undefined) {
+      issue(
+        ['text', field],
+        'Numa mensagem confidencial a SMS e o e-mail levam um aviso fixo, sem o conteúdo: o ' +
+          'texto vai só para a caixa (text.inapp).',
+      );
+    }
+  }
+}
+
 export const createNotificationBodySchema = z
   .strictObject(notificationFields)
   .superRefine(checkNotification)
@@ -344,6 +423,18 @@ export const dashboardSendBodySchema = z
           'notificação já aceite, sem enviar de novo.',
       }),
     ...dashboardFields,
+    confidential: z
+      .boolean()
+      .optional()
+      .openapi({
+        description:
+          'Mensagem confidencial: para uma pessoa do Autentica (recipient.userId), com o ' +
+          'canal inapp. O conteúdo fica cifrado e só a pessoa o lê, na sua caixa, depois de ' +
+          'entrar. SMS e e-mail, se escolhidos, levam um aviso fixo com a ligação para a ' +
+          'caixa (sem o conteúdo); o e-mail vai para o endereço que o Autentica tem da ' +
+          'pessoa. O conteúdo é apagado ao fim de CONFIDENTIAL_RETENTION_DAYS (30 dias por ' +
+          'omissão), lido ou não.',
+      }),
   })
   .superRefine(checkNotification)
   .openapi('DashboardNotificationRequest');

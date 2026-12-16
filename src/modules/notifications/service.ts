@@ -34,6 +34,16 @@
  * keys are kept apart from the system's own (prefix dashboard:), so a key the page picks
  * never meets one the system's integration used. It gets no webhook: the system did not
  * ask for it (webhooks/repository.ts).
+ *
+ * A confidential dashboard send (T9.2, ADR 0011) goes the same way, with three changes:
+ *   - only its inbox content is rendered (the template must cover inapp); SMS and e-mail,
+ *     if requested, carry the fixed notice (confidential/notice.ts), and the e-mail goes to
+ *     the address Autentica holds (the dashboard looks it up, never the request);
+ *   - its whole content, notice included, is sealed (AES-256-GCM under
+ *     CONTENT_ENCRYPTION_KEY, confidential/content-cipher.ts) in the same transaction, bound
+ *     to the notification's id: nothing of it is stored in clear;
+ *   - it is purged after CONFIDENTIAL_RETENTION_DAYS instead of CONTENT_RETENTION_DAYS.
+ * Without the key (or the inbox page's address) a confidential send is refused (503).
  */
 import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
@@ -45,10 +55,13 @@ import {
   ConflictError,
   ForbiddenError,
   NotFoundError,
+  ServiceUnavailableError,
   ValidationError,
   type FieldError,
 } from '../../http/errors.js';
 import type { Logger } from '../../logging/logger.js';
+import { aad, seal, type ContentKeyring } from '../confidential/content-cipher.js';
+import { confidentialNotice } from '../confidential/notice.js';
 import type { DeliveryQueue } from '../../queue/delivery-queue.js';
 import type { DeliveryMetrics } from '../deliveries/metrics.js';
 import type { DeliveryStateMachine, TransitionResult } from '../deliveries/state-machine.js';
@@ -101,6 +114,12 @@ export interface NotificationServiceDeps {
    * them the worker could not resolve a group, so a request to one is refused (400).
    */
   groupsEnabled?: boolean;
+  /** CONTENT_ENCRYPTION_KEY and earlier keys (T9.2); null: no confidential sends (503). */
+  contentKeyring?: ContentKeyring | null;
+  /** Days a confidential message's content is kept (CONFIDENTIAL_RETENTION_DAYS). */
+  confidentialRetentionDays?: number;
+  /** The inbox page the confidential notice links to (FRONTEND_URL + INBOX_PAGE_PATH). */
+  inboxPageUrl?: string | null;
 }
 
 /** The system a notification is accepted for: the caller, or the dashboard's choice. */
@@ -115,6 +134,19 @@ export interface DashboardSend {
   /** The page's key for this message. */
   idempotencyKey: string;
   request: NotificationRequest;
+  /**
+   * A confidential message (T9.2): set exactly when the request asked for one. Called
+   * after the idempotency check (a repeat never reaches it): checks the person in Autentica.
+   */
+  confidential?: (() => Promise<ConfidentialSend>) | null;
+}
+
+/** What a confidential send needs beyond the request, from the dashboard's checks. */
+export interface ConfidentialSend {
+  /** Named in the notice: "Tem uma nova mensagem de <sistema>". */
+  systemDisplayName: string;
+  /** The address Autentica holds for recipient.userId; null when e-mail is not requested. */
+  recipientEmail: string | null;
 }
 
 /** Where a dashboard key is stored: apart from the system's own keys. */
@@ -219,6 +251,10 @@ export function notificationService(deps: NotificationServiceDeps): Notification
   const { notifications, senders, templates, templateService, queue, logger } = deps;
   const smsMaxParts = deps.smsMaxParts ?? DEFAULT_SMS_MAX_PARTS;
   const inappLinkDomains = deps.inappLinkDomains ?? DEFAULT_INAPP_LINK_DOMAINS;
+  const confidentialRetentionDays = Math.min(
+    deps.confidentialRetentionDays ?? deps.contentRetentionDays,
+    deps.contentRetentionDays,
+  );
 
   /** 400 for an SMS text (already GSM-7) longer than smsMaxParts. */
   function checkSmsLength(text: string, pointer: string, source: string): void {
@@ -367,9 +403,15 @@ export function notificationService(deps: NotificationServiceDeps): Notification
     return effectiveEmailSender({ override, institutionDefault, globalDefault })?.sender.id ?? null;
   }
 
-  async function plan(principal: SystemRef, request: NotificationRequest): Promise<Plan> {
+  async function plan(
+    principal: SystemRef,
+    request: NotificationRequest,
+    confidential: ConfidentialSend | null = null,
+  ): Promise<Plan> {
     const { systemId } = principal;
     const channels = new Set<Channel>(request.channels);
+    // A confidential message's content goes only to the inbox: only that is rendered.
+    const contentChannels = confidential === null ? channels : new Set<Channel>(['inapp']);
     const errors: FieldError[] = [];
 
     const smsSenderId = channels.has('sms')
@@ -399,7 +441,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       } else {
         const supported = templateChannels(template);
         request.channels.forEach((channel, index) => {
-          if (!supported.has(channel)) {
+          if (contentChannels.has(channel) && !supported.has(channel)) {
             errors.push(
               fieldError(
                 `/channels/${String(index)}`,
@@ -412,7 +454,9 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       if (errors.length > 0 || template === null) throw new ValidationError(errors);
       templateVersionId = template.id;
       highPriority = template.highPriority;
-      rendered = await templateService.render(template, request.variables ?? {}, [...channels]);
+      rendered = await templateService.render(template, request.variables ?? {}, [
+        ...contentChannels,
+      ]);
       if (rendered.sms !== undefined) {
         checkSmsLength(
           rendered.sms.text,
@@ -453,6 +497,23 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       }
     }
 
+    if (confidential !== null) {
+      // The fixed notice in place of SMS and e-mail content (never the message itself).
+      const inboxUrl = deps.inboxPageUrl;
+      if (inboxUrl == null) throw new Error('a confidential send without the inbox page URL');
+      const notice = confidentialNotice(confidential.systemDisplayName, inboxUrl);
+      delete rendered.sms;
+      delete rendered.email;
+      if (channels.has('sms')) {
+        const sms = toGsm7(notice.sms);
+        checkSmsLength(sms, '/channels', 'O aviso SMS de uma mensagem confidencial');
+        rendered.sms = { text: sms, parts: smsParts(sms) };
+      }
+      if (channels.has('email')) {
+        rendered.email = { subject: notice.email.subject, text: notice.email.text, html: null };
+      }
+    }
+
     return {
       templateVersionId,
       smsSenderId,
@@ -488,6 +549,8 @@ export function notificationService(deps: NotificationServiceDeps): Notification
     testRequestedBy: string | null;
     /** A send from the dashboard (T9.1): who sent it. */
     sentBy?: { sub: string; name: string | null } | null;
+    /** A confidential message (T9.2): its content is sealed, and purged sooner. */
+    confidential?: boolean;
     /** Runs first in the transaction (the test-send limit). */
     beforeInsert?: (client: pg.PoolClient) => Promise<void>;
     /** Check the system's limits (T4.2): a system's own request. */
@@ -531,13 +594,26 @@ export function notificationService(deps: NotificationServiceDeps): Notification
         callbackUrl: input.callbackUrl,
         testRequestedBy: input.testRequestedBy,
         sentBy: input.sentBy ?? null,
+        confidential: input.confidential === true,
       });
       if (notificationId === null) return null; // the same key committed meanwhile
 
-      await notifications.insertContent(client, notificationId, {
-        ...accepted.content,
-        retentionDays: deps.contentRetentionDays,
-      });
+      if (input.confidential === true) {
+        const keyring = deps.contentKeyring;
+        if (keyring == null) throw new Error('a confidential send without CONTENT_ENCRYPTION_KEY');
+        // Bound to this notification: the ciphertext opens nowhere else.
+        await notifications.insertSealedContent(
+          client,
+          notificationId,
+          seal(keyring, aad.notification(notificationId), accepted.content),
+          confidentialRetentionDays,
+        );
+      } else {
+        await notifications.insertContent(client, notificationId, {
+          ...accepted.content,
+          retentionDays: deps.contentRetentionDays,
+        });
+      }
       const deliveries = await notifications.insertQueuedDeliveries(
         client,
         notificationId,
@@ -596,24 +672,43 @@ export function notificationService(deps: NotificationServiceDeps): Notification
     return { ...stored, suppressed };
   }
 
-  /** submit() and submitFromDashboard(): sentBy is null for a system's own request. */
+  /**
+   * submit() and submitFromDashboard(): sentBy is null for a system's own request;
+   * confidential is set only for a confidential dashboard send (T9.2).
+   */
   async function accept(
     system: SystemRef,
     idempotencyKey: string,
     request: NotificationRequest,
     sentBy: DashboardSend['sentBy'] | null,
+    resolveConfidential: (() => Promise<ConfidentialSend>) | null = null,
   ): Promise<SubmitResult> {
     const { systemId } = system;
-    const hash = requestHash(request);
+    // A confidential request is another request than the same one in clear.
+    const hash = requestHash(
+      resolveConfidential === null
+        ? request
+        : ({ ...request, confidential: true } as NotificationRequest),
+    );
 
     const existing = await notifications.findByIdempotencyKey(systemId, idempotencyKey);
     if (existing !== null) return repeat(system, existing, hash);
 
+    let confidential: ConfidentialSend | null = null;
+    if (resolveConfidential !== null) {
+      if (deps.contentKeyring == null || deps.inboxPageUrl == null) {
+        throw new ServiceUnavailableError(
+          'As mensagens confidenciais não estão configuradas neste Avisa: falta a chave de ' +
+            'cifra do conteúdo (CONTENT_ENCRYPTION_KEY) ou o endereço da caixa.',
+        );
+      }
+      confidential = await resolveConfidential();
+    }
     const group =
       request.recipient.group === undefined
         ? null
         : await authorizeGroup(system, request.recipient.group);
-    const accepted = await plan(system, request);
+    const accepted = await plan(system, request, confidential);
     const channels = [...new Set(request.channels)];
     const stored = await store({
       systemId,
@@ -624,7 +719,9 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       channels,
       recipient: {
         phone: request.recipient.phone ?? null,
-        email: request.recipient.email ?? null,
+        // A confidential notice goes to the address Autentica holds, never a typed one.
+        email:
+          confidential === null ? (request.recipient.email ?? null) : confidential.recipientEmail,
         userId: request.recipient.userId ?? null,
       },
       group,
@@ -632,6 +729,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       accepted,
       testRequestedBy: null,
       sentBy,
+      confidential: confidential !== null,
       limited: true,
     });
 
@@ -651,6 +749,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
       ...(stored.suppressed ? { suppressed: ['email'] } : {}),
       // Who sent it from the dashboard: their Autentica sub, never their name.
       ...(sentBy === null ? {} : { origin: 'dashboard', sentBy: sentBy.sub }),
+      ...(confidential === null ? {} : { confidential: true }),
     });
     return {
       notification: {
@@ -673,6 +772,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
         `${DASHBOARD_KEY_PREFIX}${send.idempotencyKey}`,
         send.request,
         send.sentBy,
+        send.confidential ?? null,
       );
     },
 

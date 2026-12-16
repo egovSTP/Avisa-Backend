@@ -1,6 +1,10 @@
 import { parseWithPtMessages, toFieldErrors } from '../../http/problem.js';
 import { requestHash } from './request-hash.js';
-import { createNotificationBodySchema, idempotencyKeySchema } from './schemas.js';
+import {
+  createNotificationBodySchema,
+  dashboardSendBodySchema,
+  idempotencyKeySchema,
+} from './schemas.js';
 
 function parse(body: unknown) {
   return parseWithPtMessages(createNotificationBodySchema, body);
@@ -219,5 +223,79 @@ describe('requestHash', () => {
     expect(hashOf({ ...smsText, text: { sms: 'Pagamento recebido!' } })).not.toBe(base);
     expect(hashOf({ ...smsText, recipient: { phone: '9912346' } })).not.toBe(base);
     expect(hashOf({ ...smsText, reference: 'GP-1' })).not.toBe(base);
+  });
+});
+
+describe('a confidential dashboard send (T9.2)', () => {
+  const base = {
+    systemId: '0190c7b4-0000-7000-8000-000000000001',
+    idempotencyKey: 'chave-confidencial-1',
+    confidential: true,
+    channels: ['inapp', 'email', 'sms'],
+    recipient: { userId: 'user-ana', phone: '9912345' },
+    text: { inapp: 'A decisão sobre o seu processo' },
+  };
+  const problems = (body: unknown): { path: string; message: string }[] => {
+    const result = dashboardSendBodySchema.safeParse(body);
+    return result.success
+      ? []
+      : result.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message }));
+  };
+
+  it('accepts a person, the inbox text, and the notice channels without their text', () => {
+    expect(problems(base)).toEqual([]);
+    expect(problems({ ...base, channels: ['inapp'], recipient: { userId: 'user-ana' } })).toEqual(
+      [],
+    );
+    expect(
+      problems({
+        ...base,
+        text: undefined,
+        template: { key: 'decisao' },
+        variables: { processo: 'P-1' },
+      }),
+    ).toEqual([]);
+  });
+
+  it('needs an Autentica person, never a group', () => {
+    expect(problems({ ...base, recipient: { phone: '9912345' } }).map((p) => p.path)).toContain(
+      'recipient.userId',
+    );
+    expect(
+      problems({
+        ...base,
+        channels: ['inapp'],
+        recipient: { group: { role: 'gestor' } },
+      }).map((p) => p.path),
+    ).toEqual(expect.arrayContaining(['recipient.group', 'recipient.userId']));
+  });
+
+  it('needs the inbox channel', () => {
+    expect(problems({ ...base, channels: ['email'] }).map((p) => p.path)).toContain('channels');
+  });
+
+  it('refuses a typed e-mail address: the notice goes to the one Autentica holds', () => {
+    expect(
+      problems({ ...base, recipient: { ...base.recipient, email: 'ana@example.org' } }).map(
+        (p) => p.path,
+      ),
+    ).toEqual(['recipient.email']);
+  });
+
+  it('refuses SMS and e-mail text: they carry a fixed notice', () => {
+    expect(
+      problems({
+        ...base,
+        text: { inapp: 'x', sms: 'segredo', emailSubject: 'segredo', emailText: 'segredo' },
+      }).map((p) => p.path),
+    ).toEqual(['text.sms', 'text.emailSubject', 'text.emailText']);
+  });
+
+  it('still needs the phone for sms, and the inbox text', () => {
+    expect(
+      problems({ ...base, recipient: { userId: 'user-ana' }, text: { inapp: undefined } }).map(
+        (p) => p.path,
+      ),
+    ).toEqual(['recipient.phone', 'text.inapp']);
   });
 });

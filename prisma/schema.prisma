@@ -403,6 +403,11 @@ model Notification {
   /// Autentica gave none). Set exactly for a dashboard send that is not a test (CHECK).
   sentBySub                   String?            @map("sent_by_sub")
   sentByName                  String?            @map("sent_by_name")
+  /// A confidential message (T9.2, ADR 0011): a dashboard send to one Autentica person
+  /// (recipient_user_id, never a group; CHECK). Its content is sealed (notification_contents
+  /// .sealed), SMS and e-mail carry a fixed notice, and it is purged after
+  /// CONFIDENTIAL_RETENTION_DAYS.
+  confidential                Boolean            @default(false)
   createdAt                   DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
 
   content    NotificationContent?
@@ -441,8 +446,14 @@ model NotificationContent {
   inappTitle     String?      @map("inapp_title")
   inappBody      String?      @map("inapp_body")
   inappLink      String?      @map("inapp_link")
+  /// A confidential notification's whole content (the columns above, all null then),
+  /// AES-256-GCM under the key key_id names (T9.2, modules/confidential/content-cipher.ts).
+  /// CHECK (hand-written): the two together; with them, every column above is null.
+  sealed         Bytes?
+  /// The id of the CONTENT_ENCRYPTION_KEY that sealed it (16 hex characters).
+  keyId          String?      @map("key_id")
   /// From when the purge job may purge the content: set when the notification is created
-  /// (CONTENT_RETENTION_DAYS).
+  /// (CONTENT_RETENTION_DAYS; CONFIDENTIAL_RETENTION_DAYS for a confidential one).
   purgeAfter     DateTime     @map("purge_after") @db.Timestamptz(6)
   /// When the purge job purged the content (and masked the recipient); null until then.
   purgedAt       DateTime?    @map("purged_at") @db.Timestamptz(6)
@@ -824,6 +835,14 @@ model InboxItem {
   deletedAt      DateTime?    @map("deleted_at") @db.Timestamptz(6)
   /// When the retention purge emptied it; null until then.
   purgedAt       DateTime?    @map("purged_at") @db.Timestamptz(6)
+  /// A confidential message (T9.2): title, body and link are null, and sealed holds them
+  /// (AES-256-GCM, key key_id). Listed without content; read only from
+  /// GET /me/notifications/{id} by its owner. CHECK (hand-written) in the migration.
+  confidential   Boolean      @default(false)
+  sealed         Bytes?
+  keyId          String?      @map("key_id")
+  /// When its owner first opened its content (confidential only).
+  openedAt       DateTime?    @map("opened_at") @db.Timestamptz(6)
 
   @@unique([notificationId, userId])
   /// A person's inbox, newest first.

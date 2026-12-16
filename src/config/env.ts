@@ -294,6 +294,46 @@ const retentionSchema = {
   RETENTION_PURGE_BATCH_SIZE: wholeNumber(1, 10_000).default(500),
 };
 
+const base64Key = z
+  .string()
+  .refine(
+    (value) => /^[A-Za-z0-9+/]+={0,2}$/.test(value) && Buffer.from(value, 'base64').length === 32,
+    { error: 'must be 32 bytes in base64 (e.g. openssl rand -base64 32)' },
+  );
+
+/**
+ * Confidential messages (T9.2, ADR 0011): their content is encrypted at rest with
+ * AES-256-GCM under CONTENT_ENCRYPTION_KEY, and purged after CONFIDENTIAL_RETENTION_DAYS.
+ * Rotation: docs/data-protection.md.
+ */
+const confidentialSchema = {
+  // 32 random bytes, base64. The API (to seal) and the worker (to deliver) both need it.
+  // Without it a confidential send is refused (503). Losing it loses the unread messages:
+  // keep it in the vault.
+  CONTENT_ENCRYPTION_KEY: base64Key.optional(),
+  // Earlier keys, comma-separated, kept only to open rows sealed before a rotation: for
+  // CONFIDENTIAL_RETENTION_DAYS (and a day for the purge to run) after it, then removed.
+  CONTENT_ENCRYPTION_PREVIOUS_KEYS: csv()
+    .refine(
+      (keys) =>
+        keys.every(
+          (value) =>
+            /^[A-Za-z0-9+/]+={0,2}$/.test(value) && Buffer.from(value, 'base64').length === 32,
+        ),
+      { error: 'must be keys of 32 bytes in base64, comma-separated' },
+    )
+    .optional(),
+  // Days a confidential message's content is kept, from its creation, read or not. Never
+  // more than CONTENT_RETENTION_DAYS.
+  CONFIDENTIAL_RETENTION_DAYS: wholeNumber(1, 3650).default(30),
+  // The inbox page on FRONTEND_URL: the plain link in a confidential message's SMS and
+  // e-mail notice (no token in it: the person signs in with Autentica).
+  INBOX_PAGE_PATH: z
+    .string()
+    .regex(/^\/[A-Za-z0-9/_-]*$/, 'must be a path on FRONTEND_URL, starting with /')
+    .default('/mensagens'),
+};
+
 /**
  * Group recipients (T6.2): Avisa reads Autentica's realm through the Keycloak Admin REST
  * API with its own confidential client (service account, read-only realm-management roles;
@@ -352,6 +392,7 @@ const envSchema = z
     ...adminSchema,
     ...limitsSchema,
     ...retentionSchema,
+    ...confidentialSchema,
     ...groupsSchema,
     ...inboxStreamSchema,
     NODE_ENV: z
@@ -446,6 +487,31 @@ const envSchema = z
         code: 'custom',
         path: ['AUTENTICA_ADMIN_CLIENT_ID'],
         message: 'must be a client of its own, not the login client AUTENTICA_CLIENT_ID',
+      });
+    }
+    const contentDays = env.CONTENT_RETENTION_DAYS;
+    // Only against a valid CONTENT_RETENTION_DAYS: an invalid one is reported on its own.
+    if (
+      Number.isInteger(contentDays) &&
+      contentDays >= 1 &&
+      contentDays <= 3650 &&
+      env.CONFIDENTIAL_RETENTION_DAYS > contentDays
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['CONFIDENTIAL_RETENTION_DAYS'],
+        message: `must not be more than CONTENT_RETENTION_DAYS (${String(env.CONTENT_RETENTION_DAYS)})`,
+      });
+    }
+    if (
+      env.CONTENT_ENCRYPTION_PREVIOUS_KEYS !== undefined &&
+      env.CONTENT_ENCRYPTION_PREVIOUS_KEYS.length > 0 &&
+      env.CONTENT_ENCRYPTION_KEY === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['CONTENT_ENCRYPTION_KEY'],
+        message: 'is required with CONTENT_ENCRYPTION_PREVIOUS_KEYS',
       });
     }
     try {

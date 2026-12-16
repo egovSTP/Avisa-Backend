@@ -4,6 +4,7 @@
  * Reading, counting and marking as read come with the /me API (T6.3).
  */
 import type pg from 'pg';
+import type { Sealed } from '../confidential/content-cipher.js';
 import { INBOX_NOTIFY_CHANNEL, type InboxNotice } from './events.js';
 
 export type InboxPriority = 'normal' | 'high';
@@ -13,9 +14,15 @@ export interface NewInboxItem {
   notificationId: string;
   systemId: string;
   title: string | null;
-  body: string;
+  /** Null only for a confidential item (sealed holds it). */
+  body: string | null;
   link: string | null;
   priority: InboxPriority;
+  /**
+   * A confidential item (T9.2): title, body and link sealed under CONTENT_ENCRYPTION_KEY,
+   * and null in clear. Never for a group.
+   */
+  sealed?: Sealed | null;
 }
 
 /** The same item for many people: a chunk of a group's fan-out. */
@@ -50,8 +57,9 @@ export function pgInboxRepository(): InboxRepository {
   return {
     async insert(client, item) {
       const inserted = await client.query<{ id: string }>(
-        `INSERT INTO inbox_items (user_id, notification_id, system_id, title, body, link, priority)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `INSERT INTO inbox_items (user_id, notification_id, system_id, title, body, link, priority,
+                                  confidential, sealed, key_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::bytea IS NOT NULL, $8, $9)
          ON CONFLICT (notification_id, user_id) DO NOTHING
          RETURNING id`,
         [
@@ -62,6 +70,8 @@ export function pgInboxRepository(): InboxRepository {
           item.body,
           item.link,
           item.priority,
+          item.sealed?.data ?? null,
+          item.sealed?.keyId ?? null,
         ],
       );
       const created = inserted.rows[0];

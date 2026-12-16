@@ -4,6 +4,7 @@
  * treated as if it did not exist. Removed items (deleted_at) are never shown again.
  */
 import type pg from 'pg';
+import type { Sealed } from '../confidential/content-cipher.js';
 import type { InboxPriority } from './repository.js';
 
 /** Whose inbox, and which part of it. */
@@ -39,6 +40,19 @@ export interface InboxRow {
   readAt: Date | null;
   /** Exact, for the cursor: a Date keeps only milliseconds. */
   createdAtMicros: bigint;
+  /** A confidential item (T9.2): title, body and link are null here; never the sealed bytes. */
+  confidential: boolean;
+  /** When its owner first opened it (confidential only). */
+  openedAt: Date | null;
+  /** Its content was purged (retention). */
+  expired: boolean;
+}
+
+/** A confidential item's sealed content, and what it is bound to. */
+export interface SealedItem {
+  notificationId: string;
+  userId: string;
+  sealed: Sealed;
 }
 
 export interface MeInboxRepository {
@@ -62,6 +76,16 @@ export interface MeInboxRepository {
   after(scope: InboxScope, afterId: string, limit: number): Promise<InboxRow[]>;
   /** The newest item's id in scope, removed or not; null for an empty inbox (T6.4). */
   newestId(scope: InboxScope): Promise<string | null>;
+  /** A confidential item's sealed content, in scope and not removed or purged (T9.2). */
+  sealedItem(scope: InboxScope, id: string): Promise<SealedItem | undefined>;
+  /**
+   * Records the first opening of a confidential item (and reads it): opened_at and read_at
+   * keep their first value. The item's dates as they are now.
+   */
+  markOpened(
+    scope: InboxScope,
+    id: string,
+  ): Promise<{ openedAt: Date; readAt: Date | null } | undefined>;
 }
 
 interface PageRow {
@@ -75,6 +99,9 @@ interface PageRow {
   created_at: Date;
   read_at: Date | null;
   created_at_us: string;
+  confidential: boolean;
+  opened_at: Date | null;
+  expired: boolean;
 }
 
 /** The scope's system, and the optional system key filter, as SQL on alias i. */
@@ -85,7 +112,8 @@ const SYSTEM_FILTER = (param: string) =>
 
 const ROW_COLUMNS = `i.id, y.name AS system_key, y.display_name AS system_display_name,
        i.title, i.body, i.link, i.priority, i.created_at, i.read_at,
-       (extract(epoch FROM i.created_at) * 1000000)::bigint::text AS created_at_us`;
+       (extract(epoch FROM i.created_at) * 1000000)::bigint::text AS created_at_us,
+       i.confidential, i.opened_at, i.purged_at IS NOT NULL AS expired`;
 
 function toRow(row: PageRow): InboxRow {
   return {
@@ -99,6 +127,9 @@ function toRow(row: PageRow): InboxRow {
     createdAt: row.created_at,
     readAt: row.read_at,
     createdAtMicros: BigInt(row.created_at_us),
+    confidential: row.confidential,
+    openedAt: row.opened_at,
+    expired: row.expired,
   };
 }
 
@@ -226,6 +257,41 @@ export function pgMeInboxRepository(pool: Pick<pg.Pool, 'query'>): MeInboxReposi
         [scope.userId, scope.systemId ?? null, afterId, limit],
       );
       return rows.map(toRow);
+    },
+
+    async sealedItem(scope, id) {
+      const { rows } = await pool.query<{
+        notification_id: string;
+        user_id: string;
+        sealed: Buffer;
+        key_id: string;
+      }>(
+        `SELECT i.notification_id, i.user_id, i.sealed, i.key_id
+           FROM inbox_items i
+          WHERE i.id = $3 AND ${IN_SCOPE} AND i.deleted_at IS NULL
+            AND i.confidential AND i.sealed IS NOT NULL`,
+        [scope.userId, scope.systemId ?? null, id],
+      );
+      const row = rows[0];
+      return row === undefined
+        ? undefined
+        : {
+            notificationId: row.notification_id,
+            userId: row.user_id,
+            sealed: { keyId: row.key_id, data: row.sealed },
+          };
+    },
+
+    async markOpened(scope, id) {
+      const { rows } = await pool.query<{ opened_at: Date; read_at: Date | null }>(
+        `UPDATE inbox_items i
+            SET opened_at = COALESCE(i.opened_at, now()), read_at = COALESCE(i.read_at, now())
+          WHERE i.id = $3 AND ${IN_SCOPE} AND i.deleted_at IS NULL AND i.confidential
+         RETURNING i.opened_at, i.read_at`,
+        [scope.userId, scope.systemId ?? null, id],
+      );
+      const row = rows[0];
+      return row === undefined ? undefined : { openedAt: row.opened_at, readAt: row.read_at };
     },
 
     async newestId(scope) {

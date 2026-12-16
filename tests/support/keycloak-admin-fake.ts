@@ -163,6 +163,11 @@ export function fakeKeycloak(
           ),
         );
       }
+      if (parts.length === 2 && parts[0] === 'users') {
+        const user = userById(parts[1] ?? '');
+        if (user === undefined) return Promise.resolve(json(404, { error: 'User not found' }));
+        return Promise.resolve(json(200, fullUser(user, false)));
+      }
       if (parts.length === 1 && parts[0] === 'clients') {
         const clientId = url.searchParams.get('clientId');
         return Promise.resolve(
