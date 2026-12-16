@@ -39,6 +39,18 @@ export interface UserPrincipal {
    * Avisa-Frontend's session.
    */
   portal?: { systemId: string; systemName: string };
+  /**
+   * When the credential stops being valid: the portal token's exp, or the session's idle
+   * or absolute deadline as of this request, whichever comes first. A long-lived
+   * response (the inbox stream, T6.4) ends then, so the client comes back with a fresh
+   * credential.
+   */
+  expiresAt?: Date;
+  /**
+   * The session row's key (SHA-256 of the cookie, never the cookie) for Avisa-Frontend:
+   * lets a long-lived response notice that the session was ended (logout). Never logged.
+   */
+  sessionKey?: string;
 }
 
 export type Principal = SystemPrincipal | UserPrincipal;

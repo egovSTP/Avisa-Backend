@@ -23,6 +23,12 @@ export interface MeInboxService {
   markRead(user: UserPrincipal, id: string): Promise<void>;
   markAllRead(user: UserPrincipal, system: string | undefined): Promise<number>;
   remove(user: UserPrincipal, id: string): Promise<void>;
+  /** The item, when it is the person's (and the portal's) and not removed (T6.4). */
+  item(user: UserPrincipal, id: string): Promise<InboxItemView | undefined>;
+  /** At most `limit` items after `afterId`, the newest ones, oldest first (T6.4). */
+  after(user: UserPrincipal, afterId: string, limit: number): Promise<InboxItemView[]>;
+  /** The newest item's id, or null: where a stream starts when it has nothing to resume. */
+  newestId(user: UserPrincipal): Promise<string | null>;
 }
 
 const NOT_FOUND = 'A notificação não existe na sua caixa.';
@@ -53,7 +59,7 @@ export function decodeCursor(cursor: string): InboxCursor {
   return { createdAtMicros: BigInt(micros), id };
 }
 
-function toView(row: InboxRow): InboxItemView {
+export function toView(row: InboxRow): InboxItemView {
   return {
     id: row.id,
     system: { key: row.systemKey, displayName: row.systemDisplayName },
@@ -100,6 +106,19 @@ export function meInboxService(repository: MeInboxRepository): MeInboxService {
 
     async remove(user, id) {
       if (!(await repository.remove(scopeOf(user), id))) throw new NotFoundError(NOT_FOUND);
+    },
+
+    async item(user, id) {
+      const row = await repository.item(scopeOf(user), id);
+      return row === undefined ? undefined : toView(row);
+    },
+
+    async after(user, afterId, limit) {
+      return (await repository.after(scopeOf(user), afterId, limit)).map(toView);
+    },
+
+    newestId(user) {
+      return repository.newestId(scopeOf(user));
     },
   };
 }

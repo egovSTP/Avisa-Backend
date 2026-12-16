@@ -733,7 +733,9 @@ token, 401; with `METRICS_TOKEN` unset, 404. The load balancer and the PDI never
 It carries the delivery counters (`avisa_deliveries_total{channel,event}`), queue depth
 (`avisa_queue_jobs`), the e-mail rate gate (`avisa_email_rate_*`), the webhook backlog,
 daily-limit usage per system and channel, provider reachability (`avisa_provider_up`,
-worker only) and Node's process metrics. No recipients, no content, no ids. Prometheus,
+worker only), the inbox streams (`avisa_inbox_streams_open`,
+`avisa_inbox_stream_events_total`, `avisa_inbox_listener_up`, API only) and Node's process
+metrics. No recipients, no content, no ids. Prometheus,
 Alertmanager and the alert rules are in [deploy/monitoring/](deploy/monitoring).
 
 **Replaying failed deliveries** ([ADR 0008](docs/adr/0008-replaying-failed-deliveries.md)):

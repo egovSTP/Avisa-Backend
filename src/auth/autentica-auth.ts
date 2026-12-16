@@ -129,6 +129,8 @@ export async function readUserAccessToken(
 export interface PortalUserClaims {
   userId: string;
   institutionId: string | undefined;
+  /** The token's exp (verifyToken requires it). */
+  expiresAt: Date;
 }
 
 /**
@@ -147,5 +149,10 @@ export async function readPortalUserToken(
   const { config, keys, logger, clientId } = options;
   const payload = await verifyPersonToken(token, keys, config, undefined, logger);
   const userId = checkPersonToken(payload, config, clientId);
-  return { userId, institutionId: readString(payload, config.claims.institutionId) };
+  if (payload.exp === undefined) throw new TokenRejected('no expiry');
+  return {
+    userId,
+    institutionId: readString(payload, config.claims.institutionId),
+    expiresAt: new Date(payload.exp * 1000),
+  };
 }

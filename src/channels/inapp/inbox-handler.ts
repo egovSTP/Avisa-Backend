@@ -2,7 +2,9 @@
  * The inapp channel (T6.1): stores the notification in the recipient's inbox. Stored is
  * delivered, so the handler writes the inbox item with the delivery's own transaction and
  * answers 'delivered': the item and the transition commit together, or neither does. The
- * inbox.created event goes out after the commit (afterCommit).
+ * inbox.created event goes out after the commit (afterCommit), in this process; the
+ * NOTIFY on avisa_inbox that reaches the API instances (T6.4) is sent in the same
+ * transaction, so PostgreSQL delivers it on commit.
  *
  * The link is checked again here, against INAPP_LINK_DOMAINS as configured now (the API
  * checked it when it accepted the notification): one no longer allowed fails the delivery,
@@ -122,14 +124,19 @@ export function inboxHandler(deps: InboxHandlerDeps): ChannelHandler {
       // Stopped (job expired, shutdown): what is committed stays; the next run resumes.
       signal.throwIfAborted();
       const chunk = members.slice(start, start + chunkSize);
-      const stored = await withTransaction(groups.pool, (client) =>
-        deps.repository.insertMany(client, {
+      const stored = await withTransaction(groups.pool, async (client) => {
+        const rows = await deps.repository.insertMany(client, {
           ...item,
           userIds: chunk,
           notificationId: delivery.notificationId,
           systemId: delivery.systemId,
-        }),
-      );
+        });
+        await deps.repository.announce(
+          client,
+          rows.map((row) => ({ userId: row.userId, itemId: row.id })),
+        );
+        return rows;
+      });
       created += stored.length;
       for (const { id, userId } of stored) {
         deps.events.publish({ type: 'inbox.created', userId, itemId: id });
@@ -183,6 +190,9 @@ export function inboxHandler(deps: InboxHandlerDeps): ChannelHandler {
         systemId: delivery.systemId,
       });
       await deps.repository.recordRecipientCount(db, delivery.deliveryId, 1);
+      // Goes out when the delivery's transaction commits (T6.4). A repeated run announces
+      // the same item again: the stream sends each item once.
+      await deps.repository.announce(db, [{ userId: person, itemId: item.id }]);
       return {
         outcome: 'delivered',
         providerStatus: INBOX_PROVIDER_STATUS,

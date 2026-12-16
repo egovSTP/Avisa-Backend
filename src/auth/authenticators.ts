@@ -42,7 +42,15 @@ export function createAuthenticators(deps: AuthenticatorDeps): Authenticators {
   const frontend =
     config.login === undefined || sessions === undefined
       ? loginNotConfigured()
-      : sessionAuth({ sessions, frontendOrigin: config.login.frontendOrigin, logger });
+      : sessionAuth({
+          sessions,
+          frontendOrigin: config.login.frontendOrigin,
+          timeouts: {
+            idleMinutes: config.login.idleMinutes,
+            absoluteMinutes: config.login.absoluteMinutes,
+          },
+          logger,
+        });
   return {
     pdi,
     frontend,

@@ -19,6 +19,13 @@
  *   avisa_daily_limit_usage_ratio{system,channel}
  *                                              today's (UTC) usage over the daily limit,
  *                                              per active system (T4.2)
+ * API only (T6.4):
+ *   avisa_inbox_streams_open                   GET /me/notifications/stream responses open
+ *                                              on this instance now
+ *   avisa_inbox_stream_events_total{event}     events written to those streams since the
+ *                                              process started: notification, unread-count
+ *   avisa_inbox_listener_up                    1 while this instance's LISTEN connection on
+ *                                              avisa_inbox is up
  * Worker only:
  *   avisa_email_rate_*                         the hourly e-mail budget (T3.2): used,
  *                                              effective, normal_cap, waiting (e-mails ready
@@ -38,6 +45,7 @@ import { DELIVERY_QUEUES } from '../../queue/delivery-queue.js';
 import { DEAD_LETTER_QUEUE } from '../../queue/delivery-workers.js';
 import { WEBHOOK_DEAD_LETTER_QUEUE, WEBHOOK_QUEUE } from '../../queue/webhook-queue.js';
 import type { LimitDefaults } from '../usage/limits.js';
+import { STREAM_EVENTS, type InboxStreamStats } from '../inbox/stream.js';
 import { DELIVERY_COUNTERS, type DeliveryMetrics } from '../deliveries/metrics.js';
 
 export const CACHE_MS = 15_000;
@@ -63,6 +71,8 @@ export interface MetricsDeps {
   /** pg-boss once started; until then the queue gauges are not read. */
   boss: () => PgBoss | undefined;
   limits: LimitDefaults;
+  /** API only: the inbox streams and their LISTEN connection (T6.4). */
+  inboxStreams?: { stats: () => InboxStreamStats; listenerConnected: () => boolean };
   /** Worker only, when it works e-mail. */
   emailRate?: () => Promise<EmailRateStatus>;
   /** Worker only. */
@@ -123,6 +133,37 @@ export function createMetrics(deps: MetricsDeps): Metrics {
       }
     },
   });
+
+  const inboxStreams = deps.inboxStreams;
+  if (inboxStreams !== undefined) {
+    new Gauge({
+      name: 'avisa_inbox_streams_open',
+      help: 'Inbox event streams (GET /me/notifications/stream) open on this instance (T6.4).',
+      registers: [registry],
+      collect() {
+        this.set(inboxStreams.stats().open);
+      },
+    });
+    new Counter({
+      name: 'avisa_inbox_stream_events_total',
+      help: 'Events written to the inbox streams of this instance since it started (T6.4).',
+      labelNames: ['event'],
+      registers: [registry],
+      collect() {
+        this.reset();
+        const { pushed } = inboxStreams.stats();
+        for (const event of STREAM_EVENTS) this.inc({ event }, pushed[event]);
+      },
+    });
+    new Gauge({
+      name: 'avisa_inbox_listener_up',
+      help: "1 while this instance's LISTEN connection on avisa_inbox is up (T6.4).",
+      registers: [registry],
+      collect() {
+        this.set(inboxStreams.listenerConnected() ? 1 : 0);
+      },
+    });
+  }
 
   // Every other source is read before the registry is serialised (render(), below): the
   // registry collects its metrics concurrently, in no set order. A source that cannot be

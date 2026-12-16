@@ -52,6 +52,16 @@ export interface MeInboxRepository {
   markAllRead(scope: InboxScope, system: string | undefined): Promise<number>;
   /** False when there is no such item in scope; true again for one removed already. */
   remove(scope: InboxScope, id: string): Promise<boolean>;
+  /** The item, when it is in scope and not removed (T6.4). */
+  item(scope: InboxScope, id: string): Promise<InboxRow | undefined>;
+  /**
+   * Items in scope, not removed, that come after `afterId` in the inbox's order
+   * (created_at, id): at most `limit`, the newest ones, oldest first (T6.4). Nothing
+   * when `afterId` is not one of this person's items.
+   */
+  after(scope: InboxScope, afterId: string, limit: number): Promise<InboxRow[]>;
+  /** The newest item's id in scope, removed or not; null for an empty inbox (T6.4). */
+  newestId(scope: InboxScope): Promise<string | null>;
 }
 
 interface PageRow {
@@ -73,13 +83,30 @@ const IN_SCOPE = `i.user_id = $1
 const SYSTEM_FILTER = (param: string) =>
   `(${param}::text IS NULL OR i.system_id = (SELECT id FROM systems WHERE name = ${param}))`;
 
+const ROW_COLUMNS = `i.id, y.name AS system_key, y.display_name AS system_display_name,
+       i.title, i.body, i.link, i.priority, i.created_at, i.read_at,
+       (extract(epoch FROM i.created_at) * 1000000)::bigint::text AS created_at_us`;
+
+function toRow(row: PageRow): InboxRow {
+  return {
+    id: row.id,
+    systemKey: row.system_key,
+    systemDisplayName: row.system_display_name,
+    title: row.title,
+    body: row.body,
+    link: row.link,
+    priority: row.priority,
+    createdAt: row.created_at,
+    readAt: row.read_at,
+    createdAtMicros: BigInt(row.created_at_us),
+  };
+}
+
 export function pgMeInboxRepository(pool: Pick<pg.Pool, 'query'>): MeInboxRepository {
   return {
     async page(scope, query) {
       const { rows } = await pool.query<PageRow>(
-        `SELECT i.id, y.name AS system_key, y.display_name AS system_display_name,
-                i.title, i.body, i.link, i.priority, i.created_at, i.read_at,
-                (extract(epoch FROM i.created_at) * 1000000)::bigint::text AS created_at_us
+        `SELECT ${ROW_COLUMNS}
            FROM inbox_items i
            JOIN systems y ON y.id = i.system_id
           WHERE ${IN_SCOPE}
@@ -101,18 +128,7 @@ export function pgMeInboxRepository(pool: Pick<pg.Pool, 'query'>): MeInboxReposi
           query.limit + 1,
         ],
       );
-      return rows.map((row) => ({
-        id: row.id,
-        systemKey: row.system_key,
-        systemDisplayName: row.system_display_name,
-        title: row.title,
-        body: row.body,
-        link: row.link,
-        priority: row.priority,
-        createdAt: row.created_at,
-        readAt: row.read_at,
-        createdAtMicros: BigInt(row.created_at_us),
-      }));
+      return rows.map(toRow);
     },
 
     async unreadBySystem(scope) {
@@ -177,6 +193,50 @@ export function pgMeInboxRepository(pool: Pick<pg.Pool, 'query'>): MeInboxReposi
         [scope.userId, scope.systemId ?? null, id],
       );
       return rows[0]?.found === true;
+    },
+
+    async item(scope, id) {
+      const { rows } = await pool.query<PageRow>(
+        `SELECT ${ROW_COLUMNS}
+           FROM inbox_items i
+           JOIN systems y ON y.id = i.system_id
+          WHERE i.id = $3 AND ${IN_SCOPE} AND i.deleted_at IS NULL`,
+        [scope.userId, scope.systemId ?? null, id],
+      );
+      const row = rows[0];
+      return row === undefined ? undefined : toRow(row);
+    },
+
+    async after(scope, afterId, limit) {
+      // The position is the person's own item (any system, removed or not): an id of
+      // someone else's item matches nothing, so it reveals nothing.
+      const { rows } = await pool.query<PageRow>(
+        `SELECT * FROM (
+           SELECT ${ROW_COLUMNS}
+             FROM inbox_items i
+             JOIN systems y ON y.id = i.system_id
+            WHERE ${IN_SCOPE}
+              AND i.deleted_at IS NULL
+              AND (i.created_at, i.id) > (SELECT p.created_at, p.id FROM inbox_items p
+                                           WHERE p.id = $3 AND p.user_id = $1)
+            ORDER BY i.created_at DESC, i.id DESC
+            LIMIT $4
+         ) newest
+         ORDER BY created_at, id`,
+        [scope.userId, scope.systemId ?? null, afterId, limit],
+      );
+      return rows.map(toRow);
+    },
+
+    async newestId(scope) {
+      const { rows } = await pool.query<{ id: string }>(
+        `SELECT i.id FROM inbox_items i
+          WHERE ${IN_SCOPE}
+          ORDER BY i.created_at DESC, i.id DESC
+          LIMIT 1`,
+        [scope.userId, scope.systemId ?? null],
+      );
+      return rows[0]?.id ?? null;
     },
   };
 }

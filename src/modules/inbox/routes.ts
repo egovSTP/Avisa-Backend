@@ -6,6 +6,8 @@
  *   POST   /me/notifications/{id}/read      mark as read (idempotent)
  *   POST   /me/notifications/read-all       all, or one system's
  *   DELETE /me/notifications/{id}           remove from the inbox (the row stays)
+ *   GET    /me/notifications/stream         new items as they arrive, Server-Sent Events
+ *                                           (T6.4, stream.ts)
  *
  * Two callers (the `me` access, src/auth/me-auth.ts): Avisa-Frontend with its session,
  * and a State portal's backend with its API key and the person's Autentica token, which
@@ -17,8 +19,9 @@ import type { Feature } from '../../app.js';
 import { requireUser } from '../../auth/guards.js';
 import { USER_TOKEN_HEADER } from '../../auth/me-auth.js';
 import { principalOf, type UserPrincipal } from '../../auth/principal.js';
-import { ForbiddenError } from '../../http/errors.js';
+import { BadRequestError, ForbiddenError } from '../../http/errors.js';
 import { problemResponse } from '../../http/openapi.js';
+import { z } from '../../http/zod.js';
 import { validate } from '../../middleware/validate.js';
 import {
   inboxItemParamsSchema,
@@ -30,6 +33,9 @@ import {
   unreadCountSchema,
 } from './schemas.js';
 import type { MeInboxService } from './service.js';
+import type { InboxStreams } from './stream.js';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** requireUser() has run; this narrows the type for the handler. */
 function userOf(req: Pick<Request, 'principal'>): UserPrincipal {
@@ -40,7 +46,8 @@ function userOf(req: Pick<Request, 'principal'>): UserPrincipal {
   return principal;
 }
 
-export function meFeature(service: MeInboxService): Feature {
+/** streams: the real-time hub (T6.4); without it the stream route is not mounted. */
+export function meFeature(service: MeInboxService, streams?: InboxStreams): Feature {
   return {
     basePath: '/me',
     access: 'me',
@@ -112,6 +119,50 @@ export function meFeature(service: MeInboxService): Feature {
       router.get('/notifications/unread-count', async (req, res) => {
         res.json(await service.unreadCount(userOf(req)));
       });
+
+      if (streams !== undefined) {
+        openapi.registerPath({
+          method: 'get',
+          path: '/me/notifications/stream',
+          tags: [ME_TAG],
+          summary: 'Novas notificações em tempo real',
+          description:
+            'Server-Sent Events. Evento «notification»: a notificação, como na lista; o id ' +
+            'do evento é o da notificação. Evento «unread-count»: as contagens, no início e ' +
+            'depois de cada notificação. Um comentário de heartbeat a intervalos regulares. ' +
+            'Ao voltar a ligar com Last-Event-ID, chegam primeiro as notificações posteriores ' +
+            '(as mais recentes, até um limite). A ligação fecha quando a sessão ou o token ' +
+            'expiram: o cliente volta a ligar com credenciais válidas.',
+          security,
+          request: {
+            headers: z.object({
+              'Last-Event-ID': z.uuid().optional().openapi({
+                description: 'O id do último evento «notification» recebido.',
+              }),
+            }),
+          },
+          responses: {
+            200: {
+              description: 'O fluxo de eventos.',
+              content: { 'text/event-stream': { schema: z.string() } },
+            },
+            ...problems,
+          },
+        });
+        router.get('/notifications/stream', (req, res) => {
+          const user = userOf(req);
+          const lastEventId = req.get('Last-Event-ID')?.trim();
+          if (lastEventId !== undefined && lastEventId !== '' && !UUID.test(lastEventId)) {
+            throw new BadRequestError('O cabeçalho Last-Event-ID não é o id de uma notificação.');
+          }
+          streams.open(
+            req,
+            res,
+            user,
+            lastEventId === undefined || lastEventId === '' ? undefined : lastEventId.toLowerCase(),
+          );
+        });
+      }
 
       openapi.registerPath({
         method: 'post',

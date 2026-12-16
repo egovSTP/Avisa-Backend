@@ -4,6 +4,7 @@
  * Reading, counting and marking as read come with the /me API (T6.3).
  */
 import type pg from 'pg';
+import { INBOX_NOTIFY_CHANNEL, type InboxNotice } from './events.js';
 
 export type InboxPriority = 'normal' | 'high';
 
@@ -38,6 +39,11 @@ export interface InboxRepository {
   countForNotification(client: pg.PoolClient, notificationId: string): Promise<number>;
   /** Records on the delivery how many people it reached (T6.2). */
   recordRecipientCount(client: pg.PoolClient, deliveryId: string, count: number): Promise<void>;
+  /**
+   * NOTIFYs INBOX_NOTIFY_CHANNEL once per item, in the client's transaction: PostgreSQL
+   * delivers them when it commits, and drops them if it rolls back (T6.4).
+   */
+  announce(client: pg.PoolClient, notices: readonly InboxNotice[]): Promise<void>;
 }
 
 export function pgInboxRepository(): InboxRepository {
@@ -103,6 +109,15 @@ export function pgInboxRepository(): InboxRepository {
       await client.query(
         'UPDATE deliveries SET recipient_count = $2, updated_at = now() WHERE id = $1',
         [deliveryId, count],
+      );
+    },
+
+    async announce(client, notices) {
+      if (notices.length === 0) return;
+      await client.query(
+        `SELECT pg_notify($1, json_build_object('userId', n.user_id, 'itemId', n.item_id)::text)
+           FROM unnest($2::text[], $3::uuid[]) AS n (user_id, item_id)`,
+        [INBOX_NOTIFY_CHANNEL, notices.map((n) => n.userId), notices.map((n) => n.itemId)],
       );
     },
   };

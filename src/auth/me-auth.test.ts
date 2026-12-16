@@ -131,7 +131,11 @@ describe('the me access, from a State portal', () => {
       roles: [],
       institutionId: 'inst-financas',
       portal: { systemId: GOVPAY.id, systemName: 'govpay' },
+      expiresAt: expect.any(String) as string,
     });
+    // The token's exp (minted for 300 s): a long-lived response ends then (T6.4).
+    const expiresAt = Date.parse((res.body as { expiresAt: string }).expiresAt);
+    expect(Math.abs(expiresAt - (Date.now() + 300_000))).toBeLessThan(5_000);
   });
 
   it('accepts the token with a Bearer prefix', async () => {

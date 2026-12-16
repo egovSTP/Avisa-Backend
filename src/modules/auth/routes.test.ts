@@ -30,7 +30,7 @@ import {
 import { createApp, type Feature } from '../../app.js';
 import { createAuthenticators } from '../../auth/authenticators.js';
 import { BACKCHANNEL_LOGOUT_EVENT } from '../../auth/logout-token.js';
-import { LOGIN_COOKIE, SESSION_COOKIE } from '../../auth/session-cookies.js';
+import { LOGIN_COOKIE, SESSION_COOKIE, sessionKey } from '../../auth/session-cookies.js';
 import { ServiceUnavailableError } from '../../http/errors.js';
 import { createLogger } from '../../logging/logger.js';
 import { authService } from './service.js';
@@ -352,7 +352,12 @@ describe('frontend access (session cookie)', () => {
       userId: oidc.next.idClaims.sub,
       roles: ['offline_access', TEST_ROLES.admin],
       email: 'ana.costa@inic.gov.st',
+      sessionKey: sessionKey(session),
+      expiresAt: expect.any(String) as string,
     });
+    // The idle deadline (30 minutes) comes first: the session was just touched (T6.4).
+    const expiresAt = Date.parse((res.body as { expiresAt: string }).expiresAt);
+    expect(Math.abs(expiresAt - (Date.now() + 30 * 60_000))).toBeLessThan(5_000);
   });
 
   it('refuses without a session (401), and a Bearer token is not a way in', async () => {

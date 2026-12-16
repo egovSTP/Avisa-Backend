@@ -1,8 +1,9 @@
 /**
  * API process entry point: wires the dependencies, listens, and shuts down gracefully.
  *
- * On SIGTERM (or SIGINT): /health/ready turns 503, the server stops accepting
- * connections and waits for the requests in flight, then pg-boss and the database pool
+ * On SIGTERM (or SIGINT): /health/ready turns 503, the inbox streams end (their clients
+ * reconnect to another instance), the server stops accepting connections and waits for
+ * the requests in flight, then the inbox listener, pg-boss and the database pool
  * stop, the logs are flushed and the process exits 0. If that takes longer than
  * SHUTDOWN_TIMEOUT_MS, the remaining connections are cut and the process exits 1.
  */
@@ -13,8 +14,10 @@ import { createOidcClient } from './auth/oidc.js';
 import { apiDocsEnabled, loadEnvOrExit } from './config/env.js';
 import { createPool, databaseCheck } from './db/pool.js';
 import { createFeatures } from './features.js';
+import { inboxListener } from './modules/inbox/listener.js';
 import { pgMeInboxRepository } from './modules/inbox/me-repository.js';
 import { meInboxService } from './modules/inbox/service.js';
+import { inboxStreams } from './modules/inbox/stream.js';
 import { pgApiKeyRepository } from './modules/api-keys/repository.js';
 import { pgSessionRepository } from './modules/auth/repository.js';
 import { authService, type AuthService } from './modules/auth/service.js';
@@ -146,6 +149,32 @@ const notifications = notificationService({
   limits: usageLimits({ defaults: limitDefaultsFromEnv(env), logger }),
 });
 
+// The inbox (T6.3) and its real time (T6.4): new items reach this instance through its
+// LISTEN connection on avisa_inbox, whichever worker stored them.
+const inbox = meInboxService(pgMeInboxRepository(pool));
+const streams = inboxStreams({
+  service: inbox,
+  config: {
+    heartbeatMs: env.INBOX_STREAM_HEARTBEAT_SECONDS * 1_000,
+    maxPerUser: env.INBOX_STREAM_MAX_PER_USER,
+    resumeLimit: env.INBOX_STREAM_RESUME_LIMIT,
+  },
+  logger,
+  // Logout and back-channel logout delete the row; expiry is the stream's own timer.
+  sessionLive: async (key) => (await sessions.find(key)) !== undefined,
+});
+const listener = inboxListener({
+  databaseUrl: env.DATABASE_URL,
+  applicationName: 'avisa-api-inbox',
+  logger,
+  onNotice: (notice) => {
+    streams.notify(notice);
+  },
+  onConnected: () => {
+    streams.resync();
+  },
+});
+
 // The admin API (T4.1), behind the Avisa-Frontend session.
 const institutionApi = institutionApiConfigFromEnv(env);
 if (institutionApi === null) {
@@ -156,7 +185,8 @@ if (institutionApi === null) {
 }
 const features = createFeatures({
   notifications,
-  inbox: meInboxService(pgMeInboxRepository(pool)),
+  inbox,
+  inboxStreams: streams,
   admin: {
     pool,
     roles: authConfig.roles,
@@ -203,6 +233,7 @@ const prometheus = createMetrics({
   pool,
   boss: () => boss,
   limits: limitDefaultsFromEnv(env),
+  inboxStreams: { stats: () => streams.stats(), listenerConnected: () => listener.isConnected() },
 });
 
 const app = createApp({
@@ -243,6 +274,7 @@ const server = app.listen(env.PORT, (error?: Error) => {
   logger.info('listening', { port: env.PORT, nodeEnv: env.NODE_ENV });
 });
 queue.start();
+listener.start();
 
 function exit(log: Logger, code: number): Promise<void> {
   // Let the last lines reach stdout before the process ends.
@@ -272,11 +304,14 @@ async function shutdown(reason: string): Promise<void> {
   try {
     // Stops accepting connections, closes idle keep-alive ones, waits for the rest.
     clearInterval(sessionPurge);
+    // Open streams would hold server.close() until the deadline.
+    streams.closeAll();
     await new Promise<void>((resolve) => {
       server.close(() => {
         resolve();
       });
     });
+    await listener.stop();
     await queue.stop();
     await pool.end();
     clearTimeout(deadline);

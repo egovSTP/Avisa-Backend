@@ -314,6 +314,20 @@ const groupsSchema = {
   GROUP_FANOUT_CHUNK_SIZE: wholeNumber(1, 5000).default(250),
 };
 
+/**
+ * Real time (T6.4): GET /me/notifications/stream (Server-Sent Events). The heartbeat
+ * must stay below the smallest idle timeout between the browser and Avisa: nginx's
+ * proxy_read_timeout (60 s by default) in front of Avisa-Frontend, the PDI's
+ * http.socket.timeout (180 s, WSO2 APIM 4.5) for State portals.
+ */
+const inboxStreamSchema = {
+  INBOX_STREAM_HEARTBEAT_SECONDS: wholeNumber(1, 55).default(20),
+  // Open streams per person on one API instance; a new one closes the oldest.
+  INBOX_STREAM_MAX_PER_USER: wholeNumber(1, 50).default(5),
+  // Items sent on reconnect (Last-Event-ID) before the live events: the newest ones.
+  INBOX_STREAM_RESUME_LIMIT: wholeNumber(1, 500).default(100),
+};
+
 const GROUPS_GROUP = ['AUTENTICA_ADMIN_CLIENT_ID', 'AUTENTICA_ADMIN_CLIENT_SECRET'] as const;
 /** Autentica's own admin client: Avisa never signs in with it (T6.2). */
 const AUTENTICA_PORTAL_CLIENT = 'iam-portal-admin';
@@ -334,6 +348,7 @@ const envSchema = z
     ...limitsSchema,
     ...retentionSchema,
     ...groupsSchema,
+    ...inboxStreamSchema,
     NODE_ENV: z
       .enum(['development', 'test', 'production'], {
         error: 'must be one of: development, test, production',
