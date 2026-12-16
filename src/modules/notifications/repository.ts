@@ -23,6 +23,11 @@ export interface NewNotification {
   callbackUrl: string | null;
   /** An admin test send (T4.1): who asked for it. Absent or null for a system's request. */
   testRequestedBy?: string | null;
+  /**
+   * A send from the dashboard (T9.1): who sent it. Absent or null for a system's request.
+   * A test send is a dashboard one too, without it (origin dashboard, testRequestedBy).
+   */
+  sentBy?: { sub: string; name: string | null } | null;
 }
 
 export interface NewContent {
@@ -213,8 +218,11 @@ export function pgNotificationRepository(db: Queryable): NotificationRepository 
                                     recipient_phone, recipient_email, recipient_user_id,
                                     template_version_id, callback_url, is_test,
                                     test_requested_by, recipient_group_client_id,
-                                    recipient_group_role, recipient_group_institution_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text IS NOT NULL, $10, $11, $12, $13)
+                                    recipient_group_role, recipient_group_institution_id,
+                                    origin, sent_by_sub, sent_by_name)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text IS NOT NULL, $10, $11, $12, $13,
+                 CASE WHEN $10::text IS NOT NULL OR $14::text IS NOT NULL
+                      THEN 'dashboard' ELSE 'api' END::notification_origin, $14, $15)
          ON CONFLICT (system_id, idempotency_key) DO NOTHING
          RETURNING id`,
         [
@@ -231,6 +239,8 @@ export function pgNotificationRepository(db: Queryable): NotificationRepository 
           n.recipientGroup?.clientId ?? null,
           n.recipientGroup?.role ?? null,
           n.recipientGroup?.institutionId ?? null,
+          n.sentBy?.sub ?? null,
+          n.sentBy?.name ?? null,
         ],
       );
       return rows[0]?.id ?? null;

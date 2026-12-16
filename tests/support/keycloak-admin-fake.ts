@@ -12,6 +12,10 @@ export interface FakeUser {
   id: string;
   enabled?: boolean;
   attributes?: Record<string, string[]>;
+  /** For the lookup by e-mail (T9.1). */
+  email?: string;
+  firstName?: string;
+  lastName?: string;
 }
 
 export interface FakeGroup {
@@ -86,6 +90,9 @@ export function fakeKeycloak(
     id: user.id,
     username: `user-${user.id}`,
     enabled: user.enabled ?? true,
+    ...(user.email === undefined ? {} : { email: user.email }),
+    ...(user.firstName === undefined ? {} : { firstName: user.firstName }),
+    ...(user.lastName === undefined ? {} : { lastName: user.lastName }),
     ...(brief ? {} : { attributes: user.attributes ?? {} }),
   });
   const users = (ids: readonly string[] | undefined, url: URL) => {
@@ -140,6 +147,22 @@ export function fakeKeycloak(
       if (fake.outage !== undefined) return Promise.resolve(json(fake.outage, { error: 'down' }));
 
       const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
+      if (parts.length === 1 && parts[0] === 'users') {
+        // Keycloak: email with exact=true matches the whole address, case ignored; without
+        // exact it is a substring search, which the fake refuses to imitate.
+        const email = (url.searchParams.get('email') ?? '').toLowerCase();
+        if (url.searchParams.get('exact') !== 'true' || email === '') {
+          return Promise.resolve(json(400, { error: 'the fake only knows exact e-mail lookups' }));
+        }
+        const brief = url.searchParams.get('briefRepresentation') !== 'false';
+        const found = realm.users.filter((u) => u.email?.toLowerCase() === email);
+        return Promise.resolve(
+          json(
+            200,
+            page(found, url).map((u) => fullUser(u, brief)),
+          ),
+        );
+      }
       if (parts.length === 1 && parts[0] === 'clients') {
         const clientId = url.searchParams.get('clientId');
         return Promise.resolve(

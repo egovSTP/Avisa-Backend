@@ -97,6 +97,16 @@ const lineSchema = z
       }),
     }),
     test: z.boolean(),
+    origin: z.enum(['api', 'dashboard']).openapi({
+      description: 'api: enviada por um sistema (pelo PDI); dashboard: enviada no painel (T9.1).',
+    }),
+    sentBy: z
+      .object({
+        sub: z.string().openapi({ description: 'O id da pessoa no Autentica.' }),
+        name: z.string().nullable().openapi({ description: 'O seu nome quando enviou.' }),
+      })
+      .nullable()
+      .openapi({ description: 'Quem a enviou do painel; null nas outras e nos envios de teste.' }),
     deliveries: z.array(deliveryLineSchema),
   })
   .openapi('AdminNotification');

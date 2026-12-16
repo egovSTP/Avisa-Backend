@@ -33,6 +33,14 @@ enum SystemStatus {
   @@map("system_status")
 }
 
+/// Where a notification came from (T9.1, ADR 0011).
+enum NotificationOrigin {
+  api // a State system, through the PDI with its API key
+  dashboard // a person in Avisa-Frontend's dashboard, on behalf of a system (test sends too)
+
+  @@map("notification_origin")
+}
+
 enum Channel {
   sms
   email
@@ -349,47 +357,53 @@ model TemplateVersion {
 
 /// One request from a system. Holds who and how; the content is in notification_contents.
 model Notification {
-  id                 String           @id @default(dbgenerated("uuidv7()")) @db.Uuid
-  systemId           String           @map("system_id") @db.Uuid
-  system             System           @relation(fields: [systemId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  idempotencyKey     String           @map("idempotency_key")
+  id                          String             @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  systemId                    String             @map("system_id") @db.Uuid
+  system                      System             @relation(fields: [systemId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  idempotencyKey              String             @map("idempotency_key")
   /// SHA-256 (hex) of the request as accepted, after normalisation. A repeated
   /// idempotency key with a different hash is refused (409), not replayed.
-  requestHash        String           @map("request_hash")
+  requestHash                 String             @map("request_hash")
   /// The caller's own id for this notification, echoed back. Not unique: Avisa
   /// de-duplicates on the idempotency key.
-  reference          String?
+  reference                   String?
   /// E.164, e.g. +2399912345. After the retention purge (T4.3), its masked form (23***45).
-  recipientPhone     String?          @map("recipient_phone")
+  recipientPhone              String?            @map("recipient_phone")
   /// HMAC-SHA256 (hex) of the E.164 number under RECIPIENT_HASH_KEY, set by the retention
   /// purge: "was something sent to this number?" stays answerable given the number.
-  recipientPhoneHash String?          @map("recipient_phone_hash")
+  recipientPhoneHash          String?            @map("recipient_phone_hash")
   /// Lower case. After the retention purge, its masked form (j***@example.org).
-  recipientEmail     String?          @map("recipient_email")
+  recipientEmail              String?            @map("recipient_email")
   /// HMAC-SHA256 (hex) of the lower-case address, set by the retention purge.
-  recipientEmailHash String?          @map("recipient_email_hash")
+  recipientEmailHash          String?            @map("recipient_email_hash")
   /// Autentica user id, for the in-app inbox (Phase 2).
-  recipientUserId    String?          @map("recipient_user_id")
+  recipientUserId             String?            @map("recipient_user_id")
   /// A group recipient (T6.2, inapp only): the people of recipient_group_institution_id
   /// holding the client role recipient_group_role of the Keycloak client
   /// recipient_group_client_id (the system's autentica_client_id when accepted). Never
   /// the members: the worker resolves them and the inbox items are the record.
   /// CHECK (hand-written): the three together, and alone (no phone, e-mail or user id).
-  recipientGroupClientId      String? @map("recipient_group_client_id")
-  recipientGroupRole          String? @map("recipient_group_role")
-  recipientGroupInstitutionId String? @map("recipient_group_institution_id")
+  recipientGroupClientId      String?            @map("recipient_group_client_id")
+  recipientGroupRole          String?            @map("recipient_group_role")
+  recipientGroupInstitutionId String?            @map("recipient_group_institution_id")
   /// Null for a notification sent as raw text. Must belong to the same system.
-  templateVersionId  String?          @map("template_version_id") @db.Uuid
-  templateVersion    TemplateVersion? @relation(fields: [templateVersionId, systemId], references: [id, systemId], onDelete: Restrict, onUpdate: Restrict)
+  templateVersionId           String?            @map("template_version_id") @db.Uuid
+  templateVersion             TemplateVersion?   @relation(fields: [templateVersionId, systemId], references: [id, systemId], onDelete: Restrict, onUpdate: Restrict)
   /// Per-request webhook address; overrides systems.webhook_url.
-  callbackUrl        String?          @map("callback_url")
+  callbackUrl                 String?            @map("callback_url")
   /// A test send from the admin panel (T4.1): to the person's own phone or e-mail, with
   /// the template's sample values. Delivered and counted in usage like any other; no
   /// status webhook goes to the system.
-  isTest             Boolean          @default(false) @map("is_test")
+  isTest                      Boolean            @default(false) @map("is_test")
   /// Who asked for the test send (Autentica sub); set exactly when is_test (CHECK).
-  testRequestedBy    String?          @map("test_requested_by")
-  createdAt          DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  testRequestedBy             String?            @map("test_requested_by")
+  /// Where it came from (T9.1). A test send is a dashboard one (CHECK).
+  origin                      NotificationOrigin @default(api)
+  /// Who sent it from the dashboard: their Autentica sub, and their name then (null when
+  /// Autentica gave none). Set exactly for a dashboard send that is not a test (CHECK).
+  sentBySub                   String?            @map("sent_by_sub")
+  sentByName                  String?            @map("sent_by_name")
+  createdAt                   DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
 
   content    NotificationContent?
   deliveries Delivery[]
@@ -821,4 +835,17 @@ model InboxItem {
   @@index([userId, systemId, createdAt(sort: Desc)])
   @@index([systemId])
   @@map("inbox_items")
+}
+
+/// One row per person lookup by e-mail (GET /admin/people, T9.1): who asked and when, for
+/// the per-person rate limit. Never the address looked up. Rows older than the limit's
+/// window are deleted as the same person asks again.
+model PeopleLookup {
+  id         String   @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  /// Autentica sub of the person who looked up.
+  actorSub   String   @map("actor_sub")
+  occurredAt DateTime @default(now()) @map("occurred_at") @db.Timestamptz(6)
+
+  @@index([actorSub, occurredAt])
+  @@map("people_lookups")
 }

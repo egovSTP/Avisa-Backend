@@ -62,6 +62,10 @@ export interface NotificationLine {
     group: { role: string; institutionId: string } | null;
   };
   test: boolean;
+  /** Where it came from: a system through the PDI, or the dashboard (T9.1). */
+  origin: 'api' | 'dashboard';
+  /** Who sent it from the dashboard (not a test send); null otherwise. */
+  sentBy: { sub: string; name: string | null } | null;
   deliveries: DeliveryLine[];
 }
 
@@ -113,6 +117,9 @@ interface Row {
   recipient_group_role: string | null;
   recipient_group_institution_id: string | null;
   is_test: boolean;
+  origin: 'api' | 'dashboard';
+  sent_by_sub: string | null;
+  sent_by_name: string | null;
   deliveries: (Omit<DeliveryLine, 'sentAt' | 'deliveredAt' | 'failedAt' | 'updatedAt'> & {
     sentAt: string | null;
     deliveredAt: string | null;
@@ -149,6 +156,8 @@ function toLine(row: Row): NotificationLine {
           : { role: row.recipient_group_role, institutionId: row.recipient_group_institution_id },
     },
     test: row.is_test,
+    origin: row.origin,
+    sentBy: row.sent_by_sub === null ? null : { sub: row.sent_by_sub, name: row.sent_by_name },
     deliveries: row.deliveries.map((d) => ({
       ...d,
       sentAt: date(d.sentAt),
@@ -164,7 +173,7 @@ const SELECT = `
          y.institution_id, n.reference, n.created_at, t.key AS template_key,
          v.version AS template_version, n.recipient_phone, n.recipient_email,
          n.recipient_user_id, n.recipient_group_role, n.recipient_group_institution_id,
-         n.is_test,
+         n.is_test, n.origin, n.sent_by_sub, n.sent_by_name,
          coalesce((SELECT json_agg(json_build_object(
                      'channel', d.channel, 'status', d.status, 'attempts', d.attempts,
                      'lastError', d.last_error, 'smsParts', d.sms_parts,

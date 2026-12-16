@@ -24,7 +24,13 @@ import { authService, type AuthService } from './modules/auth/service.js';
 import { deliveryEventBus } from './modules/deliveries/events.js';
 import { deliveryMetrics } from './modules/deliveries/metrics.js';
 import { deliveryStateMachine } from './modules/deliveries/state-machine.js';
+import {
+  keycloakAdminClient,
+  keycloakAdminConfigFromEnv,
+} from './modules/groups/keycloak-admin.js';
+import { dashboardSends } from './modules/notifications/dashboard.js';
 import { pgNotificationRepository } from './modules/notifications/repository.js';
+import { peopleService } from './modules/people/service.js';
 import { notificationService } from './modules/notifications/service.js';
 import { parseRecipientHashKey } from './modules/retention/recipient-hash.js';
 import { limitDefaultsFromEnv, usageLimits } from './modules/usage/limits.js';
@@ -176,6 +182,10 @@ const listener = inboxListener({
 });
 
 // The admin API (T4.1), behind the Avisa-Frontend session.
+const keycloakAdmin = keycloakAdminConfigFromEnv(env);
+if (keycloakAdmin === null) {
+  logger.warn('AUTENTICA_ADMIN_CLIENT_ID is not set: the dashboard cannot find people by e-mail');
+}
 const institutionApi = institutionApiConfigFromEnv(env);
 if (institutionApi === null) {
   logger.warn(
@@ -212,6 +222,16 @@ const features = createFeatures({
     limits: limitDefaultsFromEnv(env),
     recipientHashKey:
       env.RECIPIENT_HASH_KEY === undefined ? null : parseRecipientHashKey(env.RECIPIENT_HASH_KEY),
+    // Sends from the dashboard (T9.1): the API's rules, on behalf of a system in scope.
+    dashboardSends: dashboardSends({ pool, notifications, smsMaxParts: env.SMS_MAX_PARTS }),
+    // People by e-mail through the Keycloak Admin API client the worker uses for groups.
+    people: peopleService({
+      pool,
+      directory: keycloakAdmin === null ? null : keycloakAdminClient(keycloakAdmin),
+      hourlyLimit: env.PEOPLE_LOOKUP_HOURLY_LIMIT,
+      institutionAttribute: env.AUTENTICA_INSTITUTION_ATTRIBUTE,
+      logger,
+    }),
   },
 });
 

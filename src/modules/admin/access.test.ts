@@ -2,7 +2,7 @@ import { actorFor, isAdmin, scopeOf } from './access.js';
 import { changes } from './audit.js';
 
 const roles = { admin: 'avisa-admin', institutionManager: 'avisa-institution-manager' };
-const extra = { email: null, requestId: 'req-1' };
+const extra = { email: null, name: null, requestId: 'req-1' };
 
 describe('actorFor', () => {
   it('makes an admin, who sees every institution', () => {

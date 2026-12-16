@@ -134,6 +134,8 @@ const deliverySchema = {
   DELIVERY_SMS_MAX_ATTEMPTS: wholeNumber(1, 20).default(5),
   DELIVERY_EMAIL_MAX_ATTEMPTS: wholeNumber(1, 20).default(5),
   DELIVERY_INAPP_MAX_ATTEMPTS: wholeNumber(1, 20).default(3),
+  // Lookups of a person by e-mail per dashboard user per hour (T9.1), found or not.
+  PEOPLE_LOOKUP_HOURLY_LIMIT: wholeNumber(1, 1_000).default(30),
   // How often an idle in-app worker looks for jobs (T8.3): pg-boss's 2 s default alone
   // would use up the 2 s an inbox item may take to reach a connected person.
   DELIVERY_INAPP_POLLING_INTERVAL_MS: wholeNumber(500, 10_000).default(500),

@@ -33,6 +33,11 @@ export interface UserPrincipal {
    */
   email?: string | null;
   /**
+   * The person's name from Autentica, when the session has it: recorded on what they send
+   * from the dashboard (T9.1). Never taken from a request.
+   */
+  name?: string | null;
+  /**
    * Set when a State portal acts for the person (T6.3, ADR 0004): the portal's system,
    * authenticated by its API key, and the person by the Autentica token issued to that
    * system's client. The person then sees only what that system sent them. Absent for

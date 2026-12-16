@@ -1,7 +1,7 @@
 # 0011. Sending from the dashboard, and confidential messages
 
 - Status: proposed
-- Date: 2026-12-16
+- Date: 2026-12-16 (T9.1 decisions added 2026-12-16)
 
 ## Context
 
@@ -29,6 +29,31 @@ queue and the workers (rule 2). The notification records `origin = dashboard` an
 it (the Autentica `sub` and name); the delivery log and Início show it like any other.
 One recipient per send (a phone, an e-mail, an Autentica person; in-app also a group, as
 ADR 0010); a published template with its variables, or free text.
+
+**How dashboard sends behave (T9.1).**
+
+1. **No webhook to the system.** A dashboard send is not the system's request: its
+   integration would get events for notification ids it never created. Like a test send
+   (T4.1), it gets no webhook. It still counts in the system's usage and limits, and the
+   delivery log and Início show it.
+2. **Idempotency keys apart from the system's.** The page's key for a message is stored as
+   `dashboard:<key>` under the system, so it never meets a key the system's integration
+   used: no false repeat, no 409 from someone else's request.
+3. **The person lookup is `GET /admin/people?email=`, and the address never reaches a log.**
+   The address is in the query, so the query string of that path is left out of Avisa's
+   request log (whatever the answer, 401 and 403 included) and of the load balancer's
+   access log (its own `log_format`, without the query or the Referer). The lookup's own
+   log line says who looked and how many were found, never the address.
+4. **A manager who chooses another institution's system gets 403.** The rest of the admin
+   API answers 404 for what is out of a manager's scope; here the choice of system is the
+   point of the request, and a clear refusal helps more than a "not found" that hides
+   nothing (the manager knows the system they picked).
+5. **Who may find whom.** An administrator finds any person of the realm. An institution
+   manager finds only the people of their institution, by Autentica's rule (the
+   institution attribute has exactly one value, the institution's id: the rule group
+   recipients use); anyone else is "not found" (404), with no hint that the address has an
+   account. Every lookup, found or not, counts against a per-person hourly limit
+   (`PEOPLE_LOOKUP_HOURLY_LIMIT`), so the lookup cannot be used to test addresses in bulk.
 
 **Confidential messages.** A send marked `confidential`:
 

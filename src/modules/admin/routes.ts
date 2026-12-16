@@ -14,7 +14,9 @@
  *   /admin/sms-senders, /admin/email-senders, /admin/settings/default-email-sender
  *   /admin/templates, /admin/base-templates
  *   /admin/email-suppressions    search, remove
- *   /admin/notifications         search, view with events
+ *   /admin/notifications         search, view with events; send on behalf of a system,
+ *                                and preview free text (T9.1)
+ *   /admin/people                a person found by exact e-mail, for a send (T9.1)
  *   /admin/usage                 usage report, JSON or CSV (T4.2)
  *   /admin/overview              today at a glance, for the home page (T5.4)
  *   /admin/activity              deliveries over a period, for the home page's charts
@@ -26,6 +28,10 @@ import { registerInstitutionRoutes } from '../institutions/routes.js';
 import { findInstitution } from '../institutions/repository.js';
 import type { InstitutionSync } from '../institutions/sync.js';
 import { registerAdminNotificationRoutes } from '../notifications/admin-routes.js';
+import type { DashboardSends } from '../notifications/dashboard.js';
+import { registerDashboardSendRoutes } from '../notifications/dashboard-routes.js';
+import { registerPeopleRoutes } from '../people/routes.js';
+import type { PeopleService } from '../people/service.js';
 import { registerActivityRoutes } from '../activity/routes.js';
 import { registerOverviewRoutes } from '../overview/routes.js';
 import type { RecipientHashKey } from '../retention/recipient-hash.js';
@@ -54,6 +60,10 @@ export interface AdminDeps {
   limits: LimitDefaults;
   /** Finds purged notifications by recipient; null: only those not yet purged. */
   recipientHashKey: RecipientHashKey | null;
+  /** Sends from the dashboard (T9.1). */
+  dashboardSends: DashboardSends;
+  /** People by e-mail, for a send to their inbox (T9.1). */
+  people: PeopleService;
 }
 
 export function adminFeature(deps: AdminDeps): Feature {
@@ -115,6 +125,8 @@ export function adminFeature(deps: AdminDeps): Feature {
         pool: deps.pool,
         recipientHashKey: deps.recipientHashKey,
       });
+      registerDashboardSendRoutes(router, openapi, deps.dashboardSends);
+      registerPeopleRoutes(router, openapi, deps.people);
       registerUsageRoutes(router, openapi, { pool: deps.pool });
       registerOverviewRoutes(router, openapi, { pool: deps.pool, limits: deps.limits });
       registerActivityRoutes(router, openapi, { pool: deps.pool });

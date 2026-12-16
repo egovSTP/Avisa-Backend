@@ -176,7 +176,7 @@ const variablesSchema = z
     example: { valor: 1500, referencia: 'GP-2026-0042', prazo: '2026-12-31' },
   });
 
-const textSchema = z
+export const textSchema = z
   .strictObject({
     sms: z
       .string()
@@ -216,95 +216,139 @@ const sendersSchema = z
   })
   .openapi('NotificationSenders');
 
-export const createNotificationBodySchema = z
-  .strictObject({
-    channels: z.array(channelSchema).min(1).max(CHANNELS.length),
-    recipient: recipientSchema,
-    template: templateRefSchema.optional(),
-    variables: variablesSchema.optional(),
-    text: textSchema.optional(),
-    senders: sendersSchema.optional(),
-    callbackUrl: z
-      .url({ protocol: /^https?$/, error: 'Tem de ser um URL http(s) válido.' })
-      .max(2_048)
-      .optional()
-      .openapi({
-        description: 'Recebe as mudanças de estado deste pedido; substitui o webhook do sistema.',
-      }),
-    reference: z
-      .string()
-      .trim()
-      .min(1)
-      .max(128)
-      .optional()
-      .openapi({ description: 'O identificador do próprio sistema; devolvido nas respostas.' }),
-  })
-  .superRefine((body, ctx) => {
-    const issue = (path: PropertyKey[], message: string): void => {
-      ctx.addIssue({ code: 'custom', path, message });
-    };
+const notificationFields = {
+  channels: z.array(channelSchema).min(1).max(CHANNELS.length),
+  recipient: recipientSchema,
+  template: templateRefSchema.optional(),
+  variables: variablesSchema.optional(),
+  text: textSchema.optional(),
+  senders: sendersSchema.optional(),
+  callbackUrl: z
+    .url({ protocol: /^https?$/, error: 'Tem de ser um URL http(s) válido.' })
+    .max(2_048)
+    .optional()
+    .openapi({
+      description: 'Recebe as mudanças de estado deste pedido; substitui o webhook do sistema.',
+    }),
+  reference: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .optional()
+    .openapi({ description: 'O identificador do próprio sistema; devolvido nas respostas.' }),
+};
 
+type NotificationFields = zod.output<zod.ZodObject<typeof notificationFields>>;
+
+/** The rules across fields, for the API's body and the dashboard's (T9.1). */
+function checkNotification(
+  body: Omit<NotificationFields, 'callbackUrl'>,
+  ctx: zod.RefinementCtx,
+): void {
+  const issue = (path: PropertyKey[], message: string): void => {
+    ctx.addIssue({ code: 'custom', path, message });
+  };
+
+  body.channels.forEach((channel, index) => {
+    if (body.channels.indexOf(channel) !== index) issue(['channels', index], 'Canal repetido.');
+  });
+
+  const { recipient } = body;
+  if (recipient.group !== undefined) {
+    // No bulk SMS or e-mail: a group is reached in the inbox only (T6.2).
     body.channels.forEach((channel, index) => {
-      if (body.channels.indexOf(channel) !== index) issue(['channels', index], 'Canal repetido.');
+      if (channel !== 'inapp') {
+        issue(
+          ['channels', index],
+          'Um grupo só recebe notificações na aplicação (canal inapp): o envio de SMS e de ' +
+            'e-mail a grupos não está disponível.',
+        );
+      }
     });
+    for (const field of ['userId', 'phone', 'email'] as const) {
+      if (recipient[field] !== undefined) {
+        issue(['recipient', field], 'Indique um grupo (group) ou outro destinatário, não ambos.');
+      }
+    }
+  }
+  const needs: Record<Channel, [keyof typeof recipient, unknown]> = {
+    sms: ['phone', recipient.phone],
+    email: ['email', recipient.email],
+    inapp: ['userId', recipient.userId ?? recipient.group],
+  };
+  for (const channel of new Set(body.channels)) {
+    const [field, value] = needs[channel];
+    if (value === undefined) {
+      issue(['recipient', field], `Obrigatório para o canal ${channel}.`);
+    }
+  }
 
-    const { recipient } = body;
-    if (recipient.group !== undefined) {
-      // No bulk SMS or e-mail: a group is reached in the inbox only (T6.2).
-      body.channels.forEach((channel, index) => {
-        if (channel !== 'inapp') {
-          issue(
-            ['channels', index],
-            'Um grupo só recebe notificações na aplicação (canal inapp): o envio de SMS e de ' +
-              'e-mail a grupos não está disponível.',
-          );
-        }
-      });
-      for (const field of ['userId', 'phone', 'email'] as const) {
-        if (recipient[field] !== undefined) {
-          issue(['recipient', field], 'Indique um grupo (group) ou outro destinatário, não ambos.');
-        }
+  if ((body.template === undefined) === (body.text === undefined)) {
+    issue(['template'], 'Indique um modelo (template) ou o texto (text), mas não ambos.');
+    return;
+  }
+  if (body.text === undefined) return;
+  if (body.variables !== undefined) {
+    issue(['variables'], 'As variáveis só se usam com um modelo (template).');
+  }
+  const { text } = body;
+  for (const channel of new Set(body.channels)) {
+    if (channel === 'sms' && text.sms === undefined) {
+      issue(['text', 'sms'], 'Obrigatório para o canal sms.');
+    }
+    if (channel === 'email') {
+      if (text.emailSubject === undefined) {
+        issue(['text', 'emailSubject'], 'Obrigatório para o canal email.');
+      }
+      if (text.emailHtml === undefined && text.emailText === undefined) {
+        issue(['text', 'emailText'], 'Indique emailText, emailHtml ou ambos para o canal email.');
       }
     }
-    const needs: Record<Channel, [keyof typeof recipient, unknown]> = {
-      sms: ['phone', recipient.phone],
-      email: ['email', recipient.email],
-      inapp: ['userId', recipient.userId ?? recipient.group],
-    };
-    for (const channel of new Set(body.channels)) {
-      const [field, value] = needs[channel];
-      if (value === undefined) {
-        issue(['recipient', field], `Obrigatório para o canal ${channel}.`);
-      }
+    if (channel === 'inapp' && text.inapp === undefined) {
+      issue(['text', 'inapp'], 'Obrigatório para o canal inapp.');
     }
+  }
+}
 
-    if ((body.template === undefined) === (body.text === undefined)) {
-      issue(['template'], 'Indique um modelo (template) ou o texto (text), mas não ambos.');
-      return;
-    }
-    if (body.text === undefined) return;
-    if (body.variables !== undefined) {
-      issue(['variables'], 'As variáveis só se usam com um modelo (template).');
-    }
-    const { text } = body;
-    for (const channel of new Set(body.channels)) {
-      if (channel === 'sms' && text.sms === undefined) {
-        issue(['text', 'sms'], 'Obrigatório para o canal sms.');
-      }
-      if (channel === 'email') {
-        if (text.emailSubject === undefined) {
-          issue(['text', 'emailSubject'], 'Obrigatório para o canal email.');
-        }
-        if (text.emailHtml === undefined && text.emailText === undefined) {
-          issue(['text', 'emailText'], 'Indique emailText, emailHtml ou ambos para o canal email.');
-        }
-      }
-      if (channel === 'inapp' && text.inapp === undefined) {
-        issue(['text', 'inapp'], 'Obrigatório para o canal inapp.');
-      }
-    }
-  })
+export const createNotificationBodySchema = z
+  .strictObject(notificationFields)
+  .superRefine(checkNotification)
   .openapi('NotificationRequest');
+
+/** The API's fields without callbackUrl. */
+const dashboardFields: Omit<typeof notificationFields, 'callbackUrl'> = (() => {
+  const fields: Partial<typeof notificationFields> = { ...notificationFields };
+  delete fields.callbackUrl;
+  return fields as Omit<typeof notificationFields, 'callbackUrl'>;
+})();
+
+/**
+ * POST /admin/notifications (T9.1, ADR 0011): the API's request, on behalf of systemId,
+ * with the idempotency key in the body. No callbackUrl: the system did not ask for it.
+ */
+export const dashboardSendBodySchema = z
+  .strictObject({
+    systemId: z.uuid().openapi({
+      description: 'O sistema em nome do qual se envia: um que o seu perfil pode gerir.',
+    }),
+    idempotencyKey: z
+      .string()
+      .regex(
+        /^[\x21-\x7E]{8,128}$/,
+        'Tem de ter 8 a 128 caracteres visíveis (letras, algarismos e sinais, sem espaços).',
+      )
+      .openapi({
+        description:
+          'Uma por mensagem composta (e.g. um UUID): repetir o pedido com ela devolve a ' +
+          'notificação já aceite, sem enviar de novo.',
+      }),
+    ...dashboardFields,
+  })
+  .superRefine(checkNotification)
+  .openapi('DashboardNotificationRequest');
+
+export type DashboardSendRequest = zod.output<typeof dashboardSendBodySchema>;
 
 export type NotificationRequest = zod.output<typeof createNotificationBodySchema>;
 
