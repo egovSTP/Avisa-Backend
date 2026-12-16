@@ -107,8 +107,10 @@ export function pgWebhookRepository(): WebhookRepository {
   return {
     async webhookUrlFor(client, notificationId) {
       const { rows } = await client.query<{ url: string | null }>(
-        // A test send from the admin panel (T4.1) is not the system's: it gets no webhook.
-        `SELECT CASE WHEN n.is_test THEN NULL ELSE COALESCE(n.callback_url, s.webhook_url) END AS url
+        // A send from the dashboard (T9.1), a test send (T4.1) included, is not the
+        // system's request: the system gets no webhook for it.
+        `SELECT CASE WHEN n.origin = 'dashboard' THEN NULL
+                     ELSE COALESCE(n.callback_url, s.webhook_url) END AS url
            FROM notifications n JOIN systems s ON s.id = n.system_id
           WHERE n.id = $1`,
         [notificationId],

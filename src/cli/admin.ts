@@ -132,6 +132,7 @@ const actor: AdminActor = {
   profile: 'cli',
   institutionId: null,
   email: null,
+  name: null,
   requestId: null,
 };
 const systems = systemService({

@@ -27,6 +27,13 @@
  * (client, role, institution); the worker resolves its members when it delivers.
  *
  * The system is always the authenticated one (principal), never one from the request.
+ *
+ * submitFromDashboard() (T9.1, ADR 0011) is submit() for a person in the dashboard, on
+ * behalf of a system the admin routes have already checked against their scope: the same
+ * rules, limits and transaction, with origin dashboard and who sent it. Its idempotency
+ * keys are kept apart from the system's own (prefix dashboard:), so a key the page picks
+ * never meets one the system's integration used. It gets no webhook: the system did not
+ * ask for it (webhooks/repository.ts).
  */
 import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
@@ -96,6 +103,23 @@ export interface NotificationServiceDeps {
   groupsEnabled?: boolean;
 }
 
+/** The system a notification is accepted for: the caller, or the dashboard's choice. */
+type SystemRef = Pick<SystemPrincipal, 'systemId' | 'systemName'>;
+
+/** A send from the dashboard (T9.1). */
+export interface DashboardSend {
+  /** Already checked against the person's scope, and active. */
+  system: SystemRef;
+  /** Autentica sub and name of the person sending, from their session. */
+  sentBy: { sub: string; name: string | null };
+  /** The page's key for this message. */
+  idempotencyKey: string;
+  request: NotificationRequest;
+}
+
+/** Where a dashboard key is stored: apart from the system's own keys. */
+export const DASHBOARD_KEY_PREFIX = 'dashboard:';
+
 export interface SubmitResult {
   notification: NotificationAccepted;
   /** True when the key was already used for this same request: nothing new was done. */
@@ -109,6 +133,8 @@ export interface NotificationService {
     request: NotificationRequest,
   ): Promise<SubmitResult>;
   get(principal: SystemPrincipal, id: string): Promise<NotificationView>;
+  /** A person's send from the dashboard, on behalf of a system (T9.1). */
+  submitFromDashboard(send: DashboardSend): Promise<SubmitResult>;
   /**
    * An admin test send (T4.1): one e-mail, already rendered, to the person's own address.
    * Stored and enqueued like any notification (is_test, never a webhook to the system).
@@ -214,7 +240,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
    * system's own (never from the request); the institution defaults to the system's.
    */
   async function authorizeGroup(
-    principal: SystemPrincipal,
+    principal: SystemRef,
     group: NonNullable<NotificationRequest['recipient']['group']>,
   ): Promise<StoredGroup> {
     if (deps.groupsEnabled !== true) {
@@ -252,8 +278,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
 
   /** The original notification for a key already used, or 409 for another request. */
   async function repeat(
-    principal: SystemPrincipal,
-    idempotencyKey: string,
+    principal: SystemRef,
     match: { id: string; requestHash: string },
     hash: string,
   ): Promise<SubmitResult> {
@@ -342,7 +367,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
     return effectiveEmailSender({ override, institutionDefault, globalDefault })?.sender.id ?? null;
   }
 
-  async function plan(principal: SystemPrincipal, request: NotificationRequest): Promise<Plan> {
+  async function plan(principal: SystemRef, request: NotificationRequest): Promise<Plan> {
     const { systemId } = principal;
     const channels = new Set<Channel>(request.channels);
     const errors: FieldError[] = [];
@@ -461,6 +486,8 @@ export function notificationService(deps: NotificationServiceDeps): Notification
     accepted: Plan;
     /** A test send from the admin panel: who asked for it. */
     testRequestedBy: string | null;
+    /** A send from the dashboard (T9.1): who sent it. */
+    sentBy?: { sub: string; name: string | null } | null;
     /** Runs first in the transaction (the test-send limit). */
     beforeInsert?: (client: pg.PoolClient) => Promise<void>;
     /** Check the system's limits (T4.2): a system's own request. */
@@ -503,6 +530,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
         templateVersionId: accepted.templateVersionId,
         callbackUrl: input.callbackUrl,
         testRequestedBy: input.testRequestedBy,
+        sentBy: input.sentBy ?? null,
       });
       if (notificationId === null) return null; // the same key committed meanwhile
 
@@ -568,64 +596,84 @@ export function notificationService(deps: NotificationServiceDeps): Notification
     return { ...stored, suppressed };
   }
 
-  return {
-    async submit(principal, idempotencyKey, request) {
-      const { systemId } = principal;
-      const hash = requestHash(request);
+  /** submit() and submitFromDashboard(): sentBy is null for a system's own request. */
+  async function accept(
+    system: SystemRef,
+    idempotencyKey: string,
+    request: NotificationRequest,
+    sentBy: DashboardSend['sentBy'] | null,
+  ): Promise<SubmitResult> {
+    const { systemId } = system;
+    const hash = requestHash(request);
 
-      const existing = await notifications.findByIdempotencyKey(systemId, idempotencyKey);
-      if (existing !== null) return repeat(principal, idempotencyKey, existing, hash);
+    const existing = await notifications.findByIdempotencyKey(systemId, idempotencyKey);
+    if (existing !== null) return repeat(system, existing, hash);
 
-      const group =
-        request.recipient.group === undefined
-          ? null
-          : await authorizeGroup(principal, request.recipient.group);
-      const accepted = await plan(principal, request);
-      const channels = [...new Set(request.channels)];
-      const stored = await store({
-        systemId,
-        systemName: principal.systemName,
-        idempotencyKey,
-        hash,
+    const group =
+      request.recipient.group === undefined
+        ? null
+        : await authorizeGroup(system, request.recipient.group);
+    const accepted = await plan(system, request);
+    const channels = [...new Set(request.channels)];
+    const stored = await store({
+      systemId,
+      systemName: system.systemName,
+      idempotencyKey,
+      hash,
+      reference: request.reference ?? null,
+      channels,
+      recipient: {
+        phone: request.recipient.phone ?? null,
+        email: request.recipient.email ?? null,
+        userId: request.recipient.userId ?? null,
+      },
+      group,
+      callbackUrl: request.callbackUrl ?? null,
+      accepted,
+      testRequestedBy: null,
+      sentBy,
+      limited: true,
+    });
+
+    if (stored === null) {
+      const winner = await notifications.findByIdempotencyKey(systemId, idempotencyKey);
+      if (winner === null) throw new Error('idempotency key conflict without a notification');
+      return repeat(system, winner, hash);
+    }
+
+    logger.info('notification accepted', {
+      notificationId: stored.notificationId,
+      system: system.systemName,
+      channels,
+      template: request.template?.key ?? null,
+      // The role and institution only: never who is in the group.
+      ...(group === null ? {} : { group: { role: group.role, institution: group.institutionId } }),
+      ...(stored.suppressed ? { suppressed: ['email'] } : {}),
+      // Who sent it from the dashboard: their Autentica sub, never their name.
+      ...(sentBy === null ? {} : { origin: 'dashboard', sentBy: sentBy.sub }),
+    });
+    return {
+      notification: {
+        id: stored.notificationId,
         reference: request.reference ?? null,
-        channels,
-        recipient: {
-          phone: request.recipient.phone ?? null,
-          email: request.recipient.email ?? null,
-          userId: request.recipient.userId ?? null,
-        },
-        group,
-        callbackUrl: request.callbackUrl ?? null,
-        accepted,
-        testRequestedBy: null,
-        limited: true,
-      });
+        deliveries: stored.deliveries.map(({ channel, status }) => ({ channel, status })),
+      },
+      replayed: false,
+    };
+  }
 
-      if (stored === null) {
-        const winner = await notifications.findByIdempotencyKey(systemId, idempotencyKey);
-        if (winner === null) throw new Error('idempotency key conflict without a notification');
-        return repeat(principal, idempotencyKey, winner, hash);
-      }
+  return {
+    submit(principal, idempotencyKey, request) {
+      return accept(principal, idempotencyKey, request, null);
+    },
 
-      logger.info('notification accepted', {
-        notificationId: stored.notificationId,
-        system: principal.systemName,
-        channels,
-        template: request.template?.key ?? null,
-        // The role and institution only: never who is in the group.
-        ...(group === null
-          ? {}
-          : { group: { role: group.role, institution: group.institutionId } }),
-        ...(stored.suppressed ? { suppressed: ['email'] } : {}),
-      });
-      return {
-        notification: {
-          id: stored.notificationId,
-          reference: request.reference ?? null,
-          deliveries: stored.deliveries.map(({ channel, status }) => ({ channel, status })),
-        },
-        replayed: false,
-      };
+    submitFromDashboard(send) {
+      return accept(
+        send.system,
+        `${DASHBOARD_KEY_PREFIX}${send.idempotencyKey}`,
+        send.request,
+        send.sentBy,
+      );
     },
 
     async submitTest(test) {

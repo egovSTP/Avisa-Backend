@@ -75,6 +75,7 @@ const admin: AdminActor = {
   profile: 'admin',
   institutionId: null,
   email: null,
+  name: null,
   requestId: null,
 };
 

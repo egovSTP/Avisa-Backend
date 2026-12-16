@@ -1,6 +1,7 @@
 /**
  * The Keycloak Admin REST API of Autentica's realm, read only (T6.2): what group
- * recipients need to find the people holding a client role.
+ * recipients need to find the people holding a client role, and (T9.1) a person found by
+ * their exact e-mail address for a dashboard send.
  *
  * Avisa signs in with its own confidential client (client credentials, service account
  * only; never Autentica's iam-portal-admin), whose service account holds only the
@@ -99,6 +100,23 @@ export interface KeycloakAdminApi {
   groupMembers(groupId: string, page: { first: number; max: number }): Promise<KeycloakUser[]>;
 }
 
+/** A person as found by e-mail (T9.1): their id and name, for a masked confirmation. */
+export interface KeycloakPerson {
+  id: string;
+  enabled: boolean;
+  email: string | null;
+  firstName: string | null;
+  lastName: string | null;
+  /** For the institution rule (membership.ts): a manager finds only their own people. */
+  attributes: Record<string, string[]> | null;
+}
+
+/** People by exact e-mail address (T9.1, ADR 0011). */
+export interface KeycloakPeopleApi {
+  /** Users whose e-mail is exactly this one (case ignored); usually none or one. */
+  usersByEmail(email: string): Promise<KeycloakPerson[]>;
+}
+
 const tokenSchema = z.object({
   access_token: z.string().min(1),
   expires_in: z.number().positive().optional(),
@@ -107,6 +125,15 @@ const tokenSchema = z.object({
 const userSchema = z.object({
   id: z.string().min(1),
   enabled: z.boolean().optional(),
+  attributes: z.record(z.string(), z.array(z.string())).nullish(),
+});
+
+const personSchema = z.object({
+  id: z.string().min(1),
+  enabled: z.boolean().optional(),
+  email: z.string().nullish(),
+  firstName: z.string().nullish(),
+  lastName: z.string().nullish(),
   attributes: z.record(z.string(), z.array(z.string())).nullish(),
 });
 
@@ -119,7 +146,7 @@ type Query = Record<string, string | number | boolean>;
 export function keycloakAdminClient(
   config: KeycloakAdminConfig,
   options: { fetch?: Fetch; now?: () => number } = {},
-): KeycloakAdminApi {
+): KeycloakAdminApi & KeycloakPeopleApi {
   const doFetch = options.fetch ?? fetch;
   const now = options.now ?? Date.now;
   const realm = encodeURIComponent(config.realm);
@@ -258,6 +285,29 @@ export function keycloakAdminClient(
         what,
       );
       return list(body, groupSchema, what);
+    },
+
+    async usersByEmail(email) {
+      const what = 'users by e-mail';
+      // exact=true: Keycloak matches the whole address, not a substring. The address is in
+      // the query, never in an error or a log line.
+      const body = await get(
+        '/users',
+        // Full representation: the institution attribute is needed.
+        { email, exact: true, briefRepresentation: false, first: 0, max: 5 },
+        what,
+      );
+      const wanted = email.toLowerCase();
+      return list(body, personSchema, what)
+        .filter((user) => user.email?.toLowerCase() === wanted)
+        .map((user) => ({
+          id: user.id,
+          enabled: user.enabled === true,
+          email: user.email ?? null,
+          firstName: user.firstName ?? null,
+          lastName: user.lastName ?? null,
+          attributes: user.attributes ?? null,
+        }));
     },
 
     async groupMembers(groupId, page) {

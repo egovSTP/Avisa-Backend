@@ -352,6 +352,7 @@ describe('frontend access (session cookie)', () => {
       userId: oidc.next.idClaims.sub,
       roles: ['offline_access', TEST_ROLES.admin],
       email: 'ana.costa@inic.gov.st',
+      name: 'Ana Costa',
       sessionKey: sessionKey(session),
       expiresAt: expect.any(String) as string,
     });

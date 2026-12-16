@@ -62,6 +62,7 @@ export function sessionAuth(options: SessionAuthOptions): RequestHandler {
       roles: session.roles,
       institutionId: session.institutionId ?? undefined,
       email: session.email,
+      name: session.name,
       expiresAt: sessionExpiresAt(session, timeouts),
       sessionKey: session.id,
     };

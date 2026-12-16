@@ -21,7 +21,9 @@ import { deliveryMetrics } from '../../src/modules/deliveries/metrics.js';
 import { deliveryStateMachine } from '../../src/modules/deliveries/state-machine.js';
 import type { SourceInstitution } from '../../src/modules/institutions/client.js';
 import { institutionSync } from '../../src/modules/institutions/sync.js';
+import { dashboardSends } from '../../src/modules/notifications/dashboard.js';
 import { pgNotificationRepository } from '../../src/modules/notifications/repository.js';
+import { peopleService } from '../../src/modules/people/service.js';
 import {
   parseRecipientHashKey,
   recipientHash,
@@ -236,6 +238,14 @@ beforeAll(async () => {
         testSendDailyLimit: TEST_SEND_LIMIT,
         limits: LIMITS,
         recipientHashKey: HASH_KEY,
+        dashboardSends: dashboardSends({ pool, notifications }),
+        people: peopleService({
+          pool,
+          directory: null,
+          hourlyLimit: 30,
+          institutionAttribute: 'institutionId',
+          logger: logs.logger,
+        }),
       },
     }),
   });

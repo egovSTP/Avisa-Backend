@@ -28,6 +28,8 @@ export interface AdminActor {
   institutionId: string | null;
   /** The person's own e-mail from Autentica (test sends); never from a request. */
   email: string | null;
+  /** Their name from Autentica, recorded on a dashboard send (T9.1); null for the CLI. */
+  name: string | null;
   requestId: string | null;
 }
 
@@ -56,7 +58,7 @@ declare module 'express-serve-static-core' {
 export function actorFor(
   principal: { userId: string; roles: readonly string[]; institutionId: string | undefined },
   roles: RoleConfig,
-  extra: { email: string | null; requestId: string | null },
+  extra: { email: string | null; name: string | null; requestId: string | null },
 ): AdminActor | undefined {
   if (principal.roles.includes(roles.admin)) {
     return { sub: principal.userId, profile: 'admin', institutionId: null, ...extra };
@@ -81,6 +83,7 @@ export function requireDashboardProfile(roles: RoleConfig): RequestHandler {
     }
     const actor = actorFor(principal, roles, {
       email: principal.email ?? null,
+      name: principal.name ?? null,
       requestId: typeof res.locals.requestId === 'string' ? res.locals.requestId : null,
     });
     if (actor === undefined) {

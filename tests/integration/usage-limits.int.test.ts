@@ -28,7 +28,9 @@ import {
   type DeliveryStateMachine,
 } from '../../src/modules/deliveries/state-machine.js';
 import { institutionSync } from '../../src/modules/institutions/sync.js';
+import { dashboardSends } from '../../src/modules/notifications/dashboard.js';
 import { pgNotificationRepository } from '../../src/modules/notifications/repository.js';
+import { peopleService } from '../../src/modules/people/service.js';
 import { notificationService } from '../../src/modules/notifications/service.js';
 import { senderAdminService } from '../../src/modules/senders/admin.js';
 import { pgSenderLookup } from '../../src/modules/senders/repository.js';
@@ -160,6 +162,14 @@ async function startInstance(name: string): Promise<Instance> {
         testSendDailyLimit: 0,
         limits: DEFAULTS,
         recipientHashKey: null,
+        dashboardSends: dashboardSends({ pool, notifications }),
+        people: peopleService({
+          pool,
+          directory: null,
+          hourlyLimit: 30,
+          institutionAttribute: 'institutionId',
+          logger: logs.logger,
+        }),
       },
     }),
   });

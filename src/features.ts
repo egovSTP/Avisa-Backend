@@ -62,6 +62,8 @@ export function documentationOnlyDeps(): FeatureDeps {
       testSendDailyLimit: 0,
       limits: refusing(),
       recipientHashKey: null,
+      dashboardSends: refusing(),
+      people: refusing(),
     },
     inbox: refusing(),
     inboxStreams: refusing(),

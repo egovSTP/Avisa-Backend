@@ -25,6 +25,7 @@ const TABLES = [
   'institutions',
   'notification_contents',
   'notifications',
+  'people_lookups',
   'seen_logout_tokens',
   'settings',
   'sms_senders',
@@ -77,6 +78,7 @@ const APP_PRIVILEGES: Record<(typeof TABLES)[number] | '_prisma_migrations', Pri
   usage_pending: ['SELECT'],
   user_sessions: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
   seen_logout_tokens: ['SELECT', 'INSERT', 'DELETE'],
+  people_lookups: ['SELECT', 'INSERT', 'DELETE'],
 };
 
 /** Any well-formed request hash (notifications_request_hash_format). */
