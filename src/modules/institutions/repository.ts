@@ -75,7 +75,7 @@ export async function listInstitutions(
   const { rows } = await db.query<Row>(
     `${SELECT}
       WHERE ($1::text IS NULL OR i.id = $1)
-        AND ($2::text IS NULL OR i.status = $2)
+        AND ($2::text IS NULL OR i.status = lower($2))
         AND ($3::text IS NULL
              OR strpos(lower(i.name || ' ' || coalesce(i.code_ug, '') || ' '
                              || coalesce(i.ministry_name, '')), lower($3)) > 0)

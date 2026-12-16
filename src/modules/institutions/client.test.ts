@@ -31,7 +31,8 @@ function page(items: unknown[], meta: { page: number; total: number; totalPages:
 }
 
 function institution(id: string, extra: Record<string, unknown> = {}) {
-  return { id, name: `Instituição ${id}`, status: 'active', codeUG: null, ...extra };
+  // The real API answers in upper case; the client keeps statuses in lower case.
+  return { id, name: `Instituição ${id}`, status: 'ACTIVE', codeUG: null, ...extra };
 }
 
 /** A fake fetch: answers the token endpoint itself, and list pages from `pages`. */

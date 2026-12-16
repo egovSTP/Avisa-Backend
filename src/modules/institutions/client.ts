@@ -83,7 +83,13 @@ const optionalText = z
 const institutionSchema = z.object({
   id: z.string().trim().min(1).max(200),
   name: z.string().trim().min(1).max(500),
-  status: z.string().trim().min(1).max(50),
+  // The API answers ACTIVE; Avisa keeps statuses in lower case (active, inactive).
+  status: z
+    .string()
+    .trim()
+    .min(1)
+    .max(50)
+    .transform((value) => value.toLowerCase()),
   codeUG: optionalText,
   ministryName: optionalText,
 });
