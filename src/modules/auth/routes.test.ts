@@ -209,14 +209,15 @@ describe('/auth/callback', () => {
     }
   });
 
-  it('fails without the login cookie, with a tampered one, or a wrong state', async () => {
+  it('starts a new login when the callback lost its login (no cookie, tampered, wrong state)', async () => {
     const target = app();
-    const start = await request(target).get('/auth/login');
+    const start = await request(target).get('/auth/login?returnTo=/envios');
     const state = new URL(start.headers.location ?? '').searchParams.get('state') ?? '';
     const cookie = cookieValue(start, LOGIN_COOKIE) ?? '';
     const tampered = `${cookie.slice(0, -2)}xx`;
 
     const attempts = [
+      // A reloaded callback: the login cookie was already used.
       request(target).get(`/auth/callback?code=good-code&state=${state}`),
       request(target)
         .get(`/auth/callback?code=good-code&state=${state}`)
@@ -224,17 +225,63 @@ describe('/auth/callback', () => {
       request(target)
         .get('/auth/callback?code=good-code&state=other')
         .set('Cookie', `${LOGIN_COOKIE}=${cookie}`),
-      request(target)
-        .get(`/auth/callback?code=bad-code&state=${state}`)
-        .set('Cookie', `${LOGIN_COOKIE}=${cookie}`),
     ];
     for (const attempt of attempts) {
       const res = await attempt;
-      expect(res.status).toBe(303);
-      expect(res.headers.location).toBe(`${TEST_FRONTEND_ORIGIN}/sessao-terminada?motivo=falha`);
+      expect(res.status).toBe(302);
+      const restarted = new URL(res.headers.location ?? '');
+      expect(restarted.href).toMatch(new RegExp(`^${AUTHORIZE_URL}\\?state=`));
+      expect(restarted.searchParams.get('state')).toMatch(/\.restarted$/);
+      expect(cookieValue(res, LOGIN_COOKIE)).toBeDefined();
       expect(cookieValue(res, SESSION_COOKIE)).toBeUndefined();
     }
     expect(sessions.rows.size).toBe(0);
+  });
+
+  it('a restarted login finishes normally, on the start page', async () => {
+    const target = app();
+    const restart = await request(target).get('/auth/callback?code=good-code&state=stale');
+    const state = new URL(restart.headers.location ?? '').searchParams.get('state') ?? '';
+    const res = await request(target)
+      .get(`/auth/callback?code=good-code&state=${encodeURIComponent(state)}`)
+      .set('Cookie', `${LOGIN_COOKIE}=${cookieValue(restart, LOGIN_COOKIE) ?? ''}`);
+    expect(res.status).toBe(303);
+    expect(res.headers.location).toBe(`${TEST_FRONTEND_ORIGIN}/`);
+    expect(cookieValue(res, SESSION_COOKIE)).toBeDefined();
+  });
+
+  it('restarts only once: a restarted login that loses its cookie again stops', async () => {
+    const target = app();
+    const restart = await request(target).get('/auth/callback?code=good-code&state=stale');
+    const state = new URL(restart.headers.location ?? '').searchParams.get('state') ?? '';
+    // The browser did not keep the new login cookie either.
+    const res = await request(target).get(
+      `/auth/callback?code=good-code&state=${encodeURIComponent(state)}`,
+    );
+    expect(res.status).toBe(303);
+    expect(res.headers.location).toBe(`${TEST_FRONTEND_ORIGIN}/sessao-terminada?motivo=falha`);
+  });
+
+  it('fails when Autentica refuses the code', async () => {
+    const target = app();
+    const start = await request(target).get('/auth/login');
+    const state = new URL(start.headers.location ?? '').searchParams.get('state') ?? '';
+    const res = await request(target)
+      .get(`/auth/callback?code=bad-code&state=${state}`)
+      .set('Cookie', `${LOGIN_COOKIE}=${cookieValue(start, LOGIN_COOKIE) ?? ''}`);
+    expect(res.status).toBe(303);
+    expect(res.headers.location).toBe(`${TEST_FRONTEND_ORIGIN}/sessao-terminada?motivo=falha`);
+    expect(cookieValue(res, SESSION_COOKIE)).toBeUndefined();
+    expect(sessions.rows.size).toBe(0);
+  });
+
+  it('sends the browser to the frontend when Autentica is down during a restart', async () => {
+    oidc.failWith = new ServiceUnavailableError('down');
+    const res = await request(app()).get('/auth/callback?code=good-code&state=stale');
+    expect(res.status).toBe(303);
+    expect(res.headers.location).toBe(
+      `${TEST_FRONTEND_ORIGIN}/sessao-terminada?motivo=indisponivel`,
+    );
   });
 
   it('fails when the access token is not for Avisa', async () => {

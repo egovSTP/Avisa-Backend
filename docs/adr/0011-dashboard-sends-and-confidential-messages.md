@@ -1,0 +1,80 @@
+# 0011. Sending from the dashboard, and confidential messages
+
+- Status: proposed
+- Date: 2026-12-16
+
+## Context
+
+Until now only State systems create notifications, through the PDI with their API key
+(ADR 0003, ADR 0004); people use the dashboard to configure and to look (ADR 0006). INIC
+and the institutions also need to send a message by hand: one person, now, without a
+system integration. Some of these messages are confidential (a decision, a personal
+situation, a document reference) and go to one named person.
+
+SMS and e-mail are not confidential channels: the text crosses operators and mail
+servers, sits in inboxes on phones and computers others may share, and a mistyped address
+sends it to a stranger. The in-app inbox is the one place where only the right person,
+signed in with Autentica, reads a message (rule 5: identity from the token).
+
+## Decision
+
+**Dashboard sends.** A person with the INIC administrator or institution manager profile
+sends from the dashboard, through `POST /admin/notifications` (session cookie and
+anti-CSRF, ADR 0006), **on behalf of one system** they can manage: an administrator any
+system, a manager only the systems of their institution. The system id in the body is a
+choice checked against the session's scope, never an identity taken on trust (rule 1).
+Everything else is the API's: the same validation, the system's senders and templates
+(rule 5), its limits, idempotency (the page sends one key per message it composes), the
+queue and the workers (rule 2). The notification records `origin = dashboard` and who sent
+it (the Autentica `sub` and name); the delivery log and Início show it like any other.
+One recipient per send (a phone, an e-mail, an Autentica person; in-app also a group, as
+ADR 0010); a published template with its variables, or free text.
+
+**Confidential messages.** A send marked `confidential`:
+
+- needs an **Autentica person** (`recipient.userId`), never a group. The page finds them
+  by exact e-mail through the Keycloak Admin API client of ADR 0010 and shows only a
+  masked name to confirm; a person without an Autentica account cannot receive one;
+- puts the content **only in that person's inbox**. SMS and e-mail, if chosen, carry a
+  fixed notice instead ("Tem uma nova mensagem de <sistema>. Entre no Avisa para a ler."),
+  with a plain link to the inbox page and **no token in it** (no magic links: the person
+  signs in with Autentica). The notice e-mail goes to the address Autentica holds, not to
+  one typed in the dashboard;
+- **encrypts the content at rest** (title, body, variables, the stored text) with
+  AES-256-GCM under a key from the environment (`CONTENT_ENCRYPTION_KEY`, the vault in
+  production), with a key id per row so the key can be rotated. Database dumps and backups
+  do not hold it in clear;
+- is **listed without its content**: `/me` lists a confidential item as "Mensagem
+  confidencial de <sistema>"; the content comes only from `GET /me/inbox/{id}`, for its
+  owner, which records the first opening (`opened_at`);
+- is never shown in the dashboard (as no message text is today), and is **purged sooner**
+  than other content: after `CONFIDENTIAL_RETENTION_DAYS` (default 30, never more than
+  `CONTENT_RETENTION_DAYS`), counted from creation, read or not; the delivery record and
+  the inbox item stay, empty;
+- leaves **without a second approval**: the sender is accountable (the notification records
+  who sent it), and the confirmation dialog shows what goes to whom before it leaves.
+
+A person without an Autentica account cannot receive a confidential message: accepted,
+since reading it needs a sign-in.
+
+## Consequences
+
+- Institutions can reach a person without building an integration; every dashboard send
+  is attributable to a person, which the API path never was.
+- A third way to create notifications: the admin routes now write notifications, so their
+  tests must cover scope (a manager cannot send as another institution's system) as
+  closely as `/notifications` covers the API key.
+- Confidential messages reach only people with an Autentica account; the recipient needs
+  a page to read them (Avisa-Frontend inbox, and the bell component in State portals).
+- One more secret (`CONTENT_ENCRYPTION_KEY`) and its rotation procedure. Losing it loses
+  the unread confidential messages: back it up in the vault.
+- Search in the delivery log still works (it never used the content); the purge removes
+  the ciphertext like the text.
+- A confidential message not opened within its retention is gone: the person sees the
+  empty item ("Mensagem expirada"), and the sender must send it again.
+- Rejected: a second person's approval (four-eyes) before a confidential send (slows every
+  send; the record of who sent it and the confirmation are enough for now).
+- Rejected: confidential text by SMS or e-mail (not confidential channels; misdirected
+  sends); a link with a one-time token in the notice (a forwarded e-mail opens the
+  message, and it trains people to trust links); a separate "messages" service (the
+  notification pipeline already has the queue, limits, scoping and audit).

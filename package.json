@@ -15,6 +15,7 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "dev:worker": "tsx watch src/worker.ts",
+    "dev:all": "tsx scripts/dev-all.ts",
     "build": "tsc -p tsconfig.build.json",
     "openapi:export": "tsx scripts/export-openapi.ts",
     "pdi:export": "tsx scripts/export-pdi.ts",

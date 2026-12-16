@@ -68,8 +68,17 @@ export interface EndSessionParameters {
   postLogoutRedirectUri: string;
 }
 
+export interface AuthorizationOptions {
+  /**
+   * Appended to the random state (outside the base64url alphabet, so it can be told
+   * apart). Autentica returns the state unchanged, so a marker here survives the round
+   * trip even when the browser stores no cookies.
+   */
+  stateSuffix?: string;
+}
+
 export interface OidcClient {
-  authorizationRequest(): Promise<AuthorizationRequest>;
+  authorizationRequest(options?: AuthorizationOptions): Promise<AuthorizationRequest>;
   /** Exchanges the code from `callbackUrl` and validates the ID token. */
   completeLogin(callbackUrl: URL, checks: CallbackChecks): Promise<ValidatedLogin>;
   /** Autentica's end_session_endpoint with the logout parameters (and client_id). */
@@ -106,10 +115,10 @@ export function createOidcClient(settings: OidcSettings, logger: Logger): OidcCl
   };
 
   return {
-    async authorizationRequest() {
+    async authorizationRequest(options = {}) {
       const config = await configure();
       const codeVerifier = client.randomPKCECodeVerifier();
-      const state = client.randomState();
+      const state = `${client.randomState()}${options.stateSuffix ?? ''}`;
       const nonce = client.randomNonce();
       const url = client.buildAuthorizationUrl(config, {
         redirect_uri: settings.redirectUri,

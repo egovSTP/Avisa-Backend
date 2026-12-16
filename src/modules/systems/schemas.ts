@@ -146,6 +146,18 @@ export const systemSummarySchema = z
     displayName: z.string(),
     status: z.enum(SYSTEM_STATUSES),
     institution: z.object({ id: z.string(), name: z.string(), status: z.string() }),
+    smsSenders: z
+      .array(smsSenderRef)
+      .openapi({ description: 'Os remetentes SMS atribuídos ao sistema, por nome.' }),
+    defaultSmsSender: smsSenderRef.nullable(),
+    effectiveEmailSender: emailSenderRef
+      .extend({ source: z.enum(['system', 'institution', 'avisa']) })
+      .nullable()
+      .openapi({
+        description:
+          'O remetente dos e-mails do sistema quando o pedido não indica outro: o do sistema, ' +
+          'senão o da instituição, senão o do Avisa (o primeiro ativo).',
+      }),
     createdAt: timestamp,
     updatedAt: timestamp,
   })
@@ -167,17 +179,7 @@ export const systemSchema = systemSummarySchema
     recipientHourlyLimit: z.int().nullable(),
     autenticaClientId: z.string().nullable(),
     groupInstitutionIds: z.array(z.string()),
-    smsSenders: z.array(smsSenderRef),
-    defaultSmsSender: smsSenderRef.nullable(),
     emailSenderOverride: emailSenderRef.nullable(),
-    effectiveEmailSender: emailSenderRef
-      .extend({ source: z.enum(['system', 'institution', 'avisa']) })
-      .nullable()
-      .openapi({
-        description:
-          'O remetente dos e-mails do sistema quando o pedido não indica outro: o do sistema, ' +
-          'senão o da instituição, senão o do Avisa (o primeiro ativo).',
-      }),
   })
   .openapi('System');
 

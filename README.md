@@ -30,6 +30,7 @@ cp .env.example .env      # set SESSION_SECRET; the database URLs must match inf
 npm run db:migrate        # apply the migrations, as avisa_migrator
 npm run dev               # API process, restarts on change
 npm run dev:worker        # worker process, restarts on change
+npm run dev:all           # both in one terminal (the API never sends: without the worker, nothing leaves the queue)
 ```
 
 Both processes validate the environment first. If a variable is missing or invalid
@@ -759,6 +760,7 @@ Integration tests need Docker: they start their own PostgreSQL 19 with Testconta
 | Script                      | What it does                                                            |
 | --------------------------- | ----------------------------------------------------------------------- |
 | `dev` / `dev:worker`        | Run the API / workers from source with `tsx`, restarting on change      |
+| `dev:all`                   | Run the API and the workers together, one terminal, prefixed output     |
 | `build`                     | Compile `src/` to `dist/` with `tsc`                                    |
 | `start` / `start:worker`    | Run the compiled API / workers                                          |
 | `lint`                      | ESLint (type-aware) and Prettier check; `format` rewrites with Prettier |

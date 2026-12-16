@@ -102,10 +102,10 @@ export function fakeOidc(signer: TestSigner): FakeOidc {
       accessClaims: autenticaUserClaims(),
     },
     failWith: undefined,
-    authorizationRequest() {
+    authorizationRequest(options = {}) {
       if (fake.failWith !== undefined) return Promise.reject(fake.failWith);
       counter += 1;
-      const state = `state-${String(counter)}`;
+      const state = `state-${String(counter)}${options.stateSuffix ?? ''}`;
       const nonce = `nonce-${String(counter)}`;
       const codeVerifier = `verifier-${String(counter)}-`.padEnd(43, 'x');
       pending.set(state, { nonce, codeVerifier });

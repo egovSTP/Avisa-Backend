@@ -436,6 +436,15 @@ describe('systems', () => {
     );
     expect(assigned.status).toBe(200);
     expect(assigned.body).toMatchObject({ defaultSmsSender: { name: 'GOVPAY' } });
+    // The list carries the SMS senders as well, for the manager too.
+    const listed = await as(cookies.finManager, 'get', '/admin/systems');
+    expect(listed.body).toEqual([
+      expect.objectContaining({
+        id: ids.govpay,
+        smsSenders: [{ id: senderId, name: 'GOVPAY', active: true }],
+        defaultSmsSender: { id: senderId, name: 'GOVPAY', active: true },
+      }),
+    ]);
     const limited = await as(cookies.admin, 'patch', `/admin/systems/${ids.govpay}`, {
       smsDailyLimit: 500,
     });
@@ -452,10 +461,18 @@ describe('systems', () => {
 });
 
 describe('effective e-mail sender', () => {
-  async function effective() {
+  type Effective = { address: string; source: string } | null;
+
+  /** The system view's, after checking the list says the same (one query for all). */
+  async function effective(): Promise<Effective> {
     const res = await as(cookies.admin, 'get', `/admin/systems/${ids.govpay}`);
-    return (res.body as { effectiveEmailSender: { address: string; source: string } | null })
-      .effectiveEmailSender;
+    const detail = (res.body as { effectiveEmailSender: Effective }).effectiveEmailSender;
+    const list = await as(cookies.admin, 'get', '/admin/systems');
+    const line = (list.body as { id: string; effectiveEmailSender: Effective }[]).find(
+      (system) => system.id === ids.govpay,
+    );
+    expect(line?.effectiveEmailSender).toEqual(detail);
+    return detail;
   }
 
   it('is the system override, else the institution default, else Avisa default', async () => {
@@ -821,6 +838,131 @@ describe('overview', () => {
       [ids.sihs, 90],
       [ids.govpay, 85],
     ]);
+  });
+});
+
+describe('activity', () => {
+  interface ActivityBody {
+    from: string;
+    to: string;
+    granularity: string;
+    totals: { total: number; delivered: number; failed: number; queued: number };
+    previous: { from: string; to: string; total: number };
+    channels: { channel: string; total: number }[];
+    series: { start: string; byChannel: { email: number }; delivered: number; failed: number }[];
+    topSystems: { system: { id: string }; total: number; failed: number }[];
+    failureReasons: { code: string | null; count: number }[];
+  }
+
+  /** A notification sent through the API, then moved to `at` with this e-mail outcome. */
+  async function sentAt(apiKey: string, at: string, status: string, lastError: string | null) {
+    const res = await request(app)
+      .post('/notifications')
+      .set('X-API-Key', apiKey)
+      .set('Idempotency-Key', randomUUID())
+      .send({
+        channels: ['email'],
+        recipient: { email: 'atividade@example.org' },
+        text: { emailSubject: 'Aviso', emailText: 'Texto.' },
+      });
+    expect(res.status).toBe(202);
+    const id = (res.body as { id: string }).id;
+    await superuser.query('UPDATE notifications SET created_at = $2 WHERE id = $1', [id, at]);
+    // With the timestamp each status requires (deliveries_status_timestamps).
+    await superuser.query(
+      `UPDATE deliveries
+          SET status = $2::delivery_status, last_error = $3,
+              sent_at = CASE WHEN $2 IN ('sent', 'delivered') THEN $4::timestamptz END,
+              delivered_at = CASE WHEN $2 = 'delivered' THEN $4::timestamptz END,
+              failed_at = CASE WHEN $2 = 'failed' THEN $4::timestamptz END
+        WHERE notification_id = $1`,
+      [id, status, lastError, at],
+    );
+  }
+
+  beforeAll(async () => {
+    // January 2026: no other test sends then.
+    await sentAt(govpayKey, '2026-01-10T09:15:00Z', 'delivered', null);
+    await sentAt(govpayKey, '2026-01-10T09:40:00Z', 'failed', 'SMTP_550');
+    await sentAt(govpayKey, '2026-01-11T15:00:00Z', 'failed', 'SMTP_550');
+    await sentAt(sihsKey, '2026-01-11T16:00:00Z', 'delivered', null);
+    // The period before 10-11 January is 8-9 January.
+    await sentAt(govpayKey, '2026-01-09T12:00:00Z', 'sent', null);
+  });
+
+  const get = (cookie: string, query: string) =>
+    as(cookie, 'get', `/admin/activity?${query}`) as Promise<{
+      status: number;
+      body: ActivityBody;
+    }>;
+
+  it('counts an admin every institution, by day, with the period before', async () => {
+    const res = await get(cookies.admin, 'from=2026-01-10&to=2026-01-11');
+    expect(res.status).toBe(200);
+    const body = res.body;
+    expect(body).toMatchObject({ from: '2026-01-10', to: '2026-01-11', granularity: 'day' });
+    expect(body.totals).toMatchObject({ total: 4, delivered: 2, failed: 2 });
+    expect(body.previous).toEqual({
+      from: '2026-01-08',
+      to: '2026-01-09',
+      total: 1,
+      delivered: 0,
+      failed: 0,
+      smsParts: 0,
+    });
+    expect(body.channels.map((c) => [c.channel, c.total])).toEqual([
+      ['sms', 0],
+      ['email', 4],
+      ['inapp', 0],
+    ]);
+    expect(body.series).toEqual([
+      { start: '2026-01-10', byChannel: { sms: 0, email: 2, inapp: 0 }, delivered: 1, failed: 1 },
+      { start: '2026-01-11', byChannel: { sms: 0, email: 2, inapp: 0 }, delivered: 1, failed: 1 },
+    ]);
+    expect(body.topSystems.map((s) => [s.system.id, s.total, s.failed])).toEqual([
+      [ids.govpay, 3, 2],
+      [ids.sihs, 1, 0],
+    ]);
+    expect(body.failureReasons).toEqual([{ code: 'SMTP_550', count: 2 }]);
+  });
+
+  it('gives one day by hour, every hour included', async () => {
+    const { body } = await get(cookies.admin, 'from=2026-01-10&to=2026-01-10');
+    expect(body.granularity).toBe('hour');
+    expect(body.series).toHaveLength(24);
+    expect(body.series[0]?.start).toBe('2026-01-10T00:00:00Z');
+    expect(body.series[9]).toMatchObject({
+      start: '2026-01-10T09:00:00Z',
+      delivered: 1,
+      failed: 1,
+    });
+    expect(body.series.filter((b) => b.byChannel.email > 0)).toHaveLength(1);
+  });
+
+  it('keeps a manager to their institution, whatever they ask; filters by system', async () => {
+    const own = await get(cookies.finManager, `from=2026-01-10&to=2026-01-11&institutionId=${SAU}`);
+    expect(own.status).toBe(200);
+    // Their scope and the filter for another institution leave nothing.
+    expect(own.body.totals.total).toBe(0);
+    const fin = await get(cookies.finManager, 'from=2026-01-10&to=2026-01-11');
+    expect(fin.body.totals.total).toBe(3);
+    expect(fin.body.topSystems.map((s) => s.system.id)).toEqual([ids.govpay]);
+
+    const sihs = await get(cookies.admin, `from=2026-01-10&to=2026-01-11&systemId=${ids.sihs}`);
+    expect(sihs.body.totals).toMatchObject({ total: 1, delivered: 1 });
+  });
+
+  it('refuses a period backwards or longer than a year', async () => {
+    expect((await get(cookies.admin, 'from=2026-01-11&to=2026-01-10')).status).toBe(400);
+    expect((await get(cookies.admin, 'from=2025-01-01&to=2026-01-10')).status).toBe(400);
+    expect((await get(cookies.admin, 'from=10-01-2026')).status).toBe(400);
+  });
+
+  it('defaults to the last 7 days, by day', async () => {
+    const { body } = await get(cookies.admin, '');
+    expect(body.granularity).toBe('day');
+    expect(body.series).toHaveLength(7);
+    expect(body.to).toBe(new Date().toISOString().slice(0, 10));
   });
 });
 

@@ -44,16 +44,31 @@ export interface AuthServiceDeps {
   logger: Logger;
 }
 
-/** A login that cannot finish; the person is sent back to start again. reason: logs only. */
+/**
+ * A login that cannot finish. reason: logs only. restartable: the callback only lost
+ * track of its login (a reloaded or old callback URL, the login cookie expired, two
+ * logins in parallel), so starting a new login fixes it without asking the person.
+ */
 export class LoginFailedError extends Error {
   constructor(
     readonly reason: string,
-    options?: { cause?: unknown },
+    options?: { cause?: unknown; restartable?: boolean },
   ) {
     super(`login failed (${reason})`, options);
     this.name = 'LoginFailedError';
+    this.restartable = options?.restartable ?? false;
   }
+
+  readonly restartable: boolean;
 }
+
+/**
+ * Marks the state of a login the callback restarted by itself. A restarted login that
+ * fails again is not restarted: the browser goes to the problem page instead of
+ * bouncing between Avisa and Autentica (cookies blocked, clock wrong, ...). "." is not
+ * in the base64url alphabet of a random state.
+ */
+export const RESTARTED_STATE_SUFFIX = '.restarted';
 
 export interface LoginStart {
   /** Autentica's authorization endpoint, with every parameter. */
@@ -85,7 +100,8 @@ export interface LogoutOutcome {
 }
 
 export interface AuthService {
-  beginLogin(returnTo: unknown): Promise<LoginStart>;
+  /** restarted: started by the callback after a restartable failure (see LoginFailedError). */
+  beginLogin(returnTo: unknown, options?: { restarted?: boolean }): Promise<LoginStart>;
   completeLogin(input: CallbackInput): Promise<CallbackOutcome>;
   currentSession(cookieValue: string | undefined): Promise<SessionRecord | undefined>;
   currentUser(session: SessionRecord): CurrentUser;
@@ -103,8 +119,10 @@ export function authService(deps: AuthServiceDeps): AuthService {
   const { login: settings, logger } = deps;
 
   return {
-    async beginLogin(returnTo) {
-      const request = await deps.oidc.authorizationRequest();
+    async beginLogin(returnTo, options = {}) {
+      const request = await deps.oidc.authorizationRequest(
+        options.restarted === true ? { stateSuffix: RESTARTED_STATE_SUFFIX } : {},
+      );
       const loginCookie = sealLoginTransaction(
         {
           state: request.state,
@@ -119,15 +137,19 @@ export function authService(deps: AuthServiceDeps): AuthService {
     },
 
     async completeLogin(input) {
+      const state = new URLSearchParams(input.query).get('state');
+      // Restarting is harmless (it is what /auth/login does) but must happen only once.
+      const restartable = !state?.endsWith(RESTARTED_STATE_SUFFIX);
       const opened = openLoginTransaction(input.loginCookie, settings.sessionSecret);
-      if (!opened.ok) throw new LoginFailedError(`login cookie ${opened.reason}`);
+      if (!opened.ok) {
+        throw new LoginFailedError(`login cookie ${opened.reason}`, { restartable });
+      }
       const { transaction } = opened;
 
       // Checked here as well as by openid-client: a forged callback never reaches the
       // token endpoint.
-      const state = new URLSearchParams(input.query).get('state');
       if (state === null || !sameSecret(state, transaction.state)) {
-        throw new LoginFailedError('state mismatch');
+        throw new LoginFailedError('state mismatch', { restartable });
       }
 
       const callbackUrl = new URL(settings.redirectUri);

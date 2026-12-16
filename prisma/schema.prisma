@@ -398,6 +398,7 @@ model Notification {
 
   @@unique([systemId, idempotencyKey])
   @@index([systemId, createdAt(sort: Desc)])
+  @@index([createdAt])
   @@index([templateVersionId, systemId])
   @@index([testRequestedBy, createdAt])
   // The per-recipient limit (T4.2).

@@ -17,6 +17,7 @@
  *   /admin/notifications         search, view with events
  *   /admin/usage                 usage report, JSON or CSV (T4.2)
  *   /admin/overview              today at a glance, for the home page (T5.4)
+ *   /admin/activity              deliveries over a period, for the home page's charts
  */
 import type pg from 'pg';
 import type { Feature } from '../../app.js';
@@ -25,6 +26,7 @@ import { registerInstitutionRoutes } from '../institutions/routes.js';
 import { findInstitution } from '../institutions/repository.js';
 import type { InstitutionSync } from '../institutions/sync.js';
 import { registerAdminNotificationRoutes } from '../notifications/admin-routes.js';
+import { registerActivityRoutes } from '../activity/routes.js';
 import { registerOverviewRoutes } from '../overview/routes.js';
 import type { RecipientHashKey } from '../retention/recipient-hash.js';
 import type { SenderAdminService } from '../senders/admin.js';
@@ -115,6 +117,7 @@ export function adminFeature(deps: AdminDeps): Feature {
       });
       registerUsageRoutes(router, openapi, { pool: deps.pool });
       registerOverviewRoutes(router, openapi, { pool: deps.pool, limits: deps.limits });
+      registerActivityRoutes(router, openapi, { pool: deps.pool });
     },
   };
 }

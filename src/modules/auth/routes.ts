@@ -10,7 +10,8 @@
  *   POST /auth/logout              end the session; returns Autentica's logout URL
  *   POST /auth/backchannel-logout  Autentica, server to server: end matching sessions
  *
- * A login or callback that fails sends the browser to the frontend's
+ * A callback that only lost track of its login (reloaded, old, login cookie gone) starts
+ * a new login by itself, once. Any other failure sends the browser to the frontend's
  * /sessao-terminada?motivo=..., never to a JSON error page.
  */
 import express, { Router, type Response } from 'express';
@@ -86,22 +87,31 @@ export function authRouter(deps: AuthRouterDeps, openapi: OpenAPIRegistry): Rout
     res.redirect(303, target.href);
   };
 
+  /** Sets the login cookie and sends the browser to Autentica. */
+  const startLogin = async (
+    res: Response,
+    returnTo: unknown,
+    options: { restarted?: boolean } = {},
+  ): Promise<void> => {
+    const start = await service.beginLogin(returnTo, options);
+    res.cookie(LOGIN_COOKIE, start.loginCookie, {
+      ...COOKIE_ATTRIBUTES,
+      maxAge: LOGIN_COOKIE_TTL_SECONDS * 1000,
+    });
+    res.redirect(302, start.redirectTo);
+  };
+
   router.get('/login', async (req, res) => {
     try {
-      const start = await service.beginLogin(req.query.returnTo);
-      res.cookie(LOGIN_COOKIE, start.loginCookie, {
-        ...COOKIE_ATTRIBUTES,
-        maxAge: LOGIN_COOKIE_TTL_SECONDS * 1000,
-      });
-      res.redirect(302, start.redirectTo);
+      await startLogin(res, req.query.returnTo);
     } catch (error) {
       sendToProblemPage(res, error, res.locals.requestId);
     }
   });
 
   router.get('/callback', async (req, res) => {
-    // Single use, whatever happens next.
-    res.clearCookie(LOGIN_COOKIE, COOKIE_ATTRIBUTES);
+    // Single use, whatever happens next: cleared, or replaced by a restarted login's.
+    const clearLoginCookie = () => res.clearCookie(LOGIN_COOKIE, COOKIE_ATTRIBUTES);
     try {
       const outcome = await service.completeLogin({
         query: rawQuery(req.originalUrl),
@@ -109,10 +119,23 @@ export function authRouter(deps: AuthRouterDeps, openapi: OpenAPIRegistry): Rout
         previousSessionCookie: readCookie(req, SESSION_COOKIE),
         requestId: res.locals.requestId,
       });
+      clearLoginCookie();
       res.cookie(SESSION_COOKIE, outcome.sessionCookie, sessionCookieOptions);
       res.redirect(303, outcome.redirectTo);
     } catch (error) {
-      sendToProblemPage(res, error, res.locals.requestId);
+      if (!(error instanceof LoginFailedError) || !error.restartable) {
+        clearLoginCookie();
+        sendToProblemPage(res, error, res.locals.requestId);
+        return;
+      }
+      // The original returnTo was in the lost login cookie: back to the start page.
+      logger.info('login restarted', { requestId: res.locals.requestId, reason: error.reason });
+      try {
+        await startLogin(res, undefined, { restarted: true });
+      } catch (restartError) {
+        clearLoginCookie();
+        sendToProblemPage(res, restartError, res.locals.requestId);
+      }
     }
   });
 
@@ -195,9 +218,14 @@ function registerDocumentation(openapi: OpenAPIRegistry): void {
     summary: 'Regresso do Autentica depois do login',
     description:
       'Valida o pedido e os tokens, cria a sessão (cookie HttpOnly) e redirecciona para ' +
-      'returnTo no Avisa-Frontend. Se falhar, para /sessao-terminada?motivo=falha.',
+      'returnTo no Avisa-Frontend. Se o pedido perdeu o seu login (URL antigo ou ' +
+      'recarregado, cookie de login expirado), começa um novo login no Autentica, uma ' +
+      'única vez. Outras falhas: para /sessao-terminada?motivo=falha.',
     request: { query: callbackQuerySchema },
-    responses: { 303: redirect('Para o Avisa-Frontend.') },
+    responses: {
+      302: redirect('Para o Autentica: novo login. Define um novo cookie de login.'),
+      303: redirect('Para o Avisa-Frontend.'),
+    },
   });
   openapi.registerPath({
     method: 'get',

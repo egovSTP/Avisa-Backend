@@ -61,7 +61,8 @@ interface SenderRow {
   active: boolean;
 }
 
-interface EmailOptionsRow {
+/** The columns EMAIL_OPTIONS_SELECT adds, read by emailOptionsOf. */
+export interface EmailOptionsRow {
   override_id: string | null;
   override_address: string | null;
   override_active: boolean | null;
@@ -79,6 +80,30 @@ function sender(
   active: boolean | null,
 ): SenderRecord | null {
   return id === null || name === null ? null : { id, name, active: active === true };
+}
+
+/**
+ * The three e-mail sender candidates of a system, for a query over `systems y JOIN
+ * institutions i`: add EMAIL_OPTIONS_COLUMNS to its SELECT list and EMAIL_OPTIONS_JOINS
+ * after its joins, then read each row with emailOptionsOf. Lets a list of systems work
+ * out every effective sender in the same query.
+ */
+export const EMAIL_OPTIONS_COLUMNS = `o.id AS override_id, o.address AS override_address,
+  o.active AS override_active, d.id AS default_id, d.address AS default_address,
+  d.active AS default_active, g.id AS global_id, g.address AS global_address,
+  g.active AS global_active`;
+
+export const EMAIL_OPTIONS_JOINS = `LEFT JOIN email_senders o ON o.id = y.email_sender_override_id
+  LEFT JOIN email_senders d ON d.id = i.default_email_sender_id
+  LEFT JOIN settings t ON t.id
+  LEFT JOIN email_senders g ON g.id = t.default_email_sender_id`;
+
+export function emailOptionsOf(row: EmailOptionsRow): EmailSenderOptions {
+  return {
+    override: sender(row.override_id, row.override_address, row.override_active),
+    institutionDefault: sender(row.default_id, row.default_address, row.default_active),
+    globalDefault: sender(row.global_id, row.global_address, row.global_active),
+  };
 }
 
 export function pgSenderLookup(db: Queryable): SenderLookup {
@@ -105,15 +130,10 @@ export function pgSenderLookup(db: Queryable): SenderLookup {
 
     async findEmailSenderOptions(systemId) {
       const { rows } = await db.query<EmailOptionsRow>(
-        `SELECT o.id AS override_id, o.address AS override_address, o.active AS override_active,
-                d.id AS default_id, d.address AS default_address, d.active AS default_active,
-                g.id AS global_id, g.address AS global_address, g.active AS global_active
+        `SELECT ${EMAIL_OPTIONS_COLUMNS}
            FROM systems y
            JOIN institutions i ON i.id = y.institution_id
-           LEFT JOIN email_senders o ON o.id = y.email_sender_override_id
-           LEFT JOIN email_senders d ON d.id = i.default_email_sender_id
-           LEFT JOIN settings t ON t.id
-           LEFT JOIN email_senders g ON g.id = t.default_email_sender_id
+           ${EMAIL_OPTIONS_JOINS}
           WHERE y.id = $1`,
         [systemId],
       );
@@ -121,11 +141,7 @@ export function pgSenderLookup(db: Queryable): SenderLookup {
       if (row === undefined) {
         return { override: null, institutionDefault: null, globalDefault: null };
       }
-      return {
-        override: sender(row.override_id, row.override_address, row.override_active),
-        institutionDefault: sender(row.default_id, row.default_address, row.default_active),
-        globalDefault: sender(row.global_id, row.global_address, row.global_active),
-      };
+      return emailOptionsOf(row);
     },
   };
 }

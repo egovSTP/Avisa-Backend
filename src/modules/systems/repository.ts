@@ -6,8 +6,11 @@
 import type { Queryable } from '../../db/transaction.js';
 import type { Scope } from '../admin/access.js';
 import {
+  EMAIL_OPTIONS_COLUMNS,
+  EMAIL_OPTIONS_JOINS,
   effectiveEmailSender,
-  pgSenderLookup,
+  emailOptionsOf,
+  type EmailOptionsRow,
   type EmailSenderSource,
 } from '../senders/repository.js';
 
@@ -53,19 +56,20 @@ export interface SystemSummary {
   displayName: string;
   status: SystemStatus;
   institution: { id: string; name: string; status: string };
+  /** The SMS Sender IDs assigned to it, by name. */
+  smsSenders: SmsSenderRef[];
+  defaultSmsSender: SmsSenderRef | null;
+  /** What the system's e-mails go from when the request names no sender. */
+  effectiveEmailSender: (EmailSenderRef & { source: EmailSenderSource }) | null;
   createdAt: Date;
   updatedAt: Date;
 }
 
 export interface SystemRecord extends SystemSummary, SystemFields {
-  smsSenders: SmsSenderRef[];
-  defaultSmsSender: SmsSenderRef | null;
   emailSenderOverride: EmailSenderRef | null;
-  /** What the system's e-mails go from when the request names no sender. */
-  effectiveEmailSender: (EmailSenderRef & { source: EmailSenderSource }) | null;
 }
 
-interface SummaryRow {
+interface SummaryRow extends EmailOptionsRow {
   id: string;
   name: string;
   display_name: string;
@@ -75,16 +79,15 @@ interface SummaryRow {
   institution_status: string;
   created_at: Date;
   updated_at: Date;
+  default_sms_sender_id: string | null;
+  sms_senders: SmsSenderRef[];
 }
 
 interface FullRow extends SummaryRow {
   wso2_application_id: string | null;
   wso2_client_id: string | null;
   webhook_url: string | null;
-  default_sms_sender_id: string | null;
   email_sender_override_id: string | null;
-  override_address: string | null;
-  override_active: boolean | null;
   email_reply_to: string | null;
   email_logo_url: string | null;
   sms_daily_limit: number | null;
@@ -93,10 +96,11 @@ interface FullRow extends SummaryRow {
   recipient_hourly_limit: number | null;
   autentica_client_id: string | null;
   group_institution_ids: string[];
-  sms_senders: SmsSenderRef[];
 }
 
 function toSummary(row: SummaryRow): SystemSummary {
+  const effective = effectiveEmailSender(emailOptionsOf(row));
+  const smsSenders = row.sms_senders;
   return {
     id: row.id,
     name: row.name,
@@ -107,13 +111,32 @@ function toSummary(row: SummaryRow): SystemSummary {
       name: row.institution_name,
       status: row.institution_status,
     },
+    smsSenders,
+    defaultSmsSender: smsSenders.find((s) => s.id === row.default_sms_sender_id) ?? null,
+    effectiveEmailSender:
+      effective === null
+        ? null
+        : {
+            id: effective.sender.id,
+            address: effective.sender.name,
+            active: effective.sender.active,
+            source: effective.source,
+          },
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
 
+/** For `systems y JOIN institutions i ... ${SUMMARY_JOINS}`. */
 const SUMMARY_COLUMNS = `y.id, y.name, y.display_name, y.status, y.institution_id,
-  i.name AS institution_name, i.status AS institution_status, y.created_at, y.updated_at`;
+  i.name AS institution_name, i.status AS institution_status, y.created_at, y.updated_at,
+  y.default_sms_sender_id,
+  coalesce((SELECT json_agg(json_build_object('id', s.id, 'name', s.name, 'active', s.active)
+                            ORDER BY s.name)
+              FROM system_sms_senders a JOIN sms_senders s ON s.id = a.sms_sender_id
+             WHERE a.system_id = y.id), '[]'::json) AS sms_senders,
+  ${EMAIL_OPTIONS_COLUMNS}`;
+const SUMMARY_JOINS = EMAIL_OPTIONS_JOINS;
 
 export interface SystemFilter {
   institutionId?: string;
@@ -130,6 +153,7 @@ export async function listSystems(
   const { rows } = await db.query<SummaryRow>(
     `SELECT ${SUMMARY_COLUMNS}
        FROM systems y JOIN institutions i ON i.id = y.institution_id
+       ${SUMMARY_JOINS}
       WHERE ($1::text IS NULL OR y.institution_id = $1)
         AND ($2::text IS NULL OR y.institution_id = $2)
         AND ($3::system_status IS NULL OR y.status = $3)
@@ -153,26 +177,19 @@ export async function findSystem(
 ): Promise<SystemRecord | null> {
   const { rows } = await db.query<FullRow>(
     `SELECT ${SUMMARY_COLUMNS}, y.wso2_application_id, y.wso2_client_id, y.webhook_url,
-            y.default_sms_sender_id, y.email_sender_override_id,
-            o.address AS override_address, o.active AS override_active,
+            y.email_sender_override_id,
             y.email_reply_to, y.email_logo_url, y.sms_daily_limit, y.email_daily_limit,
             y.requests_per_minute_limit, y.recipient_hourly_limit, y.autentica_client_id,
-            y.group_institution_ids,
-            coalesce((SELECT json_agg(json_build_object('id', s.id, 'name', s.name,
-                                                        'active', s.active) ORDER BY s.name)
-                        FROM system_sms_senders a JOIN sms_senders s ON s.id = a.sms_sender_id
-                       WHERE a.system_id = y.id), '[]'::json) AS sms_senders
+            y.group_institution_ids
        FROM systems y
        JOIN institutions i ON i.id = y.institution_id
-       LEFT JOIN email_senders o ON o.id = y.email_sender_override_id
+       ${SUMMARY_JOINS}
       WHERE y.id = $1 AND ($2::text IS NULL OR y.institution_id = $2)`,
     [id, scope.institutionId],
   );
   const row = rows[0];
   if (row === undefined) return null;
 
-  const effective = effectiveEmailSender(await pgSenderLookup(db).findEmailSenderOptions(row.id));
-  const smsSenders = row.sms_senders;
   return {
     ...toSummary(row),
     institutionId: row.institution_id,
@@ -189,8 +206,6 @@ export async function findSystem(
     recipientHourlyLimit: row.recipient_hourly_limit,
     autenticaClientId: row.autentica_client_id,
     groupInstitutionIds: [...row.group_institution_ids].sort(),
-    smsSenders,
-    defaultSmsSender: smsSenders.find((s) => s.id === row.default_sms_sender_id) ?? null,
     emailSenderOverride:
       row.email_sender_override_id === null || row.override_address === null
         ? null
@@ -198,15 +213,6 @@ export async function findSystem(
             id: row.email_sender_override_id,
             address: row.override_address,
             active: row.override_active === true,
-          },
-    effectiveEmailSender:
-      effective === null
-        ? null
-        : {
-            id: effective.sender.id,
-            address: effective.sender.name,
-            active: effective.sender.active,
-            source: effective.source,
           },
   };
 }
