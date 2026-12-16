@@ -23,10 +23,15 @@ import { safeJobHandler } from './job-errors.js';
 
 export const DEAD_LETTER_QUEUE = 'deliver-dead';
 
+export interface ChannelWorkerSettings {
+  concurrency: number;
+  maxAttempts: number;
+  /** This channel's polling interval, in place of pollingIntervalSeconds (in-app: T8.3). */
+  pollingIntervalSeconds?: number;
+}
+
 export interface DeliveryWorkerConfig {
-  channels: Readonly<
-    Partial<Record<DeliveryChannel, { concurrency: number; maxAttempts: number }>>
-  >;
+  channels: Readonly<Partial<Record<DeliveryChannel, ChannelWorkerSettings>>>;
   retryDelaySeconds: number;
   retryDelayMaxSeconds: number;
   jobExpireSeconds: number;
@@ -57,7 +62,7 @@ export async function startDeliveryWorkers(
 
   for (const [channel, settings] of Object.entries(config.channels) as [
     DeliveryChannel,
-    { concurrency: number; maxAttempts: number },
+    ChannelWorkerSettings,
   ][]) {
     const queue = DELIVERY_QUEUES[channel];
     await boss.updateQueue(queue, {
@@ -78,7 +83,14 @@ export async function startDeliveryWorkers(
     }
     await boss.work<DeliveryJob, undefined, WorkWithMetadata>(
       queue,
-      { includeMetadata: true, batchSize: 1, localConcurrency: settings.concurrency, ...polling },
+      {
+        includeMetadata: true,
+        batchSize: 1,
+        localConcurrency: settings.concurrency,
+        ...(settings.pollingIntervalSeconds === undefined
+          ? polling
+          : { pollingIntervalSeconds: settings.pollingIntervalSeconds }),
+      },
       // A failed run's error is stored by pg-boss: only its redacted name and message.
       safeJobHandler(async (jobs: JobWithMetadata<DeliveryJob>[]) => {
         for (const job of jobs) {

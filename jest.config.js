@@ -8,7 +8,7 @@ export default {
   testEnvironment: 'node',
   roots: ['<rootDir>/src', '<rootDir>/tests', '<rootDir>/tools'],
   testMatch: ['**/*.test.ts'],
-  testPathIgnorePatterns: ['/node_modules/', '<rootDir>/tests/integration/'],
+  testPathIgnorePatterns: ['/node_modules/', '<rootDir>/tests/integration/', '\\.e2e\\.test\\.ts$'],
   extensionsToTreatAsEsm: ['.ts'],
   // Source files import siblings as './x.js' (NodeNext); map them back to the .ts file.
   moduleNameMapper: { '^(\\.{1,2}/.*)\\.js$': '$1' },

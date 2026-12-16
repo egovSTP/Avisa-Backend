@@ -66,6 +66,13 @@ docker run --env-file .env avisa-backend:<sha>                         # API
 docker run --env-file .env avisa-backend:<sha> node dist/worker.js     # workers
 ```
 
+### On demand: E2E (staging)
+
+`.github/workflows/e2e-staging.yml` runs `npm run test:e2e` against staging through the
+PDI (T8.3): Actions → **E2E (staging)** → Run workflow. It never runs on a pull request or
+a push, and it is not a required check. Its values are variables and secrets of the
+`staging` environment, listed in [pdi.md](pdi.md#end-to-end-suite).
+
 ## Reproducing a job locally
 
 All commands run from the repository root, in Git Bash on Windows or any POSIX shell,

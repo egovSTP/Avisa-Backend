@@ -136,6 +136,7 @@ function workerConfig(e: Env, channels: readonly DeliveryChannel[]): DeliveryWor
     inapp: {
       concurrency: e.DELIVERY_INAPP_CONCURRENCY,
       maxAttempts: e.DELIVERY_INAPP_MAX_ATTEMPTS,
+      pollingIntervalSeconds: e.DELIVERY_INAPP_POLLING_INTERVAL_MS / 1000,
     },
   };
   return {

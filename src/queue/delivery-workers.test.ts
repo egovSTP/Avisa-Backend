@@ -69,4 +69,31 @@ describe('startDeliveryWorkers', () => {
     const worked = boss.work.mock.calls.map(([name]) => name);
     expect(worked).toEqual(['deliver-email', DEAD_LETTER_QUEUE]);
   });
+
+  it('polls a channel at its own interval, the others at the shared one', async () => {
+    const boss = fakeBoss();
+    await startDeliveryWorkers(
+      boss as unknown as PgBoss,
+      processor,
+      {
+        channels: {
+          sms: { concurrency: 2, maxAttempts: 3 },
+          inapp: { concurrency: 10, maxAttempts: 3, pollingIntervalSeconds: 0.5 },
+        },
+        retryDelaySeconds: 30,
+        retryDelayMaxSeconds: 3600,
+        jobExpireSeconds: 120,
+        pollingIntervalSeconds: 2,
+      },
+      logger,
+    );
+
+    const polling = Object.fromEntries(
+      boss.work.mock.calls.map(([name, options]) => [
+        name,
+        (options as { pollingIntervalSeconds?: number }).pollingIntervalSeconds,
+      ]),
+    );
+    expect(polling).toEqual({ 'deliver-sms': 2, 'deliver-inapp': 0.5, [DEAD_LETTER_QUEUE]: 2 });
+  });
 });

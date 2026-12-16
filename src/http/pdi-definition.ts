@@ -2,12 +2,16 @@
  * The API definition published on the PDI (WSO2 API Manager) as avisa/1.0.0, built from
  * Avisa's own OpenAPI document (T4.4, docs/pdi.md).
  *
- * Only the system resources go on the PDI: /notifications. /admin, /auth and /me stay off
- * it (Avisa-Frontend calls them directly, ADR 0004), and so do /health, /metrics and
+ * Two groups of resources go on the PDI: /notifications, for State systems, and /me (T8.3),
+ * for the portals' own backends: their proxies call it server to server with the system's
+ * X-API-Key and the person's X-User-Token (ADR 0004, src/auth/me-auth.ts). /admin and
+ * /auth stay off it (Avisa-Frontend calls them directly), and so do /health, /metrics and
  * /openapi.json. On the PDI each operation is secured with an application token
- * (x-auth-type: Application); Avisa's own API key travels as the X-API-Key header, which
- * WSO2 passes through to the backend unchanged. Components no remaining operation uses are
- * dropped, so the Developer Portal shows nothing of the admin API.
+ * (x-auth-type: Application); the headers of the operation's API-key security requirement
+ * (X-API-Key, and X-User-Token on /me) become required header parameters, which WSO2 passes
+ * through to the backend unchanged. The session cookie alternative is dropped. Components
+ * no remaining operation uses are dropped, so the Developer Portal shows nothing of the
+ * admin API.
  *
  * The X-PDI-Gateway-Secret header is not in the definition: the PDI team adds it with an
  * "Add Header" policy, its value from the vault (docs/pdi.md).
@@ -16,8 +20,8 @@
 export const PDI_API_NAME = 'Avisa';
 export const PDI_API_CONTEXT = '/avisa';
 export const PDI_API_VERSION = '1.0.0';
-/** Paths the PDI publishes: the exposed API only. */
-export const PDI_PATH_PREFIXES = ['/notifications'] as const;
+/** Paths the PDI publishes: the exposed API and the portals' inbox (T8.3). */
+export const PDI_PATH_PREFIXES = ['/notifications', '/me'] as const;
 export const API_KEY_SCHEME = 'ApiKey';
 
 type Json = Record<string, unknown>;
@@ -79,15 +83,16 @@ function pruneComponents(paths: Json, components: Json): Json {
   return pruned;
 }
 
-function apiKeyParameter(description: unknown): Json {
+/** A security scheme sent as a header, as a required header parameter. */
+function headerParameter(schemeName: string, scheme: unknown): Json {
+  if (!isObject(scheme) || scheme.type !== 'apiKey' || scheme.in !== 'header') {
+    throw new Error(`security scheme ${schemeName} is not a header`);
+  }
   return {
-    name: 'X-API-Key',
+    name: scheme.name,
     in: 'header',
     required: true,
-    description:
-      typeof description === 'string'
-        ? description
-        : 'A chave de API que o Avisa emitiu para o sistema.',
+    ...(typeof scheme.description === 'string' ? { description: scheme.description } : {}),
     schema: { type: 'string' },
   };
 }
@@ -97,7 +102,6 @@ export function pdiDefinition(openapi: Json, options: PdiDefinitionOptions): Jso
   const paths = isObject(openapi.paths) ? openapi.paths : {};
   const components = isObject(openapi.components) ? openapi.components : {};
   const schemes = isObject(components.securitySchemes) ? components.securitySchemes : {};
-  const apiKey = isObject(schemes[API_KEY_SCHEME]) ? schemes[API_KEY_SCHEME] : {};
 
   const kept: Json = {};
   for (const [path, item] of Object.entries(paths)) {
@@ -112,7 +116,10 @@ export function pdiDefinition(openapi: Json, options: PdiDefinitionOptions): Jso
         continue;
       }
       const security = Array.isArray(value.security) ? (value.security as Json[]) : [];
-      if (!security.some((s) => API_KEY_SCHEME in s)) {
+      // The one way in through the PDI: the requirement with the API key (and, on /me, the
+      // person's token). Others (the session cookie) are not reachable from the gateway.
+      const requirement = security.find((s) => isObject(s) && API_KEY_SCHEME in s);
+      if (requirement === undefined) {
         throw new Error(`${key.toUpperCase()} ${path} is not secured by the API key`);
       }
       const operation = { ...value };
@@ -120,9 +127,13 @@ export function pdiDefinition(openapi: Json, options: PdiDefinitionOptions): Jso
       const parameters = Array.isArray(operation.parameters)
         ? (operation.parameters as Json[])
         : [];
+      const headers = [
+        API_KEY_SCHEME,
+        ...Object.keys(requirement).filter((name) => name !== API_KEY_SCHEME),
+      ].map((name) => headerParameter(name, schemes[name]));
       out[key] = {
         ...operation,
-        parameters: [apiKeyParameter(apiKey.description), ...parameters],
+        parameters: [...headers, ...parameters],
         // Application tokens of the PDI; WSO2 adds its own OAuth2 scheme on import.
         'x-auth-type': 'Application',
         'x-throttling-tier': options.throttlingTier ?? 'Unlimited',

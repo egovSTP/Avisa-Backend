@@ -1,0 +1,46 @@
+# The end-to-end suite against staging through the PDI (T8.3, docs/pdi.md), on demand
+# only: Actions -> "E2E (staging)" -> Run workflow. Its credentials are secrets of the
+# "staging" environment; nothing here runs on a pull request.
+name: E2E (staging)
+
+on:
+  workflow_dispatch:
+    inputs:
+      long_idle:
+        description: Also hold an idle stream past the PDI's 180 s timeout (about 4 minutes).
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # One run at a time: they share the test person's inbox.
+  group: e2e-staging
+  cancel-in-progress: false
+
+jobs:
+  e2e:
+    name: E2E through the PDI
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: npm run test:e2e -- --ci
+        env:
+          E2E_PDI_BASE_URL: ${{ vars.E2E_PDI_BASE_URL }}
+          E2E_PDI_TOKEN_URL: ${{ vars.E2E_PDI_TOKEN_URL }}
+          E2E_AUTENTICA_TOKEN_URL: ${{ vars.E2E_AUTENTICA_TOKEN_URL }}
+          E2E_PORTAL_CLIENT_ID: ${{ vars.E2E_PORTAL_CLIENT_ID }}
+          E2E_PDI_CONSUMER_KEY: ${{ secrets.E2E_PDI_CONSUMER_KEY }}
+          E2E_PDI_CONSUMER_SECRET: ${{ secrets.E2E_PDI_CONSUMER_SECRET }}
+          E2E_SYSTEM_A_API_KEY: ${{ secrets.E2E_SYSTEM_A_API_KEY }}
+          E2E_SYSTEM_B_API_KEY: ${{ secrets.E2E_SYSTEM_B_API_KEY }}
+          E2E_PORTAL_CLIENT_SECRET: ${{ secrets.E2E_PORTAL_CLIENT_SECRET }}
+          E2E_USER_USERNAME: ${{ secrets.E2E_USER_USERNAME }}
+          E2E_USER_PASSWORD: ${{ secrets.E2E_USER_PASSWORD }}
+          E2E_LONG_IDLE: ${{ inputs.long_idle && '1' || '0' }}
