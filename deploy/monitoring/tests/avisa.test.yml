@@ -31,6 +31,25 @@ tests:
               summary: 'Todas as instâncias de avisa-api em baixo'
               description: 'Nenhuma instância responde. avisa-api: os sistemas não conseguem pedir envios. avisa-worker: nada é enviado. docs/runbook.md#instance-down'
 
+  - name: an API instance without its inbox LISTEN connection for 5 minutes warns
+    interval: 30s
+    input_series:
+      - series: 'avisa_inbox_listener_up{job="avisa-api", instance="app1:4000"}'
+        values: '1 1 0x20'
+      - series: 'avisa_inbox_listener_up{job="avisa-api", instance="app2:4000"}'
+        values: '1x22'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: AvisaInboxListenerDown
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: AvisaInboxListenerDown
+        exp_alerts:
+          - exp_labels: { severity: warning, job: avisa-api, instance: 'app1:4000' }
+            exp_annotations:
+              summary: 'Tempo real da caixa parado em app1:4000'
+              description: 'A instância não recebe as notificações novas da base de dados (LISTEN avisa_inbox) há 5 minutos: quem está ligado a ela não as vê chegar até ela voltar a ligar. docs/runbook.md#inbox-real-time'
+
   - name: a delivery queue growing for 10 minutes alerts; a steady one does not
     interval: 30s
     input_series:

@@ -7,7 +7,11 @@
 import type { RequestHandler } from 'express';
 import { ServiceUnavailableError, UnauthorizedError } from '../http/errors.js';
 import type { Logger } from '../logging/logger.js';
-import type { SessionRepository } from '../modules/auth/repository.js';
+import type {
+  SessionRecord,
+  SessionRepository,
+  SessionTimeouts,
+} from '../modules/auth/repository.js';
 import { crossSiteError, crossSiteReason } from './csrf.js';
 import type { UserPrincipal } from './principal.js';
 import { COOKIE_ATTRIBUTES, readCookie, SESSION_COOKIE, sessionKey } from './session-cookies.js';
@@ -17,11 +21,23 @@ export const NO_SESSION_DETAIL = 'A sessão não existe ou expirou. Inicie sess�
 export interface SessionAuthOptions {
   sessions: SessionRepository;
   frontendOrigin: string;
+  /** The same as the repository's: the principal's expiresAt is computed from them. */
+  timeouts: SessionTimeouts;
   logger: Logger;
 }
 
+/** The session's idle or absolute deadline, whichever comes first. */
+export function sessionExpiresAt(
+  session: Pick<SessionRecord, 'createdAt' | 'lastSeenAt'>,
+  timeouts: SessionTimeouts,
+): Date {
+  const idle = session.lastSeenAt.getTime() + timeouts.idleMinutes * 60_000;
+  const absolute = session.createdAt.getTime() + timeouts.absoluteMinutes * 60_000;
+  return new Date(Math.min(idle, absolute));
+}
+
 export function sessionAuth(options: SessionAuthOptions): RequestHandler {
-  const { sessions, frontendOrigin, logger } = options;
+  const { sessions, frontendOrigin, timeouts, logger } = options;
 
   return async (req, res, next) => {
     const crossSite = crossSiteReason(req, frontendOrigin);
@@ -46,6 +62,8 @@ export function sessionAuth(options: SessionAuthOptions): RequestHandler {
       roles: session.roles,
       institutionId: session.institutionId ?? undefined,
       email: session.email,
+      expiresAt: sessionExpiresAt(session, timeouts),
+      sessionKey: session.id,
     };
     req.principal = principal;
     next();

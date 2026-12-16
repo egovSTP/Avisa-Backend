@@ -129,6 +129,7 @@ export function meAuth(options: MeAuthOptions): RequestHandler {
       roles: [],
       institutionId: claims.institutionId,
       portal: { systemId: system.systemId, systemName: system.systemName },
+      expiresAt: claims.expiresAt,
     };
     req.principal = principal;
     next();

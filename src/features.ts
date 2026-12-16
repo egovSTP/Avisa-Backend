@@ -8,6 +8,7 @@ import { ServiceUnavailableError } from './http/errors.js';
 import { adminFeature, type AdminDeps } from './modules/admin/routes.js';
 import { meFeature } from './modules/inbox/routes.js';
 import type { MeInboxService } from './modules/inbox/service.js';
+import type { InboxStreams } from './modules/inbox/stream.js';
 import { notificationsFeature } from './modules/notifications/routes.js';
 import type { NotificationService } from './modules/notifications/service.js';
 
@@ -17,13 +18,15 @@ export interface FeatureDeps {
   admin?: AdminDeps;
   /** The /me API (T6.3). Absent in tests that do not drive it. */
   inbox?: MeInboxService;
+  /** Real time on /me (T6.4); without it GET /me/notifications/stream is not mounted. */
+  inboxStreams?: InboxStreams;
 }
 
 export function createFeatures(deps: FeatureDeps): readonly Feature[] {
   return [
     notificationsFeature(deps.notifications),
     ...(deps.admin === undefined ? [] : [adminFeature(deps.admin)]),
-    ...(deps.inbox === undefined ? [] : [meFeature(deps.inbox)]),
+    ...(deps.inbox === undefined ? [] : [meFeature(deps.inbox, deps.inboxStreams)]),
   ];
 }
 
@@ -61,5 +64,6 @@ export function documentationOnlyDeps(): FeatureDeps {
       recipientHashKey: null,
     },
     inbox: refusing(),
+    inboxStreams: refusing(),
   };
 }

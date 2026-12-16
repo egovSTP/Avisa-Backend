@@ -1,7 +1,11 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import type pg from 'pg';
 import type { Logger } from '../../logging/logger.js';
-import { inboxEventBus, type InboxItemCreated } from '../../modules/inbox/events.js';
+import {
+  inboxEventBus,
+  type InboxItemCreated,
+  type InboxNotice,
+} from '../../modules/inbox/events.js';
 import type { GroupResolution, GroupResolver } from '../../modules/groups/resolver.js';
 import type {
   InboxRepository,
@@ -74,6 +78,7 @@ function setup(
   const stored: { client: pg.PoolClient; item: NewInboxItem }[] = [];
   const chunks: NewInboxItems[] = [];
   const counts: { deliveryId: string; count: number }[] = [];
+  const announced: { client: pg.PoolClient; notices: InboxNotice[] }[] = [];
   const holders = new Set<string>();
   const repository: InboxRepository = {
     insert: (client, item) => {
@@ -92,6 +97,10 @@ function setup(
       counts.push({ deliveryId, count });
       return Promise.resolve();
     },
+    announce: (client, notices) => {
+      announced.push({ client, notices: [...notices] });
+      return Promise.resolve();
+    },
   };
   const events = inboxEventBus(logger);
   const published: InboxItemCreated[] = [];
@@ -108,7 +117,7 @@ function setup(
     linkDomains: ['gov.st'],
     ...(options.groups === false ? {} : { groups: { resolver, pool, chunkSize: 2, logger } }),
   });
-  return { handler, stored, published, chunks, counts, holders, statements };
+  return { handler, stored, published, chunks, counts, holders, statements, announced };
 }
 
 const toGroup = (): Partial<DeliveryToSend> => ({
@@ -122,7 +131,7 @@ const toGroup = (): Partial<DeliveryToSend> => ({
 
 describe('inboxHandler', () => {
   it('stores the item with the delivery transaction and answers delivered', async () => {
-    const { handler, stored, published } = setup();
+    const { handler, stored, published, announced } = setup();
 
     const result = await handler.send(delivery({ highPriority: true }), { signal, db });
 
@@ -141,7 +150,9 @@ describe('inboxHandler', () => {
         },
       },
     ]);
-    // Nothing is published before the processor's commit.
+    // The NOTIFY (T6.4) is sent in the delivery's transaction: PostgreSQL holds it until
+    // the commit. Nothing is published in process before the processor's commit.
+    expect(announced).toEqual([{ client: db, notices: [{ userId: 'user-1', itemId: 'item-1' }] }]);
     expect(published).toEqual([]);
     result.afterCommit?.();
     expect(published).toEqual([{ type: 'inbox.created', userId: 'user-1', itemId: 'item-1' }]);
@@ -191,7 +202,7 @@ describe('inboxHandler', () => {
         Promise.resolve<GroupResolution>({ kind: 'members', userIds });
 
     it('writes one item per member in chunks that each commit, then delivers', async () => {
-      const { handler, chunks, published, counts, statements, stored } = setup({
+      const { handler, chunks, published, counts, statements, stored, announced } = setup({
         resolve: members('u-1', 'u-2', 'u-3', 'u-4', 'u-5'),
       });
 
@@ -215,6 +226,13 @@ describe('inboxHandler', () => {
       expect(published.map((e) => e.userId)).toEqual(['u-1', 'u-2', 'u-3', 'u-4', 'u-5']);
       expect(counts).toEqual([{ deliveryId: 'd-1', count: 5 }]);
       expect(stored).toEqual([]);
+      // One NOTIFY per item, in its chunk's transaction (not the delivery's).
+      expect(announced.map((a) => a.notices.map((n) => n.userId))).toEqual([
+        ['u-1', 'u-2'],
+        ['u-3', 'u-4'],
+        ['u-5'],
+      ]);
+      expect(announced.every((a) => a.client !== db)).toBe(true);
     });
 
     it('resumes: the people who already have their item are skipped', async () => {

@@ -35,6 +35,17 @@ groups:
           summary: 'Métricas de {{ $labels.source }} ilegíveis'
           description: 'Nenhuma instância consegue ler a fonte {{ $labels.source }} (base de dados ou fila) há 10 minutos: os alertas que dela dependem estão cegos. docs/runbook.md#instance-down'
 
+      # The API instance's LISTEN connection on avisa_inbox (T6.4). While it is down the
+      # inbox streams on that instance get no new items; they catch up once it is back.
+      - alert: AvisaInboxListenerDown
+        expr: avisa_inbox_listener_up == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Tempo real da caixa parado em {{ $labels.instance }}'
+          description: 'A instância não recebe as notificações novas da base de dados (LISTEN avisa_inbox) há 5 minutos: quem está ligado a ela não as vê chegar até ela voltar a ligar. docs/runbook.md#inbox-real-time'
+
   - name: avisa-delivery
     rules:
       # The ready jobs of a delivery queue have grown throughout the last 10 minutes.

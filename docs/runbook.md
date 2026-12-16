@@ -166,6 +166,24 @@ the last attempt the dispatch moves to the `webhook-dead` queue. Tell the system
 (the endpoint is theirs). Deliveries are not affected: the system can always read the
 status with `GET /notifications/{id}`.
 
+## Inbox real time
+
+Alert `AvisaInboxListenerDown`: one API instance has lost its `LISTEN avisa_inbox`
+connection to PostgreSQL for 5 minutes (`avisa_inbox_listener_up` is 0). Nothing is lost:
+the items are in the inbox, and the people connected to that instance see them in the list
+and receive them on the stream as soon as the connection is back (every stream catches
+up). Until then their streams show nothing new.
+
+1. The instance retries by itself (1 s, then up to every 30 s). Its log says
+   `inbox listener lost its database connection; reconnecting` with the error.
+2. If the database is reachable from the instance but the connection keeps failing, look
+   for `max_connections` reached: each API instance holds one extra connection for this.
+3. If it does not recover, restart the instance ([Start and stop](#start-and-stop)): its
+   streams end and their clients reconnect to the other instance.
+
+`avisa_inbox_streams_open` (per instance) shows how many people are connected;
+`avisa_inbox_stream_events_total` what was pushed.
+
 ## Replay failed deliveries
 
 After an outage that outlasted every retry, deliveries the provider never took can be sent
