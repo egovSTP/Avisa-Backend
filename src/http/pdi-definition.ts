@@ -97,8 +97,11 @@ function headerParameter(schemeName: string, scheme: unknown): Json {
   };
 }
 
-/** The OpenAPI document of avisa/1.0.0 for the PDI. Throws if a published path is missing. */
-export function pdiDefinition(openapi: Json, options: PdiDefinitionOptions): Json {
+/**
+ * The published paths (/notifications, /me), each operation secured as on the PDI: the
+ * API-key requirement's headers as header parameters, the session cookie dropped.
+ */
+function publishedPaths(openapi: Json, throttlingTier: string): Json {
   const paths = isObject(openapi.paths) ? openapi.paths : {};
   const components = isObject(openapi.components) ? openapi.components : {};
   const schemes = isObject(components.securitySchemes) ? components.securitySchemes : {};
@@ -136,11 +139,18 @@ export function pdiDefinition(openapi: Json, options: PdiDefinitionOptions): Jso
         parameters: [...headers, ...parameters],
         // Application tokens of the PDI; WSO2 adds its own OAuth2 scheme on import.
         'x-auth-type': 'Application',
-        'x-throttling-tier': options.throttlingTier ?? 'Unlimited',
+        'x-throttling-tier': throttlingTier,
       };
     }
     kept[path] = out;
   }
+  return kept;
+}
+
+/** The OpenAPI document of avisa/1.0.0 for the PDI. Throws if a published path is missing. */
+export function pdiDefinition(openapi: Json, options: PdiDefinitionOptions): Json {
+  const components = isObject(openapi.components) ? openapi.components : {};
+  const kept = publishedPaths(openapi, options.throttlingTier ?? 'Unlimited');
   for (const prefix of PDI_PATH_PREFIXES) {
     if (!Object.keys(kept).some((path) => path === prefix || path.startsWith(`${prefix}/`))) {
       throw new Error(`the OpenAPI document has no ${prefix} path`);
@@ -157,6 +167,31 @@ export function pdiDefinition(openapi: Json, options: PdiDefinitionOptions): Jso
     ...(options.sandboxEndpoint === undefined
       ? {}
       : { 'x-wso2-sandbox-endpoints': endpoints(options.sandboxEndpoint) }),
+    paths: kept,
+    components: pruneComponents(kept, components),
+  };
+}
+
+/**
+ * What other systems integrate with, for Swagger UI at /docs/integracao: the same paths
+ * and schemas as on the PDI, without WSO2's import settings. Unlike pdiDefinition it does
+ * not throw when a path is missing (an app built with only some features).
+ */
+export function integrationDefinition(openapi: Json): Json {
+  const components = isObject(openapi.components) ? openapi.components : {};
+  const kept = publishedPaths(openapi, 'Unlimited');
+  const info = isObject(openapi.info) ? openapi.info : {};
+  return {
+    openapi: openapi.openapi,
+    info: {
+      ...info,
+      title: `${PDI_API_NAME} — integração`,
+      version: PDI_API_VERSION,
+      description:
+        'O que os sistemas do Estado e os portais usam, através da PDI (avisa/1.0.0): ' +
+        'X-API-Key em todos os pedidos e, em /me, X-User-Token com o token do Autentica ' +
+        'da pessoa. Na PDI acresce o token da aplicação subscrita.',
+    },
     paths: kept,
     components: pruneComponents(kept, components),
   };

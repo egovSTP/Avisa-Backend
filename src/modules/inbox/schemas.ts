@@ -75,7 +75,15 @@ export const inboxItemSchema = z
           '«Notificação expirada»). Numa mensagem confidencial, null exceto em ' +
           'GET /me/notifications/{id}, para a própria pessoa.',
       }),
-    link: z.string().nullable().openapi({ description: 'Ligação https, quando existe.' }),
+    link: z
+      .string()
+      .nullable()
+      .openapi({
+        description:
+          'Ligação https, quando existe. Numa mensagem confidencial, na lista e pelos portais, ' +
+          'a página das mensagens no Avisa, onde a pessoa a lê depois de entrar (null depois ' +
+          'de expirada).',
+      }),
     priority: z.enum(['normal', 'high']),
     createdAt: z.iso.datetime(),
     readAt: z.iso.datetime().nullable(),

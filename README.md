@@ -631,8 +631,13 @@ session cookie. Two profiles, from the Autentica roles `AUTH_ROLE_ADMIN` and
 | `POST /email-suppressions/search` and `/remove`           | The suppression list                                            |
 | `POST /notifications/search`, `GET /notifications/{id}`   | Search (no content; recipients masked) and events               |
 | `GET /usage?from&to&groupBy=institution\|system\|sender`  | Usage report (SMS, parts, e-mails); CSV with `Accept: text/csv` |
+| `GET /audit`, `GET /audit/{id}`                           | The audit log: who changed what, newest first, by pages         |
 
-Every write adds a row to `admin_audit_log` in its own transaction. Recipient and
+Every write adds a row to `admin_audit_log` in its own transaction: who (Autentica `sub`
+and name), what, the target and its institution, and the changed fields. `GET /audit`
+reads it back, filtered by period, person, action or target: an admin sees every row; a
+manager sees only the rows of their own institution, and never the ones that belong to
+no institution (senders, global settings, the suppression list). Recipient and
 suppressed addresses travel in request bodies, never in URLs. A test send goes only to
 the person's own e-mail from Autentica (there is no phone number in the token, so no SMS
 test), through the normal queue, flagged `is_test`, with no webhook, at most

@@ -3,7 +3,7 @@ import { createApp } from '../app.js';
 import { refuseAllAuthenticators } from '../auth/index.js';
 import { createFeatures, documentationOnlyDeps } from '../features.js';
 import { createLogger } from '../logging/logger.js';
-import { pdiDefinition } from './pdi-definition.js';
+import { integrationDefinition, pdiDefinition } from './pdi-definition.js';
 
 type Json = Record<string, unknown>;
 
@@ -131,4 +131,22 @@ test('a security scheme that is not a header cannot be passed through', () => {
     },
   };
   expect(() => pdiDefinition(openapi, OPTIONS)).toThrow('security scheme Cookie is not a header');
+});
+
+test('the integration view has the PDI paths only, without the WSO2 import settings', async () => {
+  const openapi = await avisaOpenApi();
+  const view = integrationDefinition(openapi);
+  const pdi = pdiDefinition(openapi, OPTIONS);
+  expect(Object.keys(view.paths as Json)).toEqual(Object.keys(pdi.paths as Json));
+  expect(Object.keys(view.paths as Json).every((p) => /^\/(notifications|me)(\/|$)/.test(p))).toBe(
+    true,
+  );
+  expect(Object.keys(view).some((key) => key.startsWith('x-wso2'))).toBe(false);
+  expect(JSON.stringify(view)).not.toMatch(/"\/(admin|auth)\//);
+  expect(view.components).toEqual(pdi.components);
+});
+
+test('the integration view does not throw for an app with only some features', () => {
+  const view = integrationDefinition({ openapi: '3.1.0', info: {}, paths: {} });
+  expect(view.paths).toEqual({});
 });

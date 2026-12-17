@@ -8,6 +8,8 @@
  *   GET /metrics                         Prometheus, with METRICS_TOKEN (ADR 0009); 404
  *                                        without one. Not in the OpenAPI document.
  *   GET /docs                            public, when apiDocs is on: Swagger UI for /openapi.json
+ *   GET /docs/integracao                 the same, for what other systems integrate with
+ *                                        (the PDI's paths only)
  *   /auth/*                              the Avisa-Frontend login (ADR 0006): these routes
  *                                        create, read and end the session themselves
  *   each feature, at its basePath        authenticator for its access (ADR 0004), then
@@ -27,6 +29,7 @@ import {
   createOpenApiRegistry,
   type OpenAPIRegistry,
 } from './http/openapi.js';
+import { integrationDefinition } from './http/pdi-definition.js';
 import type { Logger } from './logging/logger.js';
 import { errorHandler, notFound } from './middleware/error-handler.js';
 import { requestId } from './middleware/request-id.js';
@@ -72,6 +75,7 @@ export interface AppDeps {
 
 export const OPENAPI_PATH = '/openapi.json';
 export const DOCS_PATH = '/docs';
+export const INTEGRATION_DOCS_PATH = '/docs/integracao';
 
 export function createApp(deps: AppDeps): express.Express {
   const app = express();
@@ -145,6 +149,16 @@ export function createApp(deps: AppDeps): express.Express {
   if (deps.apiDocs === true) {
     // Static Swagger UI that loads the document above; it sends no credential on its own.
     // "Try it out" calls the API like any client, so they still need an API key or token.
+    // The integration view first: /docs would otherwise answer for /docs/integracao too.
+    const integration = integrationDefinition(document as unknown as Record<string, unknown>);
+    app.use(
+      INTEGRATION_DOCS_PATH,
+      swaggerUi.serveFiles(integration),
+      swaggerUi.setup(integration, {
+        customSiteTitle: 'Avisa — integração',
+        swaggerOptions: { persistAuthorization: false },
+      }),
+    );
     app.use(
       DOCS_PATH,
       swaggerUi.serveFiles(undefined, { swaggerOptions: { url: OPENAPI_PATH } }),

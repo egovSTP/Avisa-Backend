@@ -85,6 +85,10 @@ so that an undocumented refusal can never be sent twice; question 6 asks for the
 2. **Plain HTTP on port 80** over the internet, with the password and token in every
    request body. Not acceptable for a government service in production: HTTPS, or a
    private link or VPN to Unitel.
+   - Update 2026-12-16: the same endpoint answers over HTTPS on 443,
+     `https://esb.uniteltmais.cv/smsa2pEmpresarial`, and INIC's existing sms-gateway uses
+     it. From INIC's network port 80 does not even connect (UNITEL_CONNECT_TIMEOUT), while
+     443 does. Use the HTTPS URL.
 3. **The host is in Cabo Verde** (`.cv`, Unitel T+), and the example number starts with
    238, Cabo Verde's country code. Is this the right endpoint for São Tomé and Príncipe
    (239), or a shared group gateway?
@@ -101,8 +105,9 @@ so that an undocumented refusal can never be sent twice; question 6 asks for the
    callback, how is it authenticated, from which IPs, and with which status codes?
    - What does `ResponseCode` 70001 "Queued for later delivery" mean exactly? How long
      does Unitel keep trying, and is the outcome reported anywhere? Is it billed?
-2. Is `esb.uniteltmais.cv` the production endpoint for STP numbers? Is there HTTPS, or a
-   private link? Is there a test environment?
+2. Is `esb.uniteltmais.cv` the production endpoint for STP numbers? HTTPS works (see
+   above): is it supported for production, and is there a private link? Is there a test
+   environment?
 3. Format and limits of `SerialNo` (digits only? maximum length?). Must it be unique per
    ClientID? Is a repeated `SerialNo` rejected or ignored (so that a retry never sends
    twice)?

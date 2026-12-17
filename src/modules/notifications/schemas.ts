@@ -194,11 +194,14 @@ export const textSchema = z
     emailHtml: z.string().min(1).max(200_000).optional(),
     emailText: z.string().min(1).max(200_000).optional(),
     inapp: z.string().min(1).max(4_000).optional(),
+    inappTitle: singleLine(200)
+      .optional()
+      .openapi({ description: 'O título na caixa (opcional); só com inapp.' }),
   })
   .openapi('NotificationText', {
     description:
       'Texto já pronto, em vez de um modelo. sms precisa de sms; email de emailSubject e de ' +
-      'emailHtml ou emailText; inapp de inapp. O texto de canais não pedidos não é guardado.',
+      'emailHtml ou emailText; inapp de inapp (inappTitle é opcional). O texto de canais não pedidos não é guardado.',
   });
 
 const sendersSchema = z

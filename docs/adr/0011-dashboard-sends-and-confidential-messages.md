@@ -113,6 +113,32 @@ since reading it needs a sign-in.
    not count as opening. The bell shows that a message came and sends the person to the
    Avisa inbox page (the notice's link).
 
+**The «Enviar» page (T9.3).**
+
+1. **Avisa renders every preview.** Free text goes to `POST /admin/notifications/preview`;
+   with `confidential: true` it answers the SMS and e-mail as the fixed notice Avisa would
+   send, with the real inbox link, so the page never keeps a copy of the notice text. A
+   template is previewed with `POST /admin/templates/{id}/preview`, the published
+   definition with the values typed so far in place of its samples.
+2. **Free text has an in-app title.** `text.inappTitle` (optional, one line, up to 200
+   characters, like a template's) is accepted with `text.inapp`. It is additive on the
+   exposed API too (`POST /notifications` shares the schema), and sealed with the rest of
+   a confidential message's content.
+
+**Reading confidential messages (T9.4).**
+
+1. **A confidential item's link is the inbox page.** In `/me` (the list, the stream, and
+   `GET /me/notifications/{id}` through a portal) a confidential item carries as `link`
+   the Avisa inbox page (`FRONTEND_URL` + `INBOX_PAGE_PATH`, the notice's link; none once
+   expired). Every portal's bell sends the person there with nothing to configure, and the
+   URL has one source. Opened by its owner on Avisa-Frontend, the link is the message's own.
+2. **`/mensagens` on Avisa-Frontend is for anyone signed in**, with or without a dashboard
+   profile, outside the dashboard's shell. Without a session the login returns there. The
+   page is served `Cache-Control: no-store`, like `/me`, and keeps an opened message in
+   memory only, forgotten when closed or when the page is left.
+3. **The bell does not mark a confidential item read**: it has not been read. Opening it
+   on `/mensagens` does (T9.2), and "Marcar todas como lidas" still does.
+
 ## Consequences
 
 - Institutions can reach a person without building an integration; every dashboard send

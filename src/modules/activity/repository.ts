@@ -3,7 +3,8 @@
  * between two UTC days, by channel and status, over time, by system and by failure code,
  * with the SMS parts Unitel billed and the same totals for the period just before.
  *
- * Admin test sends are left out, as in the overview. A manager's activity reads only
+ * Admin test sends count: they are real sends (their SMS parts are billed), as in the
+ * delivery log and the usage report. A manager's activity reads only
  * their institution's rows (scope). Nothing here is personal data: counts, error codes,
  * and names of systems and institutions.
  */
@@ -115,7 +116,6 @@ const SCOPED = `FROM notifications n
        JOIN deliveries d ON d.notification_id = n.id
       WHERE n.created_at >= ($4::date)::timestamp AT TIME ZONE 'UTC'
         AND n.created_at < ($5::date + 1)::timestamp AT TIME ZONE 'UTC'
-        AND NOT n.is_test
         AND ($1::text IS NULL OR y.institution_id = $1)
         AND ($2::text IS NULL OR y.institution_id = $2)
         AND ($3::uuid IS NULL OR n.system_id = $3)`;

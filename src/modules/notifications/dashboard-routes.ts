@@ -21,6 +21,14 @@ import { dashboardSendBodySchema, notificationAcceptedSchema, textSchema } from 
 const previewBodySchema = z
   .strictObject({
     systemId: uuidParam.openapi({ description: 'O sistema: o seu nome e logótipo no e-mail.' }),
+    confidential: z
+      .boolean()
+      .optional()
+      .openapi({
+        description:
+          'Mensagem confidencial: SMS e e-mail mostram o aviso fixo que o Avisa envia, com a ' +
+          'ligação para a caixa, em vez de text.sms e dos campos de e-mail.',
+      }),
     text: textSchema,
   })
   .openapi('DashboardPreviewRequest');

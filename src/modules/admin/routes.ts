@@ -20,6 +20,7 @@
  *   /admin/usage                 usage report, JSON or CSV (T4.2)
  *   /admin/overview              today at a glance, for the home page (T5.4)
  *   /admin/activity              deliveries over a period, for the home page's charts
+ *   /admin/audit                 the audit log: who changed what (a manager: their institution)
  */
 import type pg from 'pg';
 import type { Feature } from '../../app.js';
@@ -33,6 +34,7 @@ import { registerDashboardSendRoutes } from '../notifications/dashboard-routes.j
 import { registerPeopleRoutes } from '../people/routes.js';
 import type { PeopleService } from '../people/service.js';
 import { registerActivityRoutes } from '../activity/routes.js';
+import { registerAuditRoutes } from '../audit/routes.js';
 import { registerOverviewRoutes } from '../overview/routes.js';
 import type { RecipientHashKey } from '../retention/recipient-hash.js';
 import type { SenderAdminService } from '../senders/admin.js';
@@ -44,6 +46,7 @@ import type { TemplateAdminService } from '../templates/admin.js';
 import { registerTemplateRoutes } from '../templates/routes.js';
 import type { LimitDefaults } from '../usage/limits.js';
 import { registerUsageRoutes } from '../usage/routes.js';
+import { institutionStatusOf } from '../institutions/sync.js';
 import { ALL_INSTITUTIONS, actorOf, requireDashboardProfile } from './access.js';
 import { ADMIN_SECURITY, ADMIN_TAG, adminProblems } from './openapi.js';
 import { adminMeSchema } from './schemas.js';
@@ -71,7 +74,13 @@ export function adminFeature(deps: AdminDeps): Feature {
     basePath: '/admin',
     access: 'frontend',
     register(router, openapi) {
-      router.use(requireDashboardProfile(deps.roles));
+      router.use(
+        requireDashboardProfile(deps.roles, {
+          institutionActive: async (id) =>
+            institutionStatusOf(await findInstitution(deps.pool, ALL_INSTITUTIONS, id)) ===
+            'active',
+        }),
+      );
 
       openapi.registerPath({
         method: 'get',
@@ -130,6 +139,7 @@ export function adminFeature(deps: AdminDeps): Feature {
       registerUsageRoutes(router, openapi, { pool: deps.pool });
       registerOverviewRoutes(router, openapi, { pool: deps.pool, limits: deps.limits });
       registerActivityRoutes(router, openapi, { pool: deps.pool });
+      registerAuditRoutes(router, openapi, { pool: deps.pool });
     },
   };
 }

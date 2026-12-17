@@ -53,6 +53,11 @@ export interface MeInboxService {
 export interface MeInboxOptions {
   /** Opens confidential items (CONTENT_ENCRYPTION_KEY); without it open() answers 503. */
   contentKeyring?: ContentKeyring | null;
+  /**
+   * The Avisa inbox page (FRONTEND_URL + INBOX_PAGE_PATH): a confidential item's link, so a
+   * portal's bell sends the person there to read it (T9.4). Null: no link.
+   */
+  inboxPageUrl?: string | null;
   logger?: Logger;
 }
 
@@ -86,8 +91,11 @@ export function decodeCursor(cursor: string): InboxCursor {
 
 const isoOrNull = (date: Date | null): string | null => (date === null ? null : date.toISOString());
 
-/** As listed: a confidential item never with its content. */
-export function toView(row: InboxRow): InboxItemView {
+/**
+ * As listed: a confidential item never with its content. Its link is the Avisa inbox page,
+ * where its owner reads it (none once expired: there is nothing left to read).
+ */
+export function viewOf(row: InboxRow, inboxPageUrl: string | null = null): InboxItemView {
   const confidential = row.confidential;
   return {
     id: row.id,
@@ -98,7 +106,7 @@ export function toView(row: InboxRow): InboxItemView {
         : confidentialTitle(row.systemDisplayName)
       : row.title,
     body: confidential ? null : row.body,
-    link: confidential ? null : row.link,
+    link: confidential ? (row.expired ? null : inboxPageUrl) : row.link,
     priority: row.priority,
     createdAt: row.createdAt.toISOString(),
     readAt: isoOrNull(row.readAt),
@@ -115,6 +123,8 @@ export function meInboxService(
   repository: MeInboxRepository,
   options: MeInboxOptions = {},
 ): MeInboxService {
+  const inboxPageUrl = options.inboxPageUrl ?? null;
+  const toView = (row: InboxRow): InboxItemView => viewOf(row, inboxPageUrl);
   return {
     async open(user, id) {
       const scope = scopeOf(user);

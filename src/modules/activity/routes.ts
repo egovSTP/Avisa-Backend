@@ -119,7 +119,7 @@ export function registerActivityRoutes(
     description:
       'As entregas das notificações criadas entre from e to (dias UTC, incluídos): por ' +
       'canal e estado, ao longo do tempo, por sistema e por código de erro, com as partes ' +
-      'de SMS faturadas e os totais do período anterior. Sem envios de teste. Um gestor ' +
+      'de SMS faturadas e os totais do período anterior. Com os envios de teste. Um gestor ' +
       'vê só a sua instituição.',
     request: { query: activityQuerySchema },
     responses: {

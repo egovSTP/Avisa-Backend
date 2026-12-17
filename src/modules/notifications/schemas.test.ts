@@ -175,6 +175,17 @@ describe('the notification request', () => {
     ).toEqual(['/text/emailSubject']);
   });
 
+  it('takes an optional single-line in-app title with the in-app text', () => {
+    const inapp = { channels: ['inapp'], recipient: { userId: 'u-1' } };
+    expect(pointers({ ...inapp, text: { inapp: 'Olá', inappTitle: 'Aviso' } })).toEqual([]);
+    expect(pointers({ ...inapp, text: { inapp: 'Olá', inappTitle: 'A\nB' } })).toEqual([
+      '/text/inappTitle',
+    ]);
+    expect(pointers({ ...inapp, text: { inapp: 'Olá', inappTitle: 'x'.repeat(201) } })).toEqual([
+      '/text/inappTitle',
+    ]);
+  });
+
   it('refuses a callback URL that is not http(s)', () => {
     expect(pointers({ ...smsText, callbackUrl: 'ftp://example.org/x' })).toEqual(['/callbackUrl']);
     expect(pointers({ ...smsText, callbackUrl: 'https://govpay.gov.st/avisa' })).toEqual([]);

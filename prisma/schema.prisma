@@ -788,6 +788,8 @@ model AdminAuditLog {
   occurredAt    DateTime @default(now()) @map("occurred_at") @db.Timestamptz(6)
   /// Autentica sub of the person, or cli:<operating-system user> for the CLI.
   actorSub      String   @map("actor_sub")
+  /// Their name from Autentica at the time; null for the CLI and for older rows.
+  actorName     String?  @map("actor_name")
   actorProfile  String   @map("actor_profile")
   /// e.g. system.update, api-key.issue, template.publish.
   action        String
@@ -803,6 +805,7 @@ model AdminAuditLog {
   @@index([occurredAt(sort: Desc)])
   @@index([targetType, targetId])
   @@index([institutionId, occurredAt(sort: Desc)])
+  @@index([actorSub, occurredAt(sort: Desc)])
   @@map("admin_audit_log")
 }
 

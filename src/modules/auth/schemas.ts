@@ -29,13 +29,22 @@ export const currentUserSchema = z
     name: z.string().nullable().openapi({ description: 'Nome, do Autentica.' }),
     email: z.string().nullable().openapi({ description: 'E-mail, do Autentica.' }),
     institution: z
-      .object({ id: z.string(), name: z.string().nullable() })
+      .object({
+        id: z.string(),
+        name: z.string().nullable(),
+        status: z.enum(['active', 'inactive', 'unknown']).openapi({
+          description:
+            'A instituição no Avisa (sincronizada do Autentica): active, inactive ou unknown ' +
+            '(o Avisa não a conhece). Um gestor só tem acesso ao painel com uma instituição active.',
+        }),
+      })
       .nullable()
       .openapi({ description: 'A instituição do token, quando a pessoa tem uma.' }),
     profiles: z.array(profileSchema).openapi({
       description:
         'Perfis no Avisa: admin (administradores do INIC) e institution-manager (gestores ' +
-        'de uma instituição; só valem com instituição). Vazio: sem acesso ao painel.',
+        'de uma instituição; só valem com uma instituição ativa no Avisa). Vazio: sem ' +
+        'acesso ao painel.',
     }),
   })
   .strict()
@@ -43,7 +52,7 @@ export const currentUserSchema = z
     example: {
       name: 'Ana Costa',
       email: 'ana.costa@financas.gov.st',
-      institution: { id: 'inst-financas', name: 'Ministério das Finanças' },
+      institution: { id: 'inst-financas', name: 'Ministério das Finanças', status: 'active' },
       profiles: ['institution-manager'],
     },
   });

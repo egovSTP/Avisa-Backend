@@ -28,6 +28,17 @@ export const INSTITUTION_SYNC_LOCK = 31_004;
 
 export const INACTIVE = 'inactive';
 
+/**
+ * Whether a manager of this institution may use the dashboard: active, inactive
+ * (deactivated by a sync, or so in Autentica), or unknown (Avisa does not have it).
+ */
+export function institutionStatusOf(
+  institution: { status: string } | null,
+): 'active' | 'inactive' | 'unknown' {
+  if (institution === null) return 'unknown';
+  return institution.status.toLowerCase() === INACTIVE ? 'inactive' : 'active';
+}
+
 export interface SyncResult {
   /** Institutions the API listed. */
   listed: number;

@@ -40,6 +40,8 @@ import {
   institutionApiClient,
   institutionApiConfigFromEnv,
 } from './modules/institutions/client.js';
+import { ALL_INSTITUTIONS } from './modules/admin/access.js';
+import { findInstitution } from './modules/institutions/repository.js';
 import { institutionSync } from './modules/institutions/sync.js';
 import { senderAdminService } from './modules/senders/admin.js';
 import { systemService } from './modules/systems/service.js';
@@ -115,6 +117,7 @@ if (login === undefined) {
     autentica: authConfig.autentica,
     roles: authConfig.roles,
     keys: autenticaKeys,
+    findInstitution: (id) => findInstitution(pool, ALL_INSTITUTIONS, id),
     logger,
   });
 }
@@ -149,6 +152,11 @@ if (contentKeyring === null) {
   });
 }
 
+// The Avisa inbox page (T9.2, T9.4): the confidential notice's link, and a confidential
+// item's link in /me, so a portal's bell sends the person there to read it.
+const confidentialInboxUrl =
+  env.FRONTEND_URL === undefined ? null : inboxPageUrl(env.FRONTEND_URL, env.INBOX_PAGE_PATH);
+
 const notifications = notificationService({
   pool,
   notifications: pgNotificationRepository(pool),
@@ -167,15 +175,18 @@ const notifications = notificationService({
   // Confidential messages (T9.2): sealed with CONTENT_ENCRYPTION_KEY, purged sooner.
   contentKeyring,
   confidentialRetentionDays: env.CONFIDENTIAL_RETENTION_DAYS,
-  inboxPageUrl:
-    env.FRONTEND_URL === undefined ? null : inboxPageUrl(env.FRONTEND_URL, env.INBOX_PAGE_PATH),
+  inboxPageUrl: confidentialInboxUrl,
   metrics,
   limits: usageLimits({ defaults: limitDefaultsFromEnv(env), logger }),
 });
 
 // The inbox (T6.3) and its real time (T6.4): new items reach this instance through its
 // LISTEN connection on avisa_inbox, whichever worker stored them.
-const inbox = meInboxService(pgMeInboxRepository(pool), { contentKeyring, logger });
+const inbox = meInboxService(pgMeInboxRepository(pool), {
+  contentKeyring,
+  inboxPageUrl: confidentialInboxUrl,
+  logger,
+});
 const streams = inboxStreams({
   service: inbox,
   config: {
@@ -249,6 +260,7 @@ const features = createFeatures({
       // A confidential message's person, and their address, from Autentica (T9.2).
       directory: peopleDirectory,
       institutionAttribute: env.AUTENTICA_INSTITUTION_ATTRIBUTE,
+      inboxPageUrl: confidentialInboxUrl,
       logger,
     }),
     // People by e-mail through the Keycloak Admin API client the worker uses for groups.

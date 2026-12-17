@@ -74,9 +74,26 @@ export function actorFor(
   return undefined;
 }
 
-/** For every /admin route: an admin, or a manager with an institution. */
-export function requireDashboardProfile(roles: RoleConfig): RequestHandler {
-  return (req, res, next) => {
+/** Refused to a manager whose institution Avisa does not know, or knows as inactive. */
+export const UNKNOWN_INSTITUTION_DETAIL =
+  'A sua instituição não está registada ou não está ativa no Avisa. Peça à administração do INIC que a verifique.';
+
+export interface DashboardProfileOptions {
+  /**
+   * Whether Avisa knows the institution (synced from Autentica) and it is active. A
+   * manager is only one for such an institution: a token can name any id.
+   */
+  institutionActive?: (id: string) => Promise<boolean>;
+}
+
+/**
+ * For every /admin route: an admin, or a manager of an active institution Avisa knows.
+ */
+export function requireDashboardProfile(
+  roles: RoleConfig,
+  options: DashboardProfileOptions = {},
+): RequestHandler {
+  return async (req, res, next) => {
     const principal = principalOf(req);
     if (principal.kind !== 'user') {
       throw new ForbiddenError('Esta operação está reservada a utilizadores.');
@@ -90,6 +107,13 @@ export function requireDashboardProfile(roles: RoleConfig): RequestHandler {
       throw new ForbiddenError(
         'Esta operação está reservada aos administradores do Avisa e aos gestores de instituição.',
       );
+    }
+    if (
+      actor.institutionId !== null &&
+      options.institutionActive !== undefined &&
+      !(await options.institutionActive(actor.institutionId))
+    ) {
+      throw new ForbiddenError(UNKNOWN_INSTITUTION_DETAIL);
     }
     res.locals.adminActor = actor;
     next();

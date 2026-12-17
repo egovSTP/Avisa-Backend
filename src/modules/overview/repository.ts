@@ -3,8 +3,9 @@
  * today's notifications by status and the share that failed; and the systems at or above
  * ALERT_PERCENT of a daily limit.
  *
- * "Today" is the UTC day, as for the daily limits. Admin test sends are left out, as they
- * are from the limits. A manager's overview reads only their institution's rows (scope).
+ * "Today" is the UTC day, as for the daily limits. Admin test sends count in the
+ * deliveries, as everywhere on Início; they never count towards a system's limits
+ * (usage/limits.ts). A manager's overview reads only their institution's rows (scope).
  * Nothing here is personal data: counts and names of systems and institutions.
  */
 import type { Queryable } from '../../db/transaction.js';
@@ -67,7 +68,6 @@ export async function overview(
        JOIN systems y ON y.id = n.system_id
        JOIN deliveries d ON d.notification_id = n.id
       WHERE n.created_at >= ($1::date)::timestamp AT TIME ZONE 'UTC'
-        AND NOT n.is_test
         AND ($2::text IS NULL OR y.institution_id = $2)
       GROUP BY d.channel, d.status`,
     [today, scope.institutionId],

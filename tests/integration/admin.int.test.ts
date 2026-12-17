@@ -14,6 +14,7 @@ import { CSRF_HEADER } from '../../src/auth/csrf.js';
 import { newSessionId, SESSION_COOKIE, sessionKey } from '../../src/auth/session-cookies.js';
 import { createPool } from '../../src/db/pool.js';
 import { createFeatures } from '../../src/features.js';
+import { UNKNOWN_INSTITUTION_DETAIL } from '../../src/modules/admin/access.js';
 import { pgApiKeyRepository } from '../../src/modules/api-keys/repository.js';
 import type { NewSession } from '../../src/modules/auth/repository.js';
 import { deliveryEventBus } from '../../src/modules/deliveries/events.js';
@@ -285,6 +286,33 @@ describe('access', () => {
     const me = await as(cookies.admin, 'get', '/admin/me');
     expect(me.status).toBe(200);
     expect(me.body).toMatchObject({ profile: 'admin', institution: null });
+  });
+
+  it('refuses a manager of an institution Avisa does not know', async () => {
+    const stranger = await signIn({
+      sub: 'gestor-falso',
+      roles: [TEST_ROLES.institutionManager],
+      institutionId: 'inst-inexistente',
+    });
+    const res = await as(stranger, 'get', '/admin/me');
+    expect(res.status).toBe(403);
+    expect(res.body).toMatchObject({ detail: UNKNOWN_INSTITUTION_DETAIL });
+  });
+
+  it('refuses a manager of an institution Avisa knows as inactive', async () => {
+    await superuser.query(
+      `INSERT INTO institutions (id, name, status, synced_at)
+       VALUES ('inst-extinta', 'Extinta', 'inactive', now())`,
+    );
+    const manager = await signIn({
+      sub: 'gestor-extinta',
+      roles: [TEST_ROLES.institutionManager],
+      institutionId: 'inst-extinta',
+    });
+    const res = await as(manager, 'get', '/admin/me');
+    expect(res.status).toBe(403);
+    expect(res.body).toMatchObject({ detail: UNKNOWN_INSTITUTION_DETAIL });
+    await superuser.query(`DELETE FROM institutions WHERE id = 'inst-extinta'`);
   });
 
   it('refuses a write without the frontend Origin (CSRF)', async () => {
@@ -809,7 +837,7 @@ describe('overview', () => {
     const failed = await one<{ n: number }>(
       `SELECT count(*)::int AS n FROM deliveries d JOIN notifications n ON n.id = d.notification_id
          JOIN systems y ON y.id = n.system_id
-        WHERE y.institution_id = $1 AND d.status = 'failed' AND NOT n.is_test
+        WHERE y.institution_id = $1 AND d.status = 'failed'
           AND n.created_at >= (now() AT TIME ZONE 'UTC')::date::timestamp AT TIME ZONE 'UTC'`,
       [FIN],
     );
@@ -934,6 +962,17 @@ describe('activity', () => {
       [ids.sihs, 1, 0],
     ]);
     expect(body.failureReasons).toEqual([{ code: 'SMTP_550', count: 2 }]);
+  });
+
+  it("counts an admin's test sends, as the delivery log and the usage report do", async () => {
+    await sentAt(govpayKey, '2026-02-03T10:00:00Z', 'delivered', null);
+    await superuser.query(
+      `UPDATE notifications
+          SET is_test = true, test_requested_by = 'admin-1', origin = 'dashboard'
+        WHERE created_at = '2026-02-03T10:00:00Z'`,
+    );
+    const { body } = await get(cookies.admin, 'from=2026-02-03&to=2026-02-03');
+    expect(body.totals).toMatchObject({ total: 1, delivered: 1 });
   });
 
   it('gives one day by hour, every hour included', async () => {
@@ -1131,5 +1170,162 @@ describe('audit log', () => {
       institutionId: FIN,
     });
     expect(await auditCount()).toBe(before);
+  });
+
+  interface AuditEntryBody {
+    id: string;
+    actor: { sub: string; name: string | null; profile: string };
+    action: string;
+    target: { type: string; id: string | null };
+    institution: { id: string; name: string | null } | null;
+    diff: Record<string, unknown>;
+  }
+  interface AuditPageBody {
+    items: AuditEntryBody[];
+    nextCursor: string | null;
+  }
+
+  /** Probe rows: one for Finanças, one for Saúde, one for all of Avisa (no institution). */
+  const probes = { fin: '', sau: '', all: '' };
+
+  async function probe(targetId: string, institutionId: string | null): Promise<string> {
+    return (
+      await one<{ id: string }>(
+        `INSERT INTO admin_audit_log
+           (actor_sub, actor_profile, action, target_type, target_id, institution_id, diff)
+         VALUES ('admin-1', 'admin', 'probe.write', 'probe', $1, $2, '{}') RETURNING id::text`,
+        [targetId, institutionId],
+      )
+    ).id;
+  }
+
+  beforeAll(async () => {
+    probes.fin = await probe('p-fin', FIN);
+    probes.sau = await probe('p-sau', SAU);
+    probes.all = await probe('p-all', null);
+  });
+
+  const page = async (cookie: string, query: string): Promise<AuditPageBody> => {
+    const res = await as(cookie, 'get', `/admin/audit?${query}`);
+    expect(res.status).toBe(200);
+    return res.body as AuditPageBody;
+  };
+  const targets = (body: AuditPageBody) => body.items.map((item) => item.target.id);
+
+  it('records who made a change, by name, and reads it back', async () => {
+    const write = await as(cookies.admin, 'patch', `/admin/systems/${ids.govpay}`, {
+      smsDailyLimit: 777,
+    });
+    expect(write.status).toBe(200);
+
+    const body = await page(cookies.admin, `targetType=system&targetId=${ids.govpay}&limit=1`);
+    const govpay = await one<{ display_name: string }>(
+      'SELECT display_name FROM systems WHERE id = $1',
+      [ids.govpay],
+    );
+    expect(body.items[0]).toMatchObject({
+      action: 'system.update',
+      actor: { sub: 'admin-1', name: 'Pessoa de Teste', profile: 'admin' },
+      target: { type: 'system', id: ids.govpay, name: govpay.display_name },
+      institution: { id: FIN },
+      diff: { smsDailyLimit: { to: 777 } },
+    });
+    expect(typeof body.items[0]?.institution?.name).toBe('string');
+  });
+
+  it('an admin sees every institution and what belongs to none', async () => {
+    expect(targets(await page(cookies.admin, 'targetType=probe'))).toEqual([
+      'p-all',
+      'p-sau',
+      'p-fin',
+    ]);
+    expect(targets(await page(cookies.admin, `targetType=probe&institutionId=${SAU}`))).toEqual([
+      'p-sau',
+    ]);
+    const all = await as(cookies.admin, 'get', `/admin/audit/${probes.all}`);
+    expect(all.status).toBe(200);
+    expect(all.body).toMatchObject({
+      id: probes.all,
+      institution: null,
+      target: { type: 'probe', id: 'p-all', name: null },
+    });
+  });
+
+  it('names a person in entries written without their name, from what Avisa knows', async () => {
+    // The probes were written by admin-1 without a name; admin-1's later write has one.
+    const probesPage = await page(cookies.admin, 'targetType=probe');
+    for (const item of probesPage.items) {
+      expect(item.actor).toEqual({ sub: 'admin-1', name: 'Pessoa de Teste', profile: 'admin' });
+    }
+    // Nobody Avisa knows: no name.
+    const { id: ghost } = await one<{ id: string }>(
+      `INSERT INTO admin_audit_log (actor_sub, actor_profile, action, target_type, diff)
+       VALUES ('ninguem-1', 'admin', 'ghost.write', 'ghost', '{}') RETURNING id::text`,
+    );
+    const body = await as(cookies.admin, 'get', `/admin/audit/${ghost}`);
+    expect(body.body).toMatchObject({ actor: { sub: 'ninguem-1', name: null } });
+  });
+
+  it('a manager sees only their institution, whatever they ask for', async () => {
+    expect(targets(await page(cookies.finManager, 'targetType=probe'))).toEqual(['p-fin']);
+    expect(targets(await page(cookies.sauManager, 'targetType=probe'))).toEqual(['p-sau']);
+    expect(
+      targets(await page(cookies.finManager, `targetType=probe&institutionId=${SAU}`)),
+    ).toEqual([]);
+
+    // Their whole log: nothing of another institution, nothing global.
+    let cursor: string | null = null;
+    do {
+      const body: AuditPageBody = await page(
+        cookies.finManager,
+        `limit=200${cursor === null ? '' : `&cursor=${cursor}`}`,
+      );
+      for (const item of body.items) expect(item.institution?.id).toBe(FIN);
+      cursor = body.nextCursor;
+    } while (cursor !== null);
+
+    expect((await as(cookies.finManager, 'get', `/admin/audit/${probes.fin}`)).status).toBe(200);
+    expect((await as(cookies.finManager, 'get', `/admin/audit/${probes.sau}`)).status).toBe(404);
+    expect((await as(cookies.finManager, 'get', `/admin/audit/${probes.all}`)).status).toBe(404);
+  });
+
+  it('pages newest first with a cursor', async () => {
+    const first = await page(cookies.admin, 'targetType=probe&limit=2');
+    expect(targets(first)).toEqual(['p-all', 'p-sau']);
+    expect(first.nextCursor).not.toBeNull();
+    const second = await page(
+      cookies.admin,
+      `targetType=probe&limit=2&cursor=${first.nextCursor ?? ''}`,
+    );
+    expect(targets(second)).toEqual(['p-fin']);
+    expect(second.nextCursor).toBeNull();
+  });
+
+  it('filters by action, person and period', async () => {
+    expect(targets(await page(cookies.admin, 'action=probe.write'))).toEqual([
+      'p-all',
+      'p-sau',
+      'p-fin',
+    ]);
+    expect((await page(cookies.admin, 'actorSub=gestor-sau&targetType=probe')).items).toEqual([]);
+    const future = encodeURIComponent(new Date(Date.now() + 60_000).toISOString());
+    expect((await page(cookies.admin, `from=${future}`)).items).toEqual([]);
+  });
+
+  it('refuses bad input and people without a profile', async () => {
+    expect((await as(cookies.admin, 'get', '/admin/audit?cursor=nope')).status).toBe(400);
+    expect((await as(cookies.admin, 'get', '/admin/audit?limit=0')).status).toBe(400);
+    expect(
+      (
+        await as(
+          cookies.admin,
+          'get',
+          '/admin/audit?from=2026-12-02T00:00:00Z&to=2026-12-01T00:00:00Z',
+        )
+      ).status,
+    ).toBe(400);
+    expect((await as(cookies.admin, 'get', '/admin/audit/abc')).status).toBe(400);
+    expect((await as(cookies.admin, 'get', '/admin/audit/999999999')).status).toBe(404);
+    expect((await as(cookies.nobody, 'get', '/admin/audit')).status).toBe(403);
   });
 });

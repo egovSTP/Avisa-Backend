@@ -17,6 +17,8 @@
  *
  * preview() renders free text per channel as it would arrive: the SMS in GSM-7 with its
  * parts, the e-mail in the common layout with the system's name and logo, the in-app item.
+ * For a confidential message, SMS and e-mail are the fixed notice Avisa would send, with
+ * the link to the inbox page, whatever text came for them.
  */
 import type pg from 'pg';
 import { layOutEmail } from '../../channels/email/message.js';
@@ -35,6 +37,7 @@ import {
   type KeycloakPeopleApi,
   type KeycloakPerson,
 } from '../groups/keycloak-admin.js';
+import { confidentialNotice } from '../confidential/notice.js';
 import { userBelongsToInstitution } from '../groups/membership.js';
 import type { DashboardSendRequest } from './schemas.js';
 import {
@@ -46,12 +49,14 @@ import {
 
 export interface DashboardPreviewRequest {
   systemId: string;
+  confidential?: boolean | undefined;
   text: {
     sms?: string | undefined;
     emailSubject?: string | undefined;
     emailHtml?: string | undefined;
     emailText?: string | undefined;
     inapp?: string | undefined;
+    inappTitle?: string | undefined;
   };
 }
 
@@ -80,6 +85,8 @@ export interface DashboardSendsDeps {
   directory?: KeycloakPeopleApi | null;
   /** AUTENTICA_INSTITUTION_ATTRIBUTE: which people a manager may reach. */
   institutionAttribute?: string;
+  /** The inbox page a confidential notice links to (FRONTEND_URL + INBOX_PAGE_PATH). */
+  inboxPageUrl?: string | null;
   logger?: Logger;
 }
 
@@ -194,7 +201,23 @@ export function dashboardSends(deps: DashboardSendsDeps): DashboardSends {
 
     async preview(actor, body) {
       const system = await systemFor(actor, body.systemId);
-      const { text } = body;
+      let { text } = body;
+      if (body.confidential === true) {
+        const inboxUrl = deps.inboxPageUrl ?? null;
+        if (inboxUrl === null) {
+          throw new ServiceUnavailableError(
+            'As mensagens confidenciais não estão disponíveis neste momento.',
+          );
+        }
+        const notice = confidentialNotice(system.display_name, inboxUrl);
+        text = {
+          ...text,
+          sms: notice.sms,
+          emailSubject: notice.email.subject,
+          emailText: notice.email.text,
+          emailHtml: undefined,
+        };
+      }
       const preview: DashboardPreview = {};
       if (text.sms !== undefined) {
         const sms = toGsm7(text.sms);
@@ -221,7 +244,7 @@ export function dashboardSends(deps: DashboardSendsDeps): DashboardSends {
         });
       }
       if (text.inapp !== undefined) {
-        preview.inapp = { title: null, body: text.inapp, link: null };
+        preview.inapp = { title: text.inappTitle ?? null, body: text.inapp, link: null };
       }
       return preview;
     },

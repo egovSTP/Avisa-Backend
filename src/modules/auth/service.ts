@@ -30,6 +30,7 @@ import {
 import { TokenRejected } from '../../auth/verify.js';
 import { BadRequestError, ServiceUnavailableError } from '../../http/errors.js';
 import type { Logger } from '../../logging/logger.js';
+import { institutionStatusOf } from '../institutions/sync.js';
 import type { SessionRecord, SessionRepository } from './repository.js';
 import type { CurrentUser, Profile } from './schemas.js';
 
@@ -41,6 +42,12 @@ export interface AuthServiceDeps {
   roles: RoleConfig;
   /** The realm's signing keys (access tokens and back-channel logout tokens). */
   keys: JWTVerifyGetKey;
+  /**
+   * An institution as Avisa last synced it from Autentica, or null when Avisa does not
+   * know it. Autentica's tokens carry the institution's id but not always its name.
+   * Left out (tests without a database): every institution counts as active.
+   */
+  findInstitution?: (id: string) => Promise<{ name: string; status: string } | null>;
   logger: Logger;
 }
 
@@ -104,7 +111,7 @@ export interface AuthService {
   beginLogin(returnTo: unknown, options?: { restarted?: boolean }): Promise<LoginStart>;
   completeLogin(input: CallbackInput): Promise<CallbackOutcome>;
   currentSession(cookieValue: string | undefined): Promise<SessionRecord | undefined>;
-  currentUser(session: SessionRecord): CurrentUser;
+  currentUser(session: SessionRecord): Promise<CurrentUser>;
   logout(cookieValue: string | undefined, requestId: string): Promise<LogoutOutcome>;
   /** Returns how many sessions ended. */
   backchannelLogout(logoutToken: unknown, requestId: string): Promise<number>;
@@ -222,14 +229,29 @@ export function authService(deps: AuthServiceDeps): AuthService {
       return id === undefined ? undefined : deps.sessions.touch(id);
     },
 
-    currentUser(session) {
+    async currentUser(session) {
+      const { institutionId } = session;
+      if (institutionId === null) {
+        return {
+          name: session.name,
+          email: session.email,
+          institution: null,
+          profiles: profilesOf(session.roles, deps.roles),
+        };
+      }
+      // The synced name is current; the token's (kept at login) is the fallback.
+      const synced =
+        deps.findInstitution === undefined
+          ? { name: session.institutionName, status: 'active' }
+          : await deps.findInstitution(institutionId);
       return {
         name: session.name,
         email: session.email,
-        institution:
-          session.institutionId === null
-            ? null
-            : { id: session.institutionId, name: session.institutionName },
+        institution: {
+          id: institutionId,
+          name: synced?.name ?? session.institutionName,
+          status: institutionStatusOf(synced),
+        },
         profiles: profilesOf(session.roles, deps.roles),
       };
     },

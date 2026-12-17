@@ -62,7 +62,8 @@ export function registerOverviewRoutes(
     summary: 'Hoje, num relance',
     description:
       'As entregas das notificações de hoje (UTC) por canal e estado, a taxa de falhas, e ' +
-      'os sistemas perto dos limites diários. Sem envios de teste. Um gestor vê só a sua ' +
+      'os sistemas perto dos limites diários. As entregas contam os envios de teste; os ' +
+      'limites não. Um gestor vê só a sua ' +
       'instituição.',
     responses: {
       200: {

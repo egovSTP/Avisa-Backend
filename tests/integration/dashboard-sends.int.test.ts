@@ -599,6 +599,7 @@ describe('POST /admin/notifications/preview', () => {
         emailSubject: 'Aviso',
         emailText: 'Olá Ana',
         inapp: 'Na caixa',
+        inappTitle: 'Aviso',
       },
     });
     expect(res.status).toBe(200);
@@ -608,7 +609,7 @@ describe('POST /admin/notifications/preview', () => {
     expect(preview.email?.subject).toBe('Aviso');
     expect(preview.email?.html).toContain('Olá Ana');
     expect(preview.email?.html).toContain('Sistema sys-');
-    expect(preview.inapp).toEqual({ title: null, body: 'Na caixa', link: null });
+    expect(preview.inapp).toEqual({ title: 'Aviso', body: 'Na caixa', link: null });
     expect(await notificationCount()).toBe(before);
   });
 
@@ -620,6 +621,15 @@ describe('POST /admin/notifications/preview', () => {
     const preview = res.body as Preview;
     expect(preview.sms).toMatchObject({ parts: 4, fits: false });
     expect(preview.email).toBeUndefined();
+  });
+
+  it('cannot show a confidential notice without the inbox page (503)', async () => {
+    const res = await as(cookies.admin, 'post', '/admin/notifications/preview', {
+      systemId: systems.fin,
+      confidential: true,
+      text: { inapp: 'x' },
+    });
+    expect(res.status).toBe(503);
   });
 
   it("is scoped like the send: another institution's system is a 403", async () => {

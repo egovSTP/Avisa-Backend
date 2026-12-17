@@ -146,7 +146,7 @@ export function authRouter(deps: AuthRouterDeps, openapi: OpenAPIRegistry): Rout
       if (cookie !== undefined) res.clearCookie(SESSION_COOKIE, COOKIE_ATTRIBUTES);
       throw new UnauthorizedError(NO_SESSION_DETAIL);
     }
-    res.json(service.currentUser(session));
+    res.json(await service.currentUser(session));
   });
 
   router.post('/logout', async (req, res) => {

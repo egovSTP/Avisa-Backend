@@ -68,7 +68,12 @@ beforeEach(() => {
   sessions = memorySessionRepository();
 });
 
-function app(options: { configured?: boolean } = {}) {
+function app(
+  options: {
+    configured?: boolean;
+    findInstitution?: (id: string) => Promise<{ name: string; status: string } | null>;
+  } = {},
+) {
   const login = testLoginConfig();
   const configured = options.configured ?? true;
   return createApp({
@@ -99,6 +104,7 @@ function app(options: { configured?: boolean } = {}) {
             autentica: testAutenticaConfig(),
             roles: TEST_ROLES,
             keys: keySetOf(signer),
+            ...(options.findInstitution ? { findInstitution: options.findInstitution } : {}),
             logger,
           }),
         }
@@ -324,8 +330,58 @@ describe('/auth/me', () => {
     expect(res.body).toEqual({
       name: 'Ana Costa',
       email: 'ana.costa@inic.gov.st',
-      institution: { id: 'inst-financas', name: 'Ministério das Finanças' },
+      institution: { id: 'inst-financas', name: 'Ministério das Finanças', status: 'active' },
       profiles: ['institution-manager'],
+    });
+  });
+
+  it("names the institution from Avisa's synced list when the token has only its id", async () => {
+    oidc.next.accessClaims = {
+      ...oidc.next.accessClaims,
+      resource_access: { [TEST_AUTENTICA_CLIENT]: { roles: [TEST_ROLES.institutionManager] } },
+      institutionId: 'inst-impostos',
+    };
+    const target = app({
+      findInstitution: (id) =>
+        Promise.resolve(
+          id === 'inst-impostos' ? { name: 'Direção dos Impostos', status: 'active' } : null,
+        ),
+    });
+    const session = await signIn(target);
+    const res = await request(target).get('/auth/me').set('Cookie', withSession(session));
+    expect(res.body).toMatchObject({
+      institution: { id: 'inst-impostos', name: 'Direção dos Impostos', status: 'active' },
+    });
+  });
+
+  it('says when Avisa does not know the institution, keeping the name from the token', async () => {
+    oidc.next.accessClaims = {
+      ...oidc.next.accessClaims,
+      resource_access: { [TEST_AUTENTICA_CLIENT]: { roles: [TEST_ROLES.institutionManager] } },
+      institutionId: 'inst-falsa',
+      institutionName: 'Instituição Falsa',
+    };
+    const target = app({ findInstitution: () => Promise.resolve(null) });
+    const session = await signIn(target);
+    const res = await request(target).get('/auth/me').set('Cookie', withSession(session));
+    expect(res.body).toMatchObject({
+      institution: { id: 'inst-falsa', name: 'Instituição Falsa', status: 'unknown' },
+    });
+  });
+
+  it('says when the institution is inactive in Avisa', async () => {
+    oidc.next.accessClaims = {
+      ...oidc.next.accessClaims,
+      resource_access: { [TEST_AUTENTICA_CLIENT]: { roles: [TEST_ROLES.institutionManager] } },
+      institutionId: 'inst-extinta',
+    };
+    const target = app({
+      findInstitution: () => Promise.resolve({ name: 'Instituição Extinta', status: 'inactive' }),
+    });
+    const session = await signIn(target);
+    const res = await request(target).get('/auth/me').set('Cookie', withSession(session));
+    expect(res.body).toMatchObject({
+      institution: { id: 'inst-extinta', name: 'Instituição Extinta', status: 'inactive' },
     });
   });
 

@@ -94,6 +94,7 @@ const SECRET = {
   text: 'Processo disciplinar arquivado Quokka',
   ref: 'ornitorrinco-4471',
   freeText: 'Texto livre confidencial Capivara',
+  freeTitle: 'Titulo livre reservado Axolote',
 };
 const RENDERED = {
   title: `Decisão: ${SECRET.subject}`,
@@ -367,6 +368,7 @@ beforeAll(async () => {
       notifications,
       inbox: meInboxService(pgMeInboxRepository(pool), {
         contentKeyring: keyring,
+        inboxPageUrl: INBOX_URL,
         logger: logs.logger,
       }),
       admin: {
@@ -399,6 +401,7 @@ beforeAll(async () => {
           notifications,
           directory,
           institutionAttribute: 'institutionId',
+          inboxPageUrl: INBOX_URL,
           logger: logs.logger,
         }),
         people: peopleService({
@@ -535,7 +538,7 @@ describe('a confidential send, delivered and read', () => {
     expect(items[0]).toMatchObject({
       title: 'Mensagem confidencial de Finanças Digitais',
       body: null,
-      link: null,
+      link: INBOX_URL,
       confidential: true,
       expired: false,
       openedAt: null,
@@ -588,7 +591,10 @@ describe('a confidential send, delivered and read', () => {
     const id = idOf(res);
     await deliver(id);
     const item = await inboxItemOf(id);
-    const inbox = meInboxService(pgMeInboxRepository(pool), { contentKeyring: keyring });
+    const inbox = meInboxService(pgMeInboxRepository(pool), {
+      contentKeyring: keyring,
+      inboxPageUrl: INBOX_URL,
+    });
     const portal: UserPrincipal = {
       kind: 'user',
       userId: ANA.id,
@@ -597,7 +603,13 @@ describe('a confidential send, delivered and read', () => {
       portal: { systemId: systems.fin, systemName: 'portal' },
     };
     const seen = await inbox.open(portal, item.id);
-    expect(seen).toMatchObject({ confidential: true, body: null, link: null, openedAt: null });
+    // The bell sends the person to Avisa to read it: the link is the inbox page.
+    expect(seen).toMatchObject({
+      confidential: true,
+      body: null,
+      link: INBOX_URL,
+      openedAt: null,
+    });
     expect(seen.title).toBe('Mensagem confidencial de Finanças Digitais');
     expect((await inboxItemOf(id)).opened_at).toBeNull();
   });
@@ -692,6 +704,29 @@ describe('who may receive a confidential message', () => {
   });
 });
 
+describe('the preview of a confidential message', () => {
+  it('shows the fixed notice for SMS and e-mail, whatever text came, and the inbox text', async () => {
+    const res = await as(cookies.admin, 'post', '/admin/notifications/preview', {
+      systemId: systems.fin,
+      confidential: true,
+      text: { sms: SECRET.freeText, inapp: SECRET.freeText, inappTitle: SECRET.freeTitle },
+    });
+    expect(res.status).toBe(200);
+    const preview = res.body as {
+      sms?: { text: string };
+      email?: { subject: string; html: string };
+      inapp?: { title: string | null; body: string };
+    };
+    expect(preview.sms?.text).toBe(
+      `Tem uma nova mensagem de Financas Digitais. Entre no Avisa para a ler: ${INBOX_URL}`,
+    );
+    expect(preview.email?.subject).toBe('Nova mensagem de Finanças Digitais');
+    expect(preview.email?.html).toContain(INBOX_URL);
+    expect(JSON.stringify(preview.email)).not.toContain(SECRET.freeText);
+    expect(preview.inapp).toMatchObject({ title: SECRET.freeTitle, body: SECRET.freeText });
+  });
+});
+
 describe('free text, rotation and the purge', () => {
   let notificationId = '';
   let itemId = '';
@@ -707,7 +742,7 @@ describe('free text, rotation and the purge', () => {
         recipient: { userId: ANA.id },
         template: undefined,
         variables: undefined,
-        text: { inapp: SECRET.freeText },
+        text: { inapp: SECRET.freeText, inappTitle: SECRET.freeTitle },
       }),
     );
     expect(res.status).toBe(202);
@@ -721,7 +756,10 @@ describe('free text, rotation and the purge', () => {
     const rotated = meInboxService(pgMeInboxRepository(pool), {
       contentKeyring: parseContentKeyring(keyB, [keyA]),
     });
-    expect((await rotated.open(ana, itemId)).body).toBe(SECRET.freeText);
+    expect(await rotated.open(ana, itemId)).toMatchObject({
+      title: SECRET.freeTitle,
+      body: SECRET.freeText,
+    });
 
     const oldKeyGone = meInboxService(pgMeInboxRepository(pool), {
       contentKeyring: parseContentKeyring(keyB),
@@ -759,6 +797,7 @@ describe('free text, rotation and the purge', () => {
     expect(view).toMatchObject({
       title: 'Mensagem expirada',
       body: null,
+      link: null,
       confidential: true,
       expired: true,
     });

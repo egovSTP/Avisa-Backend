@@ -493,7 +493,7 @@ export function notificationService(deps: NotificationServiceDeps): Notification
         };
       }
       if (channels.has('inapp') && text.inapp !== undefined) {
-        rendered.inapp = { title: null, body: text.inapp, link: null };
+        rendered.inapp = { title: text.inappTitle ?? null, body: text.inapp, link: null };
       }
     }
 

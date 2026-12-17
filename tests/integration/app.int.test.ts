@@ -325,6 +325,20 @@ describe('Swagger UI', () => {
     expect(bundle.status).toBe(200);
   });
 
+  it('serves the integration view at /docs/integracao, with its own document', async () => {
+    const app = build({ apiDocs: true });
+
+    const page = await request(app).get('/docs/integracao/');
+    expect(page.status).toBe(200);
+    expect(page.text).toContain('<title>Avisa — integração</title>');
+
+    const init = await request(app).get('/docs/integracao/swagger-ui-init.js');
+    expect(init.status).toBe(200);
+    expect(init.text).toContain('Avisa — integração');
+    expect(init.text).not.toContain('"url": "/openapi.json"');
+    expect(init.text).not.toMatch(/"\/admin\//);
+  });
+
   it('is not served unless enabled', async () => {
     const res = await request(build()).get('/docs/');
 

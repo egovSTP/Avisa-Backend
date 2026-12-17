@@ -5,6 +5,9 @@
  * The diff lists the fields written, { field: { from, to } }, built by changes(). Callers
  * pass only non-secret fields: never a key, a secret, a hash or a credential's value. A
  * citizen's e-mail address (the suppression list) goes in masked.
+ *
+ * Read back by GET /admin/audit (modules/audit): admins see every row, a manager only
+ * those of their institution.
  */
 import type pg from 'pg';
 import { withTransaction, type Queryable } from '../../db/transaction.js';
@@ -56,10 +59,12 @@ export async function recordAudit(
 ): Promise<void> {
   await db.query(
     `INSERT INTO admin_audit_log
-       (actor_sub, actor_profile, action, target_type, target_id, institution_id, diff, request_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)`,
+       (actor_sub, actor_name, actor_profile, action, target_type, target_id, institution_id,
+        diff, request_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)`,
     [
       actor.sub,
+      actor.name,
       actor.profile,
       entry.action,
       entry.targetType,
